@@ -1,4 +1,5 @@
-import { createOpencode, type OpencodeClient } from "@opencode-ai/sdk/v2";
+import { createOpencode } from "./server";
+import type { OpencodeClient } from "@opencode-ai/sdk/v2";
 import type { Message } from "@opencode-ai/sdk/v2/client";
 import { spawnSync } from "child_process";
 import * as fs from "fs";
