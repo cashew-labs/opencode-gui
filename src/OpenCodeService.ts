@@ -1,4 +1,5 @@
-import { createOpencode, type OpencodeClient } from "@opencode-ai/sdk/v2";
+import { buildSafeChildEnv, createOpencode } from "./server";
+import type { OpencodeClient } from "@opencode-ai/sdk/v2";
 import type { Message } from "@opencode-ai/sdk/v2/client";
 import { spawnSync } from "child_process";
 import * as fs from "fs";
@@ -30,11 +31,10 @@ export class OpenCodeService {
 
     this.isInitializing = true;
 
-    const prevCwd = process.cwd();
-    const shouldChdir =
+    const hasWorkspaceRoot =
       Boolean(workspaceRoot) && fs.existsSync(workspaceRoot as string);
 
-    if (shouldChdir) {
+    if (hasWorkspaceRoot) {
       this.workspaceDir = workspaceRoot as string;
     }
 
@@ -55,16 +55,13 @@ export class OpenCodeService {
 
       this.ensureOpencodeCliAvailable();
 
-      if (shouldChdir) {
-        process.chdir(workspaceRoot as string);
-      }
-
       logger.info("Starting OpenCode server...");
 
       this.opencode = await createOpencode({
         hostname: "127.0.0.1",
         port: 0,
         timeout: 15000,
+        cwd: hasWorkspaceRoot ? (workspaceRoot as string) : undefined,
       });
 
       logger.info(`OpenCode server started at ${this.opencode.server.url}`);
@@ -73,21 +70,18 @@ export class OpenCodeService {
       await this.showStartupError(error);
       throw error;
     } finally {
-      if (shouldChdir) {
-        try {
-          process.chdir(prevCwd);
-        } catch (e) {
-          getLogger().warn("Failed to restore working directory", e);
-        }
-      }
       this.isInitializing = false;
     }
   }
 
   private ensureOpencodeCliAvailable(): void {
-    const lookupCommand = process.platform === "win32" ? "where" : "which";
-    const lookupResult = spawnSync(lookupCommand, ["opencode"], {
+    const isWin = process.platform === "win32";
+    const lookupCommand = isWin ? "where" : "which";
+    const lookupArgs = isWin ? ["$PATH:opencode"] : ["opencode"];
+    const lookupResult = spawnSync(lookupCommand, lookupArgs, {
       encoding: "utf8",
+      windowsHide: true,
+      env: buildSafeChildEnv(process.env),
     });
 
     if (lookupResult.status === 0 && lookupResult.stdout.trim().length > 0) {

@@ -81,6 +81,7 @@
   },
   "devDependencies": {
     "@playwright/test": "^1.50.0",
+    "@types/cross-spawn": "^6.0.6",
     "@types/mocha": "^10.x",
     "@types/node": "^20.x",
     "@types/vscode": "^1.74.0",
@@ -104,6 +105,7 @@
     "@tiptap/extension-paragraph": "^2.27.2",
     "@tiptap/extension-text": "^2.27.2",
     "@tiptap/suggestion": "^2.27.2",
+    "cross-spawn": "^7.0.6",
     "marked": "^17.0.1",
     "rehype-raw": "^7.0.0",
     "rehype-sanitize": "^6.0.0",
