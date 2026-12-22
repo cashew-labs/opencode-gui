@@ -71,7 +71,7 @@ export class OpenCodeService {
     while (Date.now() < deadline) {
       const up = await new Promise<boolean>((resolve) => {
         const req = http.request(
-          `${OPENCODE_SERVER_URL}/api/session`,
+          `${OPENCODE_SERVER_URL}/session`,
           { method: "GET", headers: { Authorization: auth }, timeout: 1500 },
           (res) => {
             res.resume();
