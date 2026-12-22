@@ -9,6 +9,7 @@ import type {
 } from "./shared/messages";
 import { parseWebviewMessage } from "./shared/messages";
 import { parseFileReferenceTarget } from "./shared/fileReferences";
+import { opencodeAuthHeader } from "./shared/opencodeServer";
 import {
   SseClient,
   SseConnectionState,
@@ -372,8 +373,11 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
       error: (msg, ...args) => logger.error(msg, ...args),
     };
 
-    // Build headers including x-opencode-directory
-    const headers: Record<string, string> = {};
+    // Build headers including x-opencode-directory and Basic auth for the
+    // shared server QuestionGate owns.
+    const headers: Record<string, string> = {
+      Authorization: opencodeAuthHeader(),
+    };
     const workspaceRoot = this._openCodeService.getWorkspaceRoot();
     if (workspaceRoot) {
       // Encode directory as per SDK client (percent-encode non-ASCII)
@@ -523,7 +527,10 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
     try {
       const res = await fetch(url, {
         method: init?.method,
-        headers: init?.headers,
+        headers: {
+          ...(init?.headers ?? {}),
+          Authorization: opencodeAuthHeader(),
+        },
         body: init?.body,
         signal: controller.signal,
       });

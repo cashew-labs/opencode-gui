@@ -318,6 +318,11 @@ function createSync() {
     if (!init) return;
     if (init.currentSessionId) {
       setCurrentSessionIdInternal(init.currentSessionId);
+      // Load the restored conversation. The host already fetched the session's
+      // messages for the init handshake, but the store is empty until a
+      // bootstrap runs, so trigger one to repopulate messages/parts/permissions
+      // for the restored session.
+      void bootstrap();
     }
   });
 
