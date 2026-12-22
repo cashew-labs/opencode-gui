@@ -69,7 +69,10 @@ export const SessionSchema = z.object({
   id: z.string(),
   title: z.string(),
   projectID: z.string(),
-  directory: z.string(),
+  // The v2 server nests the working directory under `location.directory`;
+  // older shapes put it at the top level. Accept both.
+  directory: z.string().optional(),
+  location: z.object({ directory: z.string() }).optional(),
   parentID: z.string().optional(),
   time: z.object({
     created: z.number(),
