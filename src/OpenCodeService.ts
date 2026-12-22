@@ -1,12 +1,12 @@
 import { createOpencodeClient, type OpencodeClient } from "@opencode-ai/sdk/v2/client";
 import type { Message } from "@opencode-ai/sdk/v2/client";
-import * as http from "http";
 import * as vscode from "vscode";
 import { getLogger } from "./extension";
 import {
   OPENCODE_SERVER_URL,
   opencodeAuthHeader,
 } from "./shared/opencodeServer";
+import { OpenCodeServerProcess } from "./shared/OpenCodeServerProcess";
 
 interface OpencodeInstance {
   client: OpencodeClient;
@@ -14,6 +14,22 @@ interface OpencodeInstance {
     url: string;
     close(): void;
   };
+}
+
+// Singleton server process shared by all clients in this extension host.
+let serverProcess: OpenCodeServerProcess | null = null;
+
+export function getOpenCodeServerProcess(): OpenCodeServerProcess {
+  if (!serverProcess) {
+    serverProcess = new OpenCodeServerProcess((msg) => {
+      try {
+        getLogger().info(`[opencode-server] ${msg}`);
+      } catch {
+        console.log(`[opencode-server] ${msg}`);
+      }
+    });
+  }
+  return serverProcess;
 }
 
 export class OpenCodeService {
@@ -33,9 +49,13 @@ export class OpenCodeService {
 
     try {
       const logger = getLogger();
-      logger.info(`Connecting to shared OpenCode server at ${OPENCODE_SERVER_URL}...`);
+      const server = getOpenCodeServerProcess();
 
-      // Wait for QuestionGate's shared server to accept authenticated requests.
+      // Start (or adopt) the shared OpenCode server process, then wait for it
+      // to accept authenticated requests.
+      logger.info("Ensuring OpenCode server is running...");
+      await server.ensureStarted();
+      logger.info(`Connecting to OpenCode server at ${OPENCODE_SERVER_URL}...`);
       await this.waitForServer(20000);
 
       const auth = opencodeAuthHeader();
@@ -50,12 +70,13 @@ export class OpenCodeService {
         server: {
           url: OPENCODE_SERVER_URL,
           close() {
-            // The server is owned by QuestionGate; we do not stop it here.
+            // The server process is owned by the extension host and stopped on
+            // deactivate(); individual clients do not stop it.
           },
         },
       };
 
-      logger.info(`Connected to shared OpenCode server at ${OPENCODE_SERVER_URL}`);
+      logger.info(`Connected to OpenCode server at ${OPENCODE_SERVER_URL}`);
     } catch (error) {
       getLogger().error("Failed to initialize OpenCode", error);
       await this.showStartupError(error);
@@ -70,10 +91,10 @@ export class OpenCodeService {
     const auth = opencodeAuthHeader();
     while (Date.now() < deadline) {
       const up = await new Promise<boolean>((resolve) => {
-        const req = http.request(
+        const req = require("http").request(
           `${OPENCODE_SERVER_URL}/session`,
           { method: "GET", headers: { Authorization: auth }, timeout: 1500 },
-          (res) => {
+          (res: import("http").IncomingMessage) => {
             res.resume();
             resolve(res.statusCode === 200);
           },
@@ -89,7 +110,7 @@ export class OpenCodeService {
       await new Promise((r) => setTimeout(r, 400));
     }
     throw new Error(
-      `OpenCode server did not become ready at ${OPENCODE_SERVER_URL}. Is QuestionGate enabled?`,
+      `OpenCode server did not become ready at ${OPENCODE_SERVER_URL}.`,
     );
   }
 
@@ -135,6 +156,14 @@ export class OpenCodeService {
     }
   }
 
+  /** Stop the shared server process. Called on extension deactivate(). */
+  static async stopServer(): Promise<void> {
+    if (serverProcess) {
+      await serverProcess.stop();
+      serverProcess = null;
+    }
+  }
+
   isReady(): boolean {
     return this.opencode !== null && !this.isInitializing;
   }
@@ -145,5 +174,9 @@ export class OpenCodeService {
 
   getServerUrl(): string | undefined {
     return this.opencode?.server.url;
+  }
+
+  getClient(): OpencodeClient | undefined {
+    return this.opencode?.client;
   }
 }

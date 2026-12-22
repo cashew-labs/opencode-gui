@@ -19,6 +19,50 @@
   "activationEvents": [],
   "main": "./dist/extension.js",
   "contributes": {
+    "mcpServerDefinitionProviders": [
+      {
+        "id": "opencode.mcp",
+        "label": "OpenCode MCP"
+      }
+    ],
+    "configuration": {
+      "title": "OpenCode",
+      "properties": {
+        "opencode.serverUrl": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "description": "Override the OpenCode server URL. Leave null to use the built-in server on port 4196."
+        },
+        "opencode.pollIntervalMs": {
+          "type": "number",
+          "default": 1500,
+          "description": "Polling interval for OpenCode server events (milliseconds)."
+        },
+        "opencode.staleAfterMs": {
+          "type": "number",
+          "default": 600000,
+          "description": "Mark questions as stale after this many milliseconds."
+        },
+        "opencode.autoOpen": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically open the Todoer panel when new work is ready."
+        },
+        "opencode.notify": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show notifications for questions and permission requests."
+        },
+        "opencode.metroGro": {
+          "type": "boolean",
+          "default": false,
+          "description": "Require Azure DevOps work items for Todoer tasks (Metrogro workspace)."
+        }
+      }
+    },
     "viewsContainers": {
       "activitybar": [
         {
@@ -33,7 +77,17 @@
         {
           "type": "webview",
           "id": "opencode.chatView",
-          "name": ""
+          "name": "OpenCode"
+        },
+        {
+          "type": "webview",
+          "id": "opencode.questionView",
+          "name": "Questions"
+        },
+        {
+          "type": "webview",
+          "id": "opencode.todoerView",
+          "name": "Todoer"
         }
       ]
     },
@@ -41,6 +95,31 @@
       {
         "command": "opencode.addSelectionToPrompt",
         "title": "Add Selection to Prompt",
+        "category": "OpenCode"
+      },
+      {
+        "command": "opencode.openTodoerWindow",
+        "title": "Open Todoer Window",
+        "category": "OpenCode"
+      },
+      {
+        "command": "opencode.openTodoerChat",
+        "title": "Open Todoer Chat",
+        "category": "OpenCode"
+      },
+      {
+        "command": "opencode.searchWorkItems",
+        "title": "Search Work Items",
+        "category": "OpenCode"
+      },
+      {
+        "command": "opencode.registerPlugin",
+        "title": "Register OpenCode Plugin",
+        "category": "OpenCode"
+      },
+      {
+        "command": "opencode.deregisterPlugin",
+        "title": "Remove OpenCode Plugin Registration",
         "category": "OpenCode"
       }
     ],
@@ -56,8 +135,9 @@
   },
   "scripts": {
     "vscode:prepublish": "npm run build",
-    "build": "npm run build:extension && npm run build:webview",
+    "build": "npm run build:extension && npm run build:mcp && npm run build:webview",
     "build:extension": "vite build --config vite.config.extension.ts",
+    "build:mcp": "vite build --config vite.config.mcp.ts",
     "build:webview": "vite build --config vite.config.ts",
     "watch": "concurrently \"npm run watch:extension\" \"npm run watch:webview\"",
     "watch:extension": "vite build --config vite.config.extension.ts --watch --mode development",
@@ -97,6 +177,7 @@
   },
   "dependencies": {
     "@floating-ui/dom": "^1.7.5",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "@opencode-ai/sdk": "^1.2.14",
     "@tiptap/core": "^2.27.2",
     "@tiptap/extension-document": "^2.27.2",

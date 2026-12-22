@@ -1,6 +1,6 @@
 import { createMemo } from "solid-js";
 import { Show } from "solid-js";
-import type { ToolState, MessagePart, Permission } from "../../types";
+import type { ToolState, MessagePart, Permission, Question } from "../../types";
 
 export function toRelativePath(
   absolutePath: string | undefined,
@@ -73,6 +73,27 @@ export function usePermission(
     }
     if (perms.has(part.id)) {
       return perms.get(part.id);
+    }
+
+    return undefined;
+  });
+}
+
+// Shared question lookup logic (mirrors usePermission)
+export function useQuestion(
+  part: MessagePart,
+  pendingQuestions: () => Map<string, Question> | undefined,
+) {
+  return createMemo(() => {
+    const qs = pendingQuestions();
+    if (!qs) return undefined;
+    const callID = part.callID;
+
+    if (callID && qs.has(callID)) {
+      return qs.get(callID);
+    }
+    if (qs.has(part.id)) {
+      return qs.get(part.id);
     }
 
     return undefined;

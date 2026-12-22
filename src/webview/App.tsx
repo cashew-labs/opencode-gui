@@ -86,6 +86,8 @@ function App() {
     abortSession,
     sendPrompt,
     respondToPermission,
+    respondToQuestion,
+    rejectQuestion,
     revertToMessage,
     hostError,
     clearHostError,
@@ -204,6 +206,7 @@ function App() {
   const agents = sync.agents;
   const sessions = sync.sessions;
   const pendingPermissions = sync.aggregatedPermissions;
+  const pendingQuestions = sync.aggregatedQuestions;
   const contextInfo = sync.contextInfo;
   const fileChanges = sync.fileChanges;
   const isThinking = sync.isThinking;
@@ -900,6 +903,32 @@ function App() {
     // Permission removal is handled by store via SSE events
   };
 
+  const handleQuestionRespond = async (requestId: string, answers: string[][]) => {
+    await respondToQuestion(requestId, answers);
+    // Question removal is handled by store via SSE events
+  };
+
+  const handleQuestionCancel = async (requestId: string) => {
+    await rejectQuestion(requestId);
+  };
+
+  const handleQuestionQuit = async (requestId: string) => {
+    await rejectQuestion(requestId);
+  };
+
+  // Forward question state (and the current conversation) to the extension
+  // host so the Questions sidebar view can render the same dropdown list.
+  createEffect(() => {
+    if (!sync.isReady()) return;
+    const questions = Array.from(pendingQuestions.values());
+    const currentSessionId = sync.currentSessionId();
+    vscode.postMessage({
+      type: "questions-state",
+      questions,
+      currentSessionId: currentSessionId ?? null,
+    });
+  });
+
   // Refresh sessions - just re-bootstrap
   const refreshSessions = async () => {
     await sync.bootstrap();
@@ -966,6 +995,10 @@ function App() {
         workspaceRoot={sync.workspaceRoot()}
         pendingPermissions={pendingPermissions}
         onPermissionResponse={handlePermissionResponse}
+        pendingQuestions={pendingQuestions}
+        onQuestionRespond={handleQuestionRespond}
+        onQuestionCancel={handleQuestionCancel}
+        onQuestionQuit={handleQuestionQuit}
         editingMessageId={editingMessageId()}
         editingText={editingText()}
         onStartEdit={handleStartEdit}

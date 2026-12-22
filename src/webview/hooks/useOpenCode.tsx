@@ -16,6 +16,7 @@ import {
 import { hasVscodeApi, vscode } from "../utils/vscode";
 import { proxyFetch } from "../utils/proxyFetch";
 import { proxyEventSource } from "../utils/proxyEventSource";
+import { logger } from "../utils/logger";
 
 // Re-export types for convenience
 export type { Event, Agent, Session, SDKMessage, Part };
@@ -71,6 +72,7 @@ function createOpenCode() {
       
       // Handle error messages from host
       if (data?.type === "error") {
+        logger.error("[OpenCode] Host error received", { message: data?.message });
         setHostError(data.message ?? "An unknown error occurred");
         return;
       }
@@ -78,7 +80,18 @@ function createOpenCode() {
       // Support both legacy 'init' and future 'server-url' message types
       if (data?.type === "init" || data?.type === "server-url") {
         const url = data.serverUrl ?? data.url;
-        if (!url) return;
+        logger.info("[OpenCode] Received init message", {
+          type: data?.type,
+          hasUrl: !!url,
+          serverUrl: url,
+          workspaceRoot: data?.workspaceRoot,
+          currentSessionId: data?.currentSessionId,
+          ready: data?.ready,
+        });
+        if (!url) {
+          logger.error("[OpenCode] Init message missing serverUrl", { data });
+          return;
+        }
 
         // Store workspaceRoot for SSE subscriptions
         const wsRoot = data.workspaceRoot;
@@ -147,7 +160,11 @@ function createOpenCode() {
     const dir = workspaceRoot();
     if (!baseUrl) throw new Error("Not connected");
 
-    const url = new URL("/event", baseUrl);
+    // The SDK baseUrl already includes the /api prefix (e.g.
+    // http://127.0.0.1:4196/api). The event stream lives at /api/event —
+    // the bare /event path serves the web UI HTML, which ends the stream
+    // immediately and causes an endless reconnect loop.
+    const url = new URL("event", baseUrl.endsWith("/") ? baseUrl : `${baseUrl}/`);
     if (dir) {
       url.searchParams.set("directory", dir);
     }
@@ -182,6 +199,34 @@ function createOpenCode() {
     return c.permission.reply({
       reply: response,
       requestID: permissionId,
+      ...(dir ? { directory: dir } : {}),
+    });
+  }
+
+  // Respond to a question request (provide answers)
+  async function respondToQuestion(
+    requestID: string,
+    answers: string[][]
+  ) {
+    const c = client();
+    if (!c) throw new Error("Not connected");
+
+    const dir = workspaceRoot();
+    return c.question.reply({
+      requestID,
+      answers,
+      ...(dir ? { directory: dir } : {}),
+    });
+  }
+
+  // Reject a question request
+  async function rejectQuestion(requestID: string) {
+    const c = client();
+    if (!c) throw new Error("Not connected");
+
+    const dir = workspaceRoot();
+    return c.question.reject({
+      requestID,
       ...(dir ? { directory: dir } : {}),
     });
   }
@@ -226,6 +271,8 @@ function createOpenCode() {
     sendPrompt,
     subscribeToEvents,
     respondToPermission,
+    respondToQuestion,
+    rejectQuestion,
     revertToMessage,
   };
 }

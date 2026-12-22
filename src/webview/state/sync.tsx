@@ -17,7 +17,7 @@ import {
 import { createStore, produce } from "solid-js/store";
 import { useOpenCode, type Event, type SSEStatus } from "../hooks/useOpenCode";
 import { hasVscodeApi, vscode } from "../utils/vscode";
-import type { Message, Permission } from "../types";
+import type { Message, Permission, Question } from "../types";
 import { type SyncState, type SyncStatus, createEmptyState } from "./types";
 import { applyEvent, type EventHandlerContext } from "./eventHandlers";
 import { fetchBootstrapData, commitBootstrapData } from "./bootstrap";
@@ -151,6 +151,44 @@ function createSync() {
     return map;
   });
 
+  const questions = createMemo(() => {
+    const sessionId = currentSessionId();
+    if (!sessionId) return new Map<string, Question>();
+    const qs = store.question[sessionId] ?? [];
+    const map = new Map<string, Question>();
+    for (const q of qs) {
+      const key = q.tool?.callID || q.id;
+      map.set(key, q);
+    }
+    return map;
+  });
+
+  // Aggregate questions across current session and its children
+  const aggregatedQuestions = createMemo(() => {
+    const sessionId = currentSessionId();
+    if (!sessionId) return new Map<string, Question>();
+
+    const currentSession = store.sessions.find((s) => s.id === sessionId);
+
+    let rootId = sessionId;
+    if (currentSession?.parentID) {
+      rootId = currentSession.parentID;
+    }
+
+    const childSessions = store.sessions.filter((s) => s.parentID === rootId);
+    const relevantSessionIds = [rootId, ...childSessions.map((s) => s.id)];
+
+    const map = new Map<string, Question>();
+    for (const sid of relevantSessionIds) {
+      const qs = store.question[sid] ?? [];
+      for (const q of qs) {
+        const key = q.tool?.callID || q.id;
+        map.set(key, q);
+      }
+    }
+    return map;
+  });
+
   const isThinking = createMemo(() => {
     const sessionId = currentSessionId();
     return sessionId ? store.thinking[sessionId] ?? false : false;
@@ -179,7 +217,10 @@ function createSync() {
   async function bootstrap(): Promise<void> {
     const client = sdk.client();
     if (!client) {
-      console.warn("[Sync] Cannot bootstrap: SDK client not ready");
+      logger.warn("[Sync] Cannot bootstrap: SDK client not ready", {
+        isReady: sdk.isReady(),
+        hasClient: !!client,
+      });
       return;
     }
 
@@ -193,6 +234,11 @@ function createSync() {
     const thisToken = ++bootstrapToken;
     const startedForSession = sessionId;
 
+    logger.info("[Sync] Bootstrap starting", {
+      sessionId,
+      workspaceRoot,
+      serverStatus: store.status.status,
+    });
     setStore("status", { status: "bootstrapping" });
 
     const promise = (async () => {
@@ -210,12 +256,19 @@ function createSync() {
           return;
         }
 
+        logger.info("[Sync] Bootstrap fetched data", {
+          sessionId,
+          agentCount: data.agents.length,
+          sessionCount: data.sessions.length,
+          messageCount: data.messageList.length,
+          firstSessions: data.sessions.slice(0, 5).map((s) => s.id),
+        });
         commitBootstrapData(data, sessionId, setStore);
 
         // Flush any events that arrived during bootstrap
         flushEventQueue();
       } catch (err) {
-        console.error("[Sync] Bootstrap failed:", err);
+        logger.error("[Sync] Bootstrap failed", { sessionId, workspaceRoot, error: err });
         setStore("status", { status: "error", message: (err as Error).message });
         throw err;
       }
@@ -342,6 +395,8 @@ function createSync() {
     agents,
     permissions,
     aggregatedPermissions,
+    questions,
+    aggregatedQuestions,
     isThinking,
     sessionError,
     sessionStatus,

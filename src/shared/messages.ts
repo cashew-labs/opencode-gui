@@ -111,6 +111,35 @@ export const PermissionSchema = z.object({
 });
 export type Permission = z.infer<typeof PermissionSchema>;
 
+// Question requests from the OpenCode server (the `question` tool). These are
+// distinct from permissions: the agent asks the user a multiple-choice or
+// free-text question and waits for an answer.
+export const QuestionOptionSchema = z.object({
+  label: z.string(),
+  description: z.string(),
+});
+export type QuestionOption = z.infer<typeof QuestionOptionSchema>;
+
+export const QuestionInfoSchema = z.object({
+  question: z.string(),
+  header: z.string(),
+  options: z.array(QuestionOptionSchema),
+  multiple: z.boolean().optional(),
+  custom: z.boolean().optional(),
+});
+export type QuestionInfo = z.infer<typeof QuestionInfoSchema>;
+
+export const QuestionSchema = z.object({
+  id: z.string(),
+  sessionID: z.string(),
+  questions: z.array(QuestionInfoSchema),
+  tool: z.object({
+    messageID: z.string(),
+    callID: z.string(),
+  }).optional(),
+});
+export type Question = z.infer<typeof QuestionSchema>;
+
 export const ContextInfoSchema = z.object({
   usedTokens: z.number(),
   limitTokens: z.number(),
@@ -194,6 +223,32 @@ export const HostMessageSchema = z.discriminatedUnion("type", [
     type: z.literal("search-files-result"),
     files: z.array(z.string()),
   }),
+  z.object({
+    type: z.literal("mcp-questions"),
+    questions: z.array(
+      z.object({
+        request: z.object({
+          id: z.string(),
+          sessionID: z.string(),
+          questions: z.array(
+            z.object({
+              question: z.string(),
+              header: z.string(),
+              options: z.array(z.object({ label: z.string(), description: z.string() })),
+              multiple: z.boolean().optional(),
+              custom: z.boolean().optional(),
+            })
+          ),
+        }),
+        status: z.string(),
+        stale: z.boolean(),
+        firstSeenAt: z.number(),
+        directory: z.string().optional(),
+        sessionActive: z.boolean().nullable().optional(),
+        provider: z.literal("mcp").optional(),
+      })
+    ),
+  }),
 ]);
 export type HostMessage = z.infer<typeof HostMessageSchema>;
 
@@ -226,6 +281,13 @@ export const WebviewMessageSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("search-files"),
     query: z.string(),
+  }),
+  // Forwarded by the chat webview so the Questions sidebar view can show
+  // the same pending questions (and the current conversation for its filter).
+  z.object({
+    type: z.literal("questions-state"),
+    questions: z.array(QuestionSchema),
+    currentSessionId: z.string().nullish(),
   }),
 ]);
 export type WebviewMessage = z.infer<typeof WebviewMessageSchema>;

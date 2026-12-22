@@ -1,6 +1,6 @@
 
 import { For, Show, createMemo, type Accessor } from "solid-js";
-import type { Message, Permission, MessagePart } from "../types";
+import type { Message, Permission, Question, MessagePart } from "../types";
 import { MessagePartRenderer } from "./MessagePartRenderer";
 import { isRenderablePart } from "./MessagePartRenderer";
 import { Streamdown } from "../lib/streamdown";
@@ -14,6 +14,10 @@ interface MessageItemProps {
   workspaceRoot?: string;
   pendingPermissions?: Accessor<Map<string, Permission>>;
   onPermissionResponse?: (permissionId: string, response: "once" | "always" | "reject") => void;
+  pendingQuestions?: Accessor<Map<string, Question>>;
+  onQuestionRespond?: (requestId: string, answers: string[][]) => void;
+  onQuestionCancel?: (requestId: string) => void;
+  onQuestionQuit?: (requestId: string) => void;
   isStreaming?: boolean;
 }
 
@@ -144,7 +148,7 @@ export function MessageItem(props: MessageItemProps) {
               }
             >
               <For each={renderableParts()}>
-                {(part) => <MessagePartRenderer part={part} workspaceRoot={props.workspaceRoot} pendingPermissions={props.pendingPermissions} onPermissionResponse={props.onPermissionResponse} isStreaming={props.isStreaming} />}
+                {(part) => <MessagePartRenderer part={part} workspaceRoot={props.workspaceRoot} pendingPermissions={props.pendingPermissions} onPermissionResponse={props.onPermissionResponse} pendingQuestions={props.pendingQuestions} onQuestionRespond={props.onQuestionRespond} onQuestionCancel={props.onQuestionCancel} onQuestionQuit={props.onQuestionQuit} isStreaming={props.isStreaming} />}
               </For>
             </Show>
           </Show>

@@ -19,6 +19,7 @@ import type {
 } from "../types";
 import type { SyncState, SessionStatus } from "./types";
 import { extractTextFromParts } from "./utils";
+import { logger } from "../utils/logger";
 
 /** API response for session.messages endpoint */
 interface MessageWithParts {
@@ -118,11 +119,26 @@ export async function fetchBootstrapData(ctx: BootstrapContext): Promise<Bootstr
       ? client.session.status(workspaceRoot ? { directory: workspaceRoot } : undefined)
       : Promise.resolve<{ data?: { [key: string]: any } }>({ data: {} });
 
+  logger.info("[Bootstrap] Fetching agents/sessions/status", {
+    workspaceRoot,
+    sessionId,
+    hasStatusFn: typeof client.session.status === "function",
+  });
   const [agentsRes, sessionsRes, sessionStatusRes] = await Promise.all([
     client.app.agents(),
     client.session.list(workspaceRoot ? { directory: workspaceRoot } : undefined),
     sessionStatusPromise,
   ]);
+  logger.info("[Bootstrap] Raw responses received", {
+    agentsCount: (agentsRes?.data ?? []).length,
+    sessionsRawCount: (sessionsRes?.data ?? []).length,
+    sessionsRawSample: (sessionsRes?.data ?? []).slice(0, 5).map((s) => ({
+      id: s?.id,
+      parentID: s?.parentID,
+      title: s?.title,
+      directory: (s as any)?.location?.directory ?? s?.directory,
+    })),
+  });
 
   const agents = (agentsRes?.data ?? [])
     .filter((a): a is SDKAgent => 
@@ -134,6 +150,11 @@ export async function fetchBootstrapData(ctx: BootstrapContext): Promise<Bootstr
     .filter((s): s is SDKSession => !!s?.id && !s.parentID)
     .map(toSession)
     .sort((a, b) => a.id.localeCompare(b.id));
+  logger.info("[Bootstrap] Sessions after filter", {
+    rawCount: (sessionsRes?.data ?? []).length,
+    filteredCount: sessions.length,
+    filteredSample: sessions.slice(0, 5).map((s) => s.id),
+  });
 
   let messageList: Message[] = [];
   let contextInfo: ContextInfo | null = null;

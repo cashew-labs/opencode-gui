@@ -1,6 +1,6 @@
 
 import { For, Show, createSignal, onMount, onCleanup, createEffect, createMemo, on, type Accessor } from "solid-js";
-import type { Message, Permission } from "../types";
+import type { Message, Permission, Question } from "../types";
 import { MessageItem } from "./MessageItem";
 import { EditableUserMessage } from "./EditableUserMessage";
 import { ThinkingIndicator } from "./ThinkingIndicator";
@@ -12,6 +12,10 @@ interface MessageListProps {
   workspaceRoot?: string;
   pendingPermissions?: Accessor<Map<string, Permission>>;
   onPermissionResponse?: (permissionId: string, response: "once" | "always" | "reject") => void;
+  pendingQuestions?: Accessor<Map<string, Question>>;
+  onQuestionRespond?: (requestId: string, answers: string[][]) => void;
+  onQuestionCancel?: (requestId: string) => void;
+  onQuestionQuit?: (requestId: string) => void;
   editingMessageId?: string | null;
   editingText?: string;
   onStartEdit?: (messageId: string, text: string) => void;
@@ -252,6 +256,10 @@ export function MessageList(props: MessageListProps) {
               workspaceRoot={props.workspaceRoot} 
               pendingPermissions={props.pendingPermissions} 
               onPermissionResponse={props.onPermissionResponse} 
+              pendingQuestions={props.pendingQuestions}
+              onQuestionRespond={props.onQuestionRespond}
+              onQuestionCancel={props.onQuestionCancel}
+              onQuestionQuit={props.onQuestionQuit}
               isStreaming={isStreaming()} 
             />
           </div>

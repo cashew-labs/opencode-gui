@@ -1,6 +1,6 @@
 
 import type { Accessor } from "solid-js";
-import type { MessagePart, Permission } from "../types";
+import type { MessagePart, Permission, Question } from "../types";
 import { TextBlock } from "./parts/TextBlock";
 import { ReasoningBlock } from "./parts/ReasoningBlock";
 import { ToolCall } from "./parts/ToolCall";
@@ -13,6 +13,10 @@ interface MessagePartRendererProps {
   workspaceRoot?: string;
   pendingPermissions?: Accessor<Map<string, Permission>>;
   onPermissionResponse?: (permissionId: string, response: "once" | "always" | "reject") => void;
+  pendingQuestions?: Accessor<Map<string, Question>>;
+  onQuestionRespond?: (requestId: string, answers: string[][]) => void;
+  onQuestionCancel?: (requestId: string) => void;
+  onQuestionQuit?: (requestId: string) => void;
   isStreaming?: boolean;
 }
 
@@ -41,7 +45,7 @@ export function MessagePartRenderer(props: MessagePartRendererProps) {
     case "reasoning":
       return <ReasoningBlock part={props.part} />;
     case "tool":
-      return <ToolCall part={props.part} workspaceRoot={props.workspaceRoot} pendingPermissions={props.pendingPermissions} onPermissionResponse={props.onPermissionResponse} />;
+      return <ToolCall part={props.part} workspaceRoot={props.workspaceRoot} pendingPermissions={props.pendingPermissions} onPermissionResponse={props.onPermissionResponse} pendingQuestions={props.pendingQuestions} onQuestionRespond={props.onQuestionRespond} onQuestionCancel={props.onQuestionCancel} onQuestionQuit={props.onQuestionQuit} />;
     case "step-start":
     case "step-finish":
       return null;

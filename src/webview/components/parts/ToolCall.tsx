@@ -1,5 +1,5 @@
 import { Match, Switch, type Accessor } from "solid-js";
-import type { MessagePart, Permission } from "../../types";
+import type { MessagePart, Permission, Question } from "../../types";
 import { ReadToolCall } from "./ReadToolCall";
 import { EditToolCall } from "./EditToolCall";
 import { GrepToolCall } from "./GrepToolCall";
@@ -9,6 +9,7 @@ import { ListToolCall } from "./ListToolCall";
 import { WebfetchToolCall } from "./WebfetchToolCall";
 import { TodoToolCall } from "./TodoToolCall";
 import { TaskToolCall } from "./TaskToolCall";
+import { QuestionToolCall } from "./QuestionToolCall";
 import { GenericToolCall } from "./GenericToolCall";
 
 interface ToolCallProps {
@@ -19,6 +20,10 @@ interface ToolCallProps {
     permissionId: string,
     response: "once" | "always" | "reject",
   ) => void;
+  pendingQuestions?: Accessor<Map<string, Question>>;
+  onQuestionRespond?: (requestId: string, answers: string[][]) => void;
+  onQuestionCancel?: (requestId: string) => void;
+  onQuestionQuit?: (requestId: string) => void;
 }
 
 export function ToolCall(props: ToolCallProps) {
@@ -52,6 +57,9 @@ export function ToolCall(props: ToolCallProps) {
       </Match>
       <Match when={tool() === "task"}>
         <TaskToolCall {...props} />
+      </Match>
+      <Match when={tool() === "question"}>
+        <QuestionToolCall {...props} />
       </Match>
       <Match when={true}>
         <GenericToolCall {...props} />

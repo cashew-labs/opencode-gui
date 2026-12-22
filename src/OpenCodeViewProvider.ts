@@ -2,6 +2,7 @@ import * as vscode from "vscode";
 import { execFile } from "child_process";
 import { OpenCodeService } from "./OpenCodeService";
 import { getLogger } from "./extension";
+import type { QuestionViewProvider } from "./QuestionViewProvider";
 import type {
   HostMessage,
   WebviewMessage,
@@ -41,6 +42,13 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
     private readonly _openCodeService: OpenCodeService,
     private readonly _globalState: vscode.Memento,
   ) {}
+
+  /** Optional sink for forwarding chat questions to the Questions sidebar. */
+  private _questionSink?: QuestionViewProvider;
+
+  public setQuestionSink(sink: QuestionViewProvider) {
+    this._questionSink = sink;
+  }
 
   public resolveWebviewView(
     webviewView: vscode.WebviewView,
@@ -156,7 +164,18 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
       case "search-files":
         await this._handleSearchFiles(message.query);
         break;
+      case "questions-state":
+        this._handleQuestionsState(message);
+        break;
     }
+  }
+
+  private _handleQuestionsState(message: WebviewMessage) {
+    if (message.type !== "questions-state") return;
+    if (!this._questionSink) return;
+    const map = new Map(message.questions.map((q) => [q.id, q]));
+    this._questionSink.setOpenCodeQuestions(map);
+    this._questionSink.setCurrentSession(message.currentSessionId ?? null);
   }
 
   private async _handleOpenFile(
