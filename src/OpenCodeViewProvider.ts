@@ -17,6 +17,7 @@ import {
 } from "./transport/SseClient";
 
 const LAST_AGENT_KEY = "opencode.lastUsedAgent";
+const LAST_SESSION_KEY = "opencode.lastSessionId";
 
 interface DevServerConfig {
   origin: string;
@@ -141,6 +142,9 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
       case "agent-changed":
         await this._handleAgentChanged(message.agent);
         break;
+      case "session-changed":
+        await this._handleSessionChanged(message.sessionId ?? null);
+        break;
       case "open-file":
         await this._handleOpenFile(
           message.url,
@@ -243,7 +247,9 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
   private async _handleReady() {
     try {
       const currentSessionId =
-        this._openCodeService.getCurrentSessionId() ?? undefined;
+        this._openCodeService.getCurrentSessionId() ??
+        this._globalState.get<string | undefined>(LAST_SESSION_KEY) ??
+        undefined;
       const currentSessionTitle =
         this._openCodeService.getCurrentSessionTitle();
 
@@ -300,6 +306,17 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
     await this._globalState.update(LAST_AGENT_KEY, agent);
     const logger = getLogger();
     logger.info("[ViewProvider] Agent selection persisted:", agent);
+  }
+
+  private async _handleSessionChanged(sessionId: string | null) {
+    const logger = getLogger();
+    if (sessionId) {
+      await this._globalState.update(LAST_SESSION_KEY, sessionId);
+      logger.info("[ViewProvider] Current session persisted:", sessionId);
+    } else {
+      await this._globalState.update(LAST_SESSION_KEY, undefined);
+      logger.info("[ViewProvider] Current session cleared");
+    }
   }
 
   // SSE Proxy handlers using resilient SseClient

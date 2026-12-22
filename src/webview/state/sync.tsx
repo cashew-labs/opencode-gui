@@ -16,6 +16,7 @@ import {
 } from "solid-js";
 import { createStore, produce } from "solid-js/store";
 import { useOpenCode, type Event, type SSEStatus } from "../hooks/useOpenCode";
+import { hasVscodeApi, vscode } from "../utils/vscode";
 import type { Message, Permission } from "../types";
 import { type SyncState, type SyncStatus, createEmptyState } from "./types";
 import { applyEvent, type EventHandlerContext } from "./eventHandlers";
@@ -88,6 +89,11 @@ function createSync() {
       }
     }
     setCurrentSessionIdInternal(id);
+    // Persist the active session so the conversation survives webview reloads
+    // (e.g. when toggling focus away from the OpenCode view and back).
+    if (hasVscodeApi) {
+      vscode.postMessage({ type: "session-changed", sessionId: id });
+    }
   }
 
   // Plain function (NOT createMemo) so that every reactive consumer directly
