@@ -1,7 +1,7 @@
 // Shared OpenCode server constants. QuestionGate owns the server process; the
 // OpenCode GUI extension connects to it instead of spawning its own. Keep these
 // in sync with QuestionGate's src/opencode-server.ts.
-export const OPENCODE_SERVER_PORT = 4096;
+export const OPENCODE_SERVER_PORT = 4196;
 export const OPENCODE_SERVER_PASSWORD = "localdev";
 // Base URL for the JSON API. The v2 server serves the web UI at / and the
 // JSON API under /api, but the SDK client paths are relative (e.g. "/session"),
