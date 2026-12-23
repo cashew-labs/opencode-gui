@@ -1,4 +1,5 @@
 import type { Permission } from "../../shared/messages";
+import { relativeToDirectory } from "../utils/directoryPath";
 
 interface PermissionPromptProps {
   permission: Permission;
@@ -13,9 +14,10 @@ function normalizePath(input?: string, workspaceRoot?: string): string {
   const isAbsolute = input.startsWith("/") || /^[a-zA-Z]:/.test(input);
   
   // If we have a workspace root and the path is within it, show relative
-  if (workspaceRoot && isAbsolute && input.startsWith(workspaceRoot)) {
-    const relative = input.slice(workspaceRoot.length);
-    return relative.startsWith("/") ? relative.slice(1) : relative;
+  if (workspaceRoot && isAbsolute) {
+    const relative = relativeToDirectory(input, workspaceRoot);
+    // The workspace root itself has an empty relative path: Show it in full
+    if (relative) return relative;
   }
   
   // Show home directory as ~

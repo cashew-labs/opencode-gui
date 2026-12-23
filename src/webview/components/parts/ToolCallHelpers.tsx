@@ -1,6 +1,7 @@
 import { createMemo } from "solid-js";
 import { Show } from "solid-js";
 import type { ToolState, MessagePart, Permission } from "../../types";
+import { relativeToDirectory } from "../../utils/directoryPath";
 
 export function toRelativePath(
   absolutePath: string | undefined,
@@ -8,21 +9,10 @@ export function toRelativePath(
 ): string | undefined {
   if (!absolutePath || !workspaceRoot) return absolutePath;
 
-  // Ensure paths have consistent separators
-  const normalizedAbsolute = absolutePath.replace(/\\/g, "/");
-  const normalizedRoot = workspaceRoot.replace(/\\/g, "/");
+  const relativePath = relativeToDirectory(absolutePath, workspaceRoot);
+  if (relativePath === undefined) return absolutePath;
 
-  // Check if the path starts with the workspace root
-  if (normalizedAbsolute.startsWith(normalizedRoot)) {
-    let relativePath = normalizedAbsolute.slice(normalizedRoot.length);
-    // Remove leading slash if present
-    if (relativePath.startsWith("/")) {
-      relativePath = relativePath.slice(1);
-    }
-    return relativePath || ".";
-  }
-
-  return absolutePath;
+  return relativePath || ".";
 }
 
 export function splitFilePath(filePath: string): {

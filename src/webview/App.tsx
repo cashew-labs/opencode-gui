@@ -42,6 +42,7 @@ import { vscode } from "./utils/vscode";
 import { Id } from "./utils/id";
 import { logger } from "./utils/logger";
 import { extractMentions } from "./utils/editorContent";
+import { isSameDirectory } from "./utils/directoryPath";
 import {
   encodeFileMentionReference,
   parseFileMentionReference,
@@ -330,7 +331,9 @@ function App() {
         if (s.parentID) return false;
         
         // Filter to sessions in the same repo/worktree
-        if (root && s.directory !== root) return false;
+        // The server's directory and the VSCode workspace root can spell the
+        // same Windows path differently (drive-letter case, slash direction)
+        if (root && !isSameDirectory(s.directory, root)) return false;
         
         return true;
       })
