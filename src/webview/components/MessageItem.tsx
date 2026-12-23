@@ -1,6 +1,7 @@
 
 import { For, Show, createMemo, type Accessor } from "solid-js";
 import type { Message, Permission, Question, MessagePart } from "../types";
+import type { ImageAttachmentLike } from "./MessageList";
 import { MessagePartRenderer } from "./MessagePartRenderer";
 import { isRenderablePart } from "./MessagePartRenderer";
 import { Streamdown } from "../lib/streamdown";
@@ -19,6 +20,9 @@ interface MessageItemProps {
   onQuestionCancel?: (requestId: string) => void;
   onQuestionQuit?: (requestId: string) => void;
   isStreaming?: boolean;
+  // Incoming images for this message (host-resolved webview URIs).
+  images?: ImageAttachmentLike[];
+  onOpenImage?: (image: ImageAttachmentLike) => void;
 }
 
 export function MessageItem(props: MessageItemProps) {
@@ -100,6 +104,26 @@ export function MessageItem(props: MessageItemProps) {
       <div class={`message message--${props.message.type}`} role="article" aria-label={`${props.message.type} message`}>
         <div class="message-content">
           <Show when={isUser()}>
+            <Show when={(props.images?.length ?? 0) > 0}>
+              <div class="message-images">
+                <For each={props.images ?? []}>
+                  {(image) => (
+                    <button
+                      type="button"
+                      class="message-image"
+                      title={`${image.name} — ${image.mime}${image.size ? `, ${(image.size / 1024).toFixed(0)} KB` : ""}`}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        props.onOpenImage?.(image);
+                      }}
+                    >
+                      <img class="message-image__thumb" src={image.url} alt={image.name} loading="lazy" />
+                      <span class="message-image__caption">{image.name}</span>
+                    </button>
+                  )}
+                </For>
+              </div>
+            </Show>
             <Show when={userAttachments().length > 0}>
               <div class="message-attachments">
                 <For each={userAttachments()}>

@@ -21,6 +21,12 @@ interface InputBarProps {
   onEditQueuedMessage: (id: string) => void;
   attachments: InputAttachment[];
   onRemoveAttachment: (id: string) => void;
+  // Image attachments (outgoing): thumbnails with remove, plus add/paste/drop.
+  images: InputImage[];
+  onRemoveImage: (id: string) => void;
+  onAddImages: () => void;
+  onPasteImages: (event: ClipboardEvent) => void;
+  onDropImages: (event: DragEvent) => void;
   onFileMentionClick?: (filePath: string) => void;
   editorRef?: (methods: TiptapEditorMethods) => void;
 }
@@ -29,6 +35,14 @@ interface InputAttachment {
   id: string;
   label: string;
   title?: string;
+}
+
+export interface InputImage {
+  id: string;
+  label: string;
+  title?: string;
+  url: string;
+  mime: string;
 }
 
 export function InputBar(props: InputBarProps) {
@@ -81,6 +95,28 @@ export function InputBar(props: InputBarProps) {
     });
   });
 
+  // Drag-and-drop images onto the input bar.
+  const [dragOver, setDragOver] = createSignal(false);
+
+  const handleDragOver = (event: DragEvent) => {
+    if (!event.dataTransfer?.types.includes("Files")) return;
+    event.preventDefault();
+    setDragOver(true);
+  };
+
+  const handleDragLeave = (event: DragEvent) => {
+    if (event.currentTarget === event.target) setDragOver(false);
+  };
+
+  const handleDrop = (event: DragEvent) => {
+    setDragOver(false);
+    props.onDropImages(event);
+  };
+
+  const handlePaste = (event: ClipboardEvent) => {
+    props.onPasteImages(event);
+  };
+
   const handleSubmit = (e: Event) => {
     e.preventDefault();
     if (props.isThinking && !props.value.trim()) {
@@ -104,7 +140,7 @@ export function InputBar(props: InputBarProps) {
     }
   };
 
-  const hasText = () => props.value.trim().length > 0;
+  const hasText = () => props.value.trim().length > 0 || props.images.length > 0;
   const showQueueButton = () => props.isThinking && hasText() && isShiftHeld();
   const showSubmitButton = () => !props.isThinking || hasText();
   const showStopButton = () => props.isThinking && !hasText();
@@ -120,6 +156,11 @@ export function InputBar(props: InputBarProps) {
                 onClick={() => props.onEditQueuedMessage(message.id)}
               >
                 <span class="queued-message__text">{message.text}</span>
+                <Show when={message.images.length > 0}>
+                  <span class="queued-message__images" title={`${message.images.length} image(s)`}>
+                    🖼 {message.images.length}
+                  </span>
+                </Show>
                 <button
                   type="button"
                   class="queued-message__remove"
@@ -138,7 +179,35 @@ export function InputBar(props: InputBarProps) {
           </For>
         </div>
       </Show>
-      <form class="input-container" onSubmit={handleSubmit} onClick={handleContainerClick}>
+      <form
+        class={`input-container${dragOver() ? " input-container--dragover" : ""}`}
+        onSubmit={handleSubmit}
+        onClick={handleContainerClick}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+        onPaste={handlePaste}
+      >
+        <Show when={props.images.length > 0}>
+          <div class="input-images">
+            <For each={props.images}>
+              {(image) => (
+                <div class="input-image" title={image.title ?? image.label}>
+                  <img class="input-image__thumb" src={image.url} alt={image.label} />
+                  <span class="input-image__name">{image.label}</span>
+                  <button
+                    type="button"
+                    class="input-image__remove"
+                    onClick={() => props.onRemoveImage(image.id)}
+                    aria-label={`Remove ${image.label}`}
+                  >
+                    ×
+                  </button>
+                </div>
+              )}
+            </For>
+          </div>
+        </Show>
         <Show when={props.attachments.length > 0}>
           <div class="input-attachments">
             <For each={props.attachments}>
@@ -171,6 +240,20 @@ export function InputBar(props: InputBarProps) {
           }}
         />
         <div class="input-buttons">
+          <button
+            type="button"
+            class="shortcut-button shortcut-button--image"
+            onClick={() => props.onAddImages()}
+            disabled={props.disabled}
+            aria-label="Attach image"
+            title="Attach an image (or paste / drop one)"
+          >
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
+              <rect x="1.5" y="2.5" width="13" height="11" rx="1.5" />
+              <circle cx="5.5" cy="6" r="1.3" />
+              <path d="M2.5 12l3.6-3.6 2.7 2.7 2.2-2.2 2.5 2.5" />
+            </svg>
+          </button>
           <Show when={props.agents.length > 0 && !props.isThinking}>
             <AgentSwitcher
               agents={props.agents}

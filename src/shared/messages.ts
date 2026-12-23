@@ -249,6 +249,41 @@ export const HostMessageSchema = z.discriminatedUnion("type", [
       })
     ),
   }),
+  // Cached Splash activity for a messageId (retry path / partial display).
+  z.object({
+    type: z.literal("splash-cache"),
+    messageId: z.string(),
+    ok: z.boolean(),
+    status: z.enum(["in_flight", "completed", "failed"]).optional(),
+    events: z
+      .array(
+        z.object({
+          at: z.number(),
+          kind: z.string(),
+          partID: z.string().optional(),
+          tool: z.string().optional(),
+          text: z.string().optional(),
+        })
+      )
+      .optional(),
+    error: z.string().optional(),
+  }),
+  // Resolved incoming images for a message: webview-safe URIs plus metadata.
+  z.object({
+    type: z.literal("image-resolved"),
+    messageID: z.string(),
+    images: z.array(
+      z.object({
+        id: z.string(),
+        name: z.string(),
+        mime: z.string(),
+        url: z.string(),
+        size: z.number().optional(),
+        origin: z.enum(["outgoing", "incoming"]),
+        messageID: z.string().optional()
+      })
+    ),
+  }),
 ]);
 export type HostMessage = z.infer<typeof HostMessageSchema>;
 
@@ -288,6 +323,58 @@ export const WebviewMessageSchema = z.discriminatedUnion("type", [
     type: z.literal("questions-state"),
     questions: z.array(QuestionSchema),
     currentSessionId: z.string().nullish(),
+  }),
+  // MessageId retry protocol: register/refresh a messageId with QuestionGate
+  // so timeouts can be retried with cached partial events instead of
+  // duplicating work.
+  z.object({
+    type: z.literal("message-track"),
+    messageId: z.string(),
+    sessionId: z.string().nullish(),
+  }),
+  z.object({
+    type: z.literal("message-complete"),
+    messageId: z.string(),
+    status: z.enum(["completed", "failed"]),
+    detail: z.string().optional(),
+  }),
+  // Manual retry of an in-flight message with the same messageId.
+  z.object({
+    type: z.literal("message-retry"),
+    messageId: z.string(),
+  }),
+  // Image attachments: outgoing images are mirrored into the QuestionGate
+  // image store; incoming images are resolved from the store into
+  // webview-safe URIs; image-open shows a stored image at full size.
+  z.object({
+    type: z.literal("image-store"),
+    image: z.object({
+      id: z.string(),
+      name: z.string(),
+      mime: z.string(),
+      url: z.string(),
+      size: z.number().optional(),
+      origin: z.enum(["outgoing", "incoming"]),
+      messageID: z.string().optional()
+    }),
+    messageId: z.string().optional()
+  }),
+  z.object({
+    type: z.literal("image-resolve"),
+    messageID: z.string(),
+    imageIds: z.array(z.string())
+  }),
+  z.object({
+    type: z.literal("image-open"),
+    image: z.object({
+      id: z.string(),
+      name: z.string(),
+      mime: z.string(),
+      url: z.string(),
+      size: z.number().optional(),
+      origin: z.enum(["outgoing", "incoming"]),
+      messageID: z.string().optional()
+    })
   }),
 ]);
 export type WebviewMessage = z.infer<typeof WebviewMessageSchema>;

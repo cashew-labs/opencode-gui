@@ -1,7 +1,10 @@
 import * as vscode from "vscode";
+import * as path from "path";
 import { execFile } from "child_process";
 import { OpenCodeService } from "./OpenCodeService";
 import { getLogger } from "./extension";
+import { QuestionGateClient } from "./QuestionGateClient";
+import { ImageStore, toWebviewImageUri } from "./ImageStore";
 import type { QuestionViewProvider } from "./QuestionViewProvider";
 import type {
   HostMessage,
@@ -11,6 +14,7 @@ import type {
 import { parseWebviewMessage } from "./shared/messages";
 import { parseFileReferenceTarget } from "./shared/fileReferences";
 import { opencodeAuthHeader } from "./shared/opencodeServer";
+import { extractMessageIdFromBody } from "./shared/messageId";
 import {
   SseClient,
   SseConnectionState,
@@ -36,12 +40,17 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
   private _proxyFetchControllers = new Map<string, AbortController>();
   private _webviewReady = false;
   private _pendingMessages: HostMessage[] = [];
+  private _questionGate = new QuestionGateClient();
+  private _imageStore: ImageStore;
 
   constructor(
     private readonly _extensionUri: vscode.Uri,
     private readonly _openCodeService: OpenCodeService,
     private readonly _globalState: vscode.Memento,
-  ) {}
+    storageRoot?: string
+  ) {
+    this._imageStore = new ImageStore(path.join(storageRoot ?? _globalStateUriRoot(_globalState), "images"));
+  }
 
   /** Optional sink for forwarding chat questions to the Questions sidebar. */
   private _questionSink?: QuestionViewProvider;
@@ -167,7 +176,177 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
       case "questions-state":
         this._handleQuestionsState(message);
         break;
+      case "message-track":
+        await this._handleMessageTrack(message);
+        break;
+      case "message-complete":
+        await this._handleMessageComplete(message);
+        break;
+      case "message-retry":
+        await this._handleMessageRetry(message);
+        break;
+      case "image-store":
+        await this._handleImageStore(message);
+        break;
+      case "image-resolve":
+        await this._handleImageResolve(message);
+        break;
+      case "image-open":
+        await this._handleImageOpen(message);
+        break;
     }
+  }
+
+  /**
+   * Mirror an outgoing image into the QuestionGate image store and, when it
+   * belongs to a messageId, keep it attached to that message so a retry can
+   * resolve the same bytes.
+   */
+  private async _handleImageStore(message: WebviewMessage) {
+    if (message.type !== "image-store") return;
+    const logger = getLogger();
+    try {
+      const stored = await this._imageStore.put({
+        ...message.image,
+        messageId: message.messageId ?? message.image.messageID
+      });
+      logger.info("[ViewProvider] image stored", {
+        id: stored.id,
+        name: stored.name,
+        mime: stored.mime,
+        size: stored.size,
+        messageId: stored.messageId
+      });
+      // Push the stored record back so the webview can render it from the
+      // store rather than holding the data URL in memory.
+      this._sendMessage({
+        type: "image-resolved",
+        messageID: message.messageId ?? message.image.messageID ?? "",
+        images: [this._toWebviewImage(stored)]
+      } as HostMessage);
+    } catch (error) {
+      logger.error("[ViewProvider] image store failed", {
+        error: error instanceof Error ? error.message : String(error)
+      });
+    }
+  }
+
+  /** Resolve stored images for a message into webview-loadable URIs. */
+  private async _handleImageResolve(message: WebviewMessage) {
+    if (message.type !== "image-resolve") return;
+    const view = this._view;
+    if (!view) return;
+    const images = this._imageStore
+      .list(message.messageID)
+      .filter((image) => message.imageIds.length === 0 || message.imageIds.includes(image.id))
+      .map((image) => this._toWebviewImage(image));
+    this._sendMessage({
+      type: "image-resolved",
+      messageID: message.messageID,
+      images
+    } as HostMessage);
+  }
+
+  /** Show a stored image at full size in the default viewer. */
+  private async _handleImageOpen(message: WebviewMessage) {
+    if (message.type !== "image-open") return;
+    const file =
+      message.image.messageID && this._imageStore.pathOf(message.image.messageID, message.image.id);
+    if (file) {
+      await vscode.commands.executeCommand("vscode.open", vscode.Uri.file(file));
+      return;
+    }
+    if (message.image.url.startsWith("data:")) {
+      // Not stored yet: write it through the store, then open.
+      const stored = await this._imageStore.put({ ...message.image });
+      await vscode.commands.executeCommand("vscode.open", vscode.Uri.file(stored.file));
+      return;
+    }
+    await vscode.env.openExternal(vscode.Uri.parse(message.image.url));
+  }
+
+  private _toWebviewImage(stored: {
+    id: string;
+    name: string;
+    mime: string;
+    size?: number;
+    file: string;
+    origin: "outgoing" | "incoming";
+    messageId?: string;
+  }) {
+    const view = this._view;
+    const url = view
+      ? toWebviewImageUri(view.webview, stored.file, stored.mime)
+      : stored.file;
+    return {
+      id: stored.id,
+      name: stored.name,
+      mime: stored.mime,
+      url,
+      size: stored.size,
+      origin: stored.origin,
+      messageID: stored.messageId
+    };
+  }
+
+  /**
+   * MessageId retry protocol: register the messageId with QuestionGate before
+   * the prompt is sent. The daemon dedups by messageId, so a retry after a
+   * timeout returns cached partial events instead of duplicating work. When
+   * the daemon is unavailable this fails soft and the extension runs in
+   * direct mode (router-level dedup only).
+   */
+  private async _handleMessageTrack(message: WebviewMessage) {
+    if (message.type !== "message-track") return;
+    const logger = getLogger();
+    const workspaceRoot = this._openCodeService.getWorkspaceRoot();
+    const tracked = await this._questionGate.track(message.messageId, {
+      workspace: workspaceRoot,
+      sessionID: message.sessionId ?? undefined
+    });
+    logger.info("[ViewProvider] messageId tracked with QuestionGate", {
+      messageId: message.messageId,
+      tracked,
+      daemonAvailable: this._questionGate.isAvailable()
+    });
+  }
+
+  private async _handleMessageComplete(message: WebviewMessage) {
+    if (message.type !== "message-complete") return;
+    await this._questionGate.complete(message.messageId, message.status, message.detail);
+  }
+
+  /**
+   * Manual retry: fetch the cached partial events for a messageId and push
+   * them to the webview so the user sees the activity that already happened.
+   */
+  private async _handleMessageRetry(message: WebviewMessage) {
+    if (message.type !== "message-retry") return;
+    const logger = getLogger();
+    const cached = await this._questionGate.cachedEvents(message.messageId);
+    if (!cached) {
+      this._sendMessage({
+        type: "splash-cache",
+        messageId: message.messageId,
+        ok: false,
+        error: this._questionGate.isAvailable()
+          ? "QuestionGate has no cached events for that messageId."
+          : "QuestionGate daemon is unavailable; retrying directly against Splash."
+      } as HostMessage);
+      return;
+    }
+    logger.info("[ViewProvider] retry cache hit", {
+      messageId: message.messageId,
+      status: cached.status,
+      events: cached.events.length
+    });
+    this._sendMessage({
+      type: "splash-cache",
+      messageId: message.messageId,
+      ok: true,
+      status: cached.status,
+      events: cached.events
+    } as HostMessage);
   }
 
   private _handleQuestionsState(message: WebviewMessage) {
@@ -544,12 +723,21 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
     this._proxyFetchControllers.set(id, controller);
 
     try {
+      const requestHeaders: Record<string, string> = {
+        ...(init?.headers ?? {}),
+        Authorization: opencodeAuthHeader()
+      };
+      // MessageId retry protocol: when the request body carries a message_id
+      // (the SDK prompt body includes the client-generated messageID), mirror
+      // it as x-request-id so the Splash router dedups retries of the same
+      // logical message at the HTTP level too.
+      const messageId = extractMessageIdFromBody(init?.body);
+      if (messageId && !requestHeaders["x-request-id"]) {
+        requestHeaders["x-request-id"] = messageId;
+      }
       const res = await fetch(url, {
         method: init?.method,
-        headers: {
-          ...(init?.headers ?? {}),
-          Authorization: opencodeAuthHeader(),
-        },
+        headers: requestHeaders,
         body: init?.body,
         signal: controller.signal,
       });
@@ -701,4 +889,12 @@ function getNonce() {
     text += possible.charAt(Math.floor(Math.random() * possible.length));
   }
   return text;
+}
+
+/**
+ * Fallback storage root when the caller does not pass globalStorageUri:
+ * derive a stable directory from the extension URI so images still persist.
+ */
+function _globalStateUriRoot(_globalState: vscode.Memento): string {
+  return path.join(require("os").homedir(), ".opencode-vscode");
 }

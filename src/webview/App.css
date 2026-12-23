@@ -1670,3 +1670,146 @@ body.vscode-high-contrast {
   color: var(--foreground);
   background-color: var(--hover-background);
 }
+
+/* MessageId retry indicator (ThinkingIndicator) */
+.loading-indicator {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-sm, 8px);
+}
+
+.retry-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--spacing-sm, 8px);
+  font-family: inherit;
+  font-size: var(--font-size-sm, 12px);
+  color: var(--description-foreground);
+}
+
+.retry-indicator-text {
+  white-space: nowrap;
+}
+
+.retry-button {
+  font: inherit;
+  font-size: var(--font-size-sm, 12px);
+  color: var(--foreground);
+  background-color: var(--hover-background);
+  border: 1px solid var(--border, #444);
+  border-radius: 4px;
+  padding: 1px 8px;
+  cursor: pointer;
+}
+
+.retry-button:hover {
+  background-color: var(--list-hover-background, #333);
+}
+
+/* --- Image attachments (outgoing thumbnails, incoming renders) --- */
+
+.input-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--spacing-xs);
+  margin-bottom: var(--spacing-xs);
+}
+
+.input-image {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 4px;
+  border: 1px solid color-mix(in srgb, var(--vscode-badge-background, #4d4d4d) 40%, transparent);
+  border-radius: 4px;
+  background-color: var(--input-background-muted);
+  max-width: 220px;
+}
+
+.input-image__thumb {
+  width: 32px;
+  height: 32px;
+  object-fit: cover;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+
+.input-image__name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--font-size-small);
+  color: var(--foreground);
+}
+
+.input-image__remove {
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 0 2px;
+  line-height: 1;
+  opacity: 0.7;
+}
+
+.input-image__remove:hover {
+  opacity: 1;
+}
+
+.input-container--dragover {
+  outline: 2px dashed color-mix(in srgb, var(--vscode-focusBorder, #007fd4) 70%, transparent);
+  outline-offset: -2px;
+}
+
+.shortcut-button--image svg {
+  width: 14px;
+  height: 14px;
+  display: block;
+}
+
+.queued-message__images {
+  font-size: 11px;
+  opacity: 0.75;
+  margin-left: 4px;
+}
+
+/* Incoming image renders inside message bubbles */
+.message-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--spacing-xs);
+  padding-top: 4px;
+}
+
+.message-image {
+  position: relative;
+  border: 1px solid color-mix(in srgb, var(--vscode-panel-border, #444) 60%, transparent);
+  border-radius: 6px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--vscode-editor-background, #1e1e1e) 80%, transparent);
+  cursor: zoom-in;
+  padding: 0;
+}
+
+.message-image__thumb {
+  display: block;
+  max-width: 320px;
+  max-height: 320px;
+  object-fit: contain;
+}
+
+.message-image__caption {
+  display: block;
+  padding: 2px 6px;
+  font-size: 11px;
+  color: var(--description-foreground);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 320px;
+}
+
+.message-image:hover .message-image__thumb {
+  opacity: 0.9;
+}

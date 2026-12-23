@@ -142,6 +142,13 @@ function createOpenCode() {
     const c = client();
     if (!c) throw new Error("Not connected");
 
+    // MessageId retry protocol: register the messageId with QuestionGate
+    // before sending so a timeout retry can be answered from the cached
+    // partial events instead of duplicating the work.
+    if (messageID) {
+      vscode.postMessage({ type: "message-track", messageId: messageID, sessionId });
+    }
+
     return c.session.prompt({
       sessionID: sessionId,
       parts: [{ type: "text", text }, ...extraParts],

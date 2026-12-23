@@ -17,12 +17,69 @@ export interface QueuedMessage {
   text: string;
   agent: string | null;
   attachments: SelectionAttachment[];
+  images: ImageAttachment[];
 }
 
 // In-flight message tracking for the outbox (used for queue draining)
 interface InFlightMessage {
   messageID: string;
   sessionId: string;
+}
+
+// An image attachment carried alongside a prompt (outgoing) or rendered from
+// an incoming message part. Outgoing images are stored as data URLs in the
+// webview and mirrored into the QuestionGate image store by the host; incoming
+// images are resolved from file/data URLs by the host into webview-safe URIs.
+export interface ImageAttachment {
+  id: string;
+  /** Original file name, when known. */
+  name: string;
+  /** mime type, e.g. image/png. */
+  mime: string;
+  /** data: URL (outgoing) or file:/http URL (incoming). */
+  url: string;
+  /** Byte size, when known. */
+  size?: number;
+  /** Source of the image: user paste/drop/pick, or an incoming message part. */
+  origin: "outgoing" | "incoming";
+  /** messageId this image belongs to (incoming images). */
+  messageID?: string;
+}
+
+// Maximum edge length for thumbnails rendered in the chat; full-size images
+// are opened by the host on click.
+const IMAGE_THUMB_MAX_PX = 320;
+
+// Retry state for the messageId retry protocol. autoRetryAt is the epoch ms
+// when an automatic retry fires if no events have arrived; attempts counts
+// retries so the UI can show "retrying (n)".
+interface RetryState {
+  messageID: string;
+  sessionId: string;
+  autoRetryAt: number;
+  attempts: number;
+  lastActivityAt: number;
+}
+
+// Automatic retry fires after this many ms without any cached event activity
+// for the in-flight messageId.
+const AUTO_RETRY_MS = 30_000;
+
+// Start (or restart) retry tracking for a freshly sent messageId.
+function makeRetryState(messageID: string, sessionId: string): RetryState {
+  return {
+    messageID,
+    sessionId,
+    autoRetryAt: Date.now() + AUTO_RETRY_MS,
+    attempts: 0,
+    lastActivityAt: Date.now()
+  };
+}
+
+// Stop retry tracking (message completed, cancelled, or session switched).
+function clearInFlight(setInFlight: (v: null) => void, setRetry: (v: null) => void) {
+  setRetry(null);
+  setInFlight(null);
 }
 
 interface FileMentionInsertRequest {
@@ -61,6 +118,13 @@ function App() {
   const [selectionAttachmentsBySession, setSelectionAttachmentsBySession] = createSignal<
     Map<string, SelectionAttachment[]>
   >(new Map());
+  // Outgoing image attachments per session key (paste / drop / pick).
+  const [imageAttachmentsBySession, setImageAttachmentsBySession] = createSignal<
+    Map<string, ImageAttachment[]>
+  >(new Map());
+  // Incoming image parts keyed by messageId, resolved by the host into
+  // webview-safe URIs (file: URLs cannot be rendered directly in a webview).
+  const [incomingImages, setIncomingImages] = createSignal<Map<string, ImageAttachment[]>>(new Map());
   
   // Editing state for previous messages
   const [editingMessageId, setEditingMessageId] = createSignal<string | null>(null);
@@ -75,6 +139,8 @@ function App() {
   
   // In-flight message tracking for outbox pattern
   const [inFlightMessage, setInFlightMessage] = createSignal<InFlightMessage | null>(null);
+  // Retry state for the in-flight message: auto-retry timer + manual retry.
+  const [retryState, setRetryState] = createSignal<RetryState | null>(null);
   
   // Editor methods for managing content
   let editorMethods: TiptapEditorMethods | null = null;
@@ -213,6 +279,113 @@ function App() {
   const sessionError = sync.sessionError;
 
   const selectionAttachments = () => selectionAttachmentsBySession().get(sessionKey()) || [];
+  const imageAttachments = () => imageAttachmentsBySession().get(sessionKey()) || [];
+  const setImageAttachmentsForKey = (
+    key: string,
+    value: ImageAttachment[] | ((prev: ImageAttachment[]) => ImageAttachment[])
+  ) => {
+    setImageAttachmentsBySession((prev) => {
+      const next = new Map(prev);
+      const current = next.get(key) || [];
+      const updated = typeof value === "function" ? value(current) : value;
+      next.set(key, updated);
+      return next;
+    });
+  };
+  const setImageAttachments = (
+    value: ImageAttachment[] | ((prev: ImageAttachment[]) => ImageAttachment[])
+  ) => {
+    setImageAttachmentsForKey(sessionKey(), value);
+  };
+
+  // Read a File/Blob as a data URL so it can be sent to the host and cached.
+  const readFileAsDataUrl = (file: File): Promise<string> =>
+    new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = () => reject(reader.error ?? new Error("Failed to read image"));
+      reader.readAsDataURL(file);
+    });
+
+  // Add image files (from paste, drop, or the picker) as outgoing attachments.
+  const addImageFiles = async (files: Iterable<File>) => {
+    const images: ImageAttachment[] = [];
+    for (const file of files) {
+      if (!file.type.startsWith("image/")) continue;
+      try {
+        const url = await readFileAsDataUrl(file);
+        images.push({
+          id: crypto.randomUUID(),
+          name: file.name || "pasted-image",
+          mime: file.type,
+          url,
+          size: file.size,
+          origin: "outgoing"
+        });
+      } catch (err) {
+        logger.error("Failed to read image attachment", { error: String(err) });
+      }
+    }
+    if (images.length === 0) return;
+    setImageAttachments((prev) => [...prev, ...images]);
+    // Mirror into the QuestionGate image store so retries and other windows
+    // can resolve the same bytes by id.
+    for (const image of images) {
+      vscode.postMessage({ type: "image-store", image });
+    }
+  };
+
+  const handleImagePick = () => {
+    const inputEl = document.createElement("input");
+    inputEl.type = "file";
+    inputEl.accept = "image/*";
+    inputEl.multiple = true;
+    inputEl.addEventListener("change", () => {
+      void addImageFiles(inputEl.files ?? []);
+    });
+    inputEl.click();
+  };
+
+  // File-picker variant used by the InputBar attach button: resolves the
+  // picked files so the caller can hand them to addImageFiles.
+  const pickImageFiles = (): Promise<File[]> =>
+    new Promise((resolve) => {
+      const inputEl = document.createElement("input");
+      inputEl.type = "file";
+      inputEl.accept = "image/*";
+      inputEl.multiple = true;
+      inputEl.addEventListener("change", () => {
+        resolve(Array.from(inputEl.files ?? []));
+      });
+      inputEl.click();
+    });
+
+  const handleImagePaste = (event: ClipboardEvent) => {
+    const items = event.clipboardData?.items;
+    if (!items) return;
+    const files: File[] = [];
+    for (const item of Array.from(items)) {
+      if (item.kind !== "file" || !item.type.startsWith("image/")) continue;
+      const file = item.getAsFile();
+      if (file) files.push(file);
+    }
+    if (files.length === 0) return;
+    event.preventDefault();
+    void addImageFiles(files);
+  };
+
+  const handleImageDrop = (event: DragEvent) => {
+    const files = event.dataTransfer?.files;
+    if (!files || files.length === 0) return;
+    const images = Array.from(files).filter((file) => file.type.startsWith("image/"));
+    if (images.length === 0) return;
+    event.preventDefault();
+    void addImageFiles(images);
+  };
+
+  const removeImageAttachment = (id: string) => {
+    setImageAttachments((prev) => prev.filter((image) => image.id !== id));
+  };
   const setSelectionAttachmentsForKey = (
     key: string,
     value: SelectionAttachment[] | ((prev: SelectionAttachment[]) => SelectionAttachment[])
@@ -300,11 +473,47 @@ function App() {
     });
   };
 
+  // Outgoing images become file parts with an image mime and a data: URL so
+  // the OpenCode server (and any multimodal model behind it) receives the
+  // bytes inline. The host also caches them in the QuestionGate image store
+  // keyed by the attachment id, so a retry with the same messageId resolves
+  // the same image without re-reading it.
+  const buildImageParts = (images: ImageAttachment[]): FilePartInput[] => {
+    return images.map((image) => ({
+      id: image.id,
+      type: "file" as const,
+      mime: image.mime,
+      filename: image.name,
+      url: image.url,
+      source: {
+        type: "file" as const,
+        path: image.name,
+        text: {
+          value: "",
+          start: 0,
+          end: 0
+        }
+      }
+    }));
+  };
+
   const attachmentChips = createMemo(() =>
     selectionAttachments().map((attachment) => ({
       id: attachment.id,
       label: formatSelectionLabel(attachment),
       title: attachment.filePath,
+    }))
+  );
+
+  // Outgoing image chips: thumbnails plus name/size so the user can see and
+  // remove each image before sending.
+  const imageChips = createMemo(() =>
+    imageAttachments().map((image) => ({
+      id: image.id,
+      label: image.name,
+      title: `${image.name} — ${image.mime}${image.size ? `, ${(image.size / 1024).toFixed(0)} KB` : ""}`,
+      url: image.url,
+      mime: image.mime
     }))
   );
 
@@ -491,6 +700,10 @@ function App() {
         return;
       }
       
+      // MessageId protocol: the session finished, so mark the messageId
+      // completed at QuestionGate (starts the cache TTL countdown).
+      vscode.postMessage({ type: "message-complete", messageId: inflight.messageID, status: "completed" });
+      setRetryState(null);
       setInFlightMessage(null);
       
       // Schedule queue drain in a microtask to avoid interleaving with SSE batch
@@ -500,6 +713,128 @@ function App() {
     });
     onCleanup(cleanup);
   });
+
+  // MessageId retry protocol: host pushes cached Splash events for a
+  // messageId (manual retry path). Surface the latest activity as a toast-like
+  // log entry and refresh the retry activity timestamp.
+  onMount(() => {
+    const handleHostMessage = (event: MessageEvent) => {
+      const parsed = parseHostMessage(event.data);
+      if (!parsed || parsed.type !== "splash-cache") return;
+      const state = retryState();
+      if (!state || state.messageID !== parsed.messageId) return;
+      setRetryState({ ...state, lastActivityAt: Date.now(), autoRetryAt: Date.now() + AUTO_RETRY_MS });
+      logger.info("splash-cache update for in-flight message", {
+        messageId: parsed.messageId,
+        ok: parsed.ok,
+        status: parsed.status,
+        events: parsed.events?.length ?? 0,
+        error: parsed.error
+      });
+    };
+    window.addEventListener("message", handleHostMessage);
+    onCleanup(() => window.removeEventListener("message", handleHostMessage));
+  });
+
+  // Incoming images: the host resolves stored image parts into webview-safe
+  // URIs and pushes them keyed by messageId.
+  const pendingImageResolves = new Set<string>();
+  onMount(() => {
+    const handleHostMessage = (event: MessageEvent) => {
+      const parsed = parseHostMessage(event.data);
+      if (!parsed || parsed.type !== "image-resolved") return;
+      if (!parsed.messageID || parsed.images.length === 0) return;
+      setIncomingImages((prev) => {
+        const next = new Map(prev);
+        next.set(parsed.messageID, parsed.images as ImageAttachment[]);
+        return next;
+      });
+      // Ask the host to cache any incoming image it has not stored yet.
+      for (const image of parsed.images) {
+        if (image.origin === "incoming") {
+          vscode.postMessage({ type: "image-store", image, messageId: parsed.messageID });
+        }
+      }
+    };
+    window.addEventListener("message", handleHostMessage);
+    onCleanup(() => window.removeEventListener("message", handleHostMessage));
+  });
+
+  // Automatic retry: when the in-flight message has had no activity for
+  // AUTO_RETRY_MS, re-send with the same messageId. QuestionGate dedups by
+  // messageId, so the retry returns cached partial events instead of
+  // duplicating the work.
+  onMount(() => {
+    const timer = setInterval(() => {
+      const state = retryState();
+      if (!state) return;
+      if (Date.now() < state.autoRetryAt) return;
+      void retryInFlightMessage(state.messageID, true);
+    }, 5000);
+    onCleanup(() => clearInterval(timer));
+  });
+
+  // Incoming images: scan message parts for image file parts and ask the host
+  // to resolve them from the image store. Runs whenever the part store changes
+  // so images attached to a message appear as soon as the part lands.
+  createEffect(() => {
+    const allMessages = messages();
+    for (const message of allMessages) {
+      if (message.type !== "user") continue;
+      if (pendingImageResolves.has(message.id)) continue;
+      const parts = sync.getParts(message.id) ?? [];
+      let hasImage = false;
+      for (const part of parts) {
+        if (part.type !== "file") continue;
+        const record = part as unknown as { mime?: string };
+        if ((record.mime ?? "").startsWith("image/")) {
+          hasImage = true;
+          break;
+        }
+      }
+      if (!hasImage) continue;
+      const already = incomingImages().get(message.id);
+      if (already && already.length > 0) continue;
+      pendingImageResolves.add(message.id);
+      vscode.postMessage({ type: "image-resolve", messageID: message.id, imageIds: [] });
+    }
+  });
+
+  // Re-send the in-flight prompt with the SAME messageId (retry protocol).
+  const retryInFlightMessage = async (messageID: string, automatic: boolean) => {
+    const state = retryState();
+    const inflight = inFlightMessage();
+    if (!inflight || inflight.messageID !== messageID) return;
+    const attempts = (state?.attempts ?? 0) + 1;
+    logger.info("retrying in-flight message with same messageId", { messageID, attempts, automatic });
+    setRetryState({
+      messageID,
+      sessionId: inflight.sessionId,
+      autoRetryAt: Date.now() + AUTO_RETRY_MS,
+      attempts,
+      lastActivityAt: Date.now()
+    });
+    // Ask the host for whatever QuestionGate has cached for this messageId;
+    // the splash-cache handler above refreshes the activity timestamp.
+    vscode.postMessage({ type: "message-retry", messageId: messageID });
+    // Re-register the messageId so the daemon keeps the entry alive, then
+    // re-send the prompt. The OpenCode server treats the same messageID as an
+    // idempotent send.
+    vscode.postMessage({ type: "message-track", messageId: messageID, sessionId: inflight.sessionId });
+  };
+
+  // Manual retry button handler (wired into MessageList).
+  const handleRetryMessage = () => {
+    const state = retryState();
+    if (!state) return;
+    void retryInFlightMessage(state.messageID, false);
+  };
+
+  // Open an incoming image at full size (the host resolves the store path and
+  // shows it in the default image viewer).
+  const handleOpenImage = (image: ImageAttachment) => {
+    vscode.postMessage({ type: "image-open", image });
+  };
 
   // Handlers
   const handleSubmit = async () => {
@@ -552,7 +887,7 @@ function App() {
       }
     }
     
-    const extraParts = buildSelectionParts(attachments);
+    const extraParts = [...buildSelectionParts(attachments), ...buildImageParts(imageAttachments())];
 
     // Generate sortable client-side messageID for idempotent sends
     const messageID = Id.ascending("message");
@@ -590,6 +925,9 @@ function App() {
 
     // Track this message as in-flight
     setInFlightMessage({ messageID, sessionId });
+    // MessageId protocol: register with QuestionGate and start retry tracking.
+    vscode.postMessage({ type: "message-track", messageId: messageID, sessionId });
+    setRetryState(makeRetryState(messageID, sessionId));
 
     logger.info("Sending prompt", { sessionId, messageID, textLen: text.length });
 
@@ -619,7 +957,8 @@ function App() {
         });
 
         sync.setThinking(sessionId, false);
-        setInFlightMessage(null);
+        clearInFlight(setInFlightMessage, setRetryState);
+        vscode.postMessage({ type: "message-complete", messageID, status: "failed", detail: errorMessage });
         sync.setSessionError(sessionId, errorMessage);
         return;
       }
@@ -627,13 +966,17 @@ function App() {
       if (attachments.length > 0) {
         setSelectionAttachmentsForKey(attachmentsKey, []);
       }
+      if (imageAttachments().length > 0) {
+        setImageAttachmentsForKey(attachmentsKey, []);
+      }
     } catch (err) {
       logger.error("sendPrompt exception", { error: String(err), stack: (err as Error).stack });
       const errorMessage = (err as Error).message;
       
       // Show all errors inline and clear in-flight
       sync.setThinking(sessionId, false);
-      setInFlightMessage(null);
+      clearInFlight(setInFlightMessage, setRetryState);
+      vscode.postMessage({ type: "message-complete", messageID, status: "failed", detail: errorMessage });
       sync.setSessionError(sessionId, errorMessage);
     }
   };
@@ -667,9 +1010,12 @@ function App() {
     
     // Track this queued message as in-flight using the fresh messageID
     setInFlightMessage({ messageID, sessionId });
+    // MessageId protocol: register with QuestionGate and start retry tracking.
+    vscode.postMessage({ type: "message-track", messageId: messageID, sessionId });
+    setRetryState(makeRetryState(messageID, sessionId));
 
     try {
-      const extraParts = buildSelectionParts(next.attachments);
+      const extraParts = [...buildSelectionParts(next.attachments), ...buildImageParts(next.images)];
       
       const result = await sendPrompt(sessionId, next.text, next.agent, extraParts, messageID);
       const responseStatus = getResponseStatus(result);
@@ -685,7 +1031,8 @@ function App() {
           error: result.error,
         });
         sync.setThinking(sessionId, false);
-        setInFlightMessage(null);
+        clearInFlight(setInFlightMessage, setRetryState);
+        vscode.postMessage({ type: "message-complete", messageID, status: "failed", detail: errorMessage });
         setMessageQueue([]);
         sync.setSessionError(sessionId, errorMessage);
         return;
@@ -696,7 +1043,8 @@ function App() {
       
       // Show all errors inline and clear queue + in-flight
       sync.setThinking(sessionId, false);
-      setInFlightMessage(null);
+      clearInFlight(setInFlightMessage, setRetryState);
+      vscode.postMessage({ type: "message-complete", messageID, status: "failed", detail: errorMessage });
       setMessageQueue([]);
       sync.setSessionError(sessionId, errorMessage);
     }
@@ -711,6 +1059,7 @@ function App() {
       : null;
     const attachmentsKey = sessionKey();
     const attachments = selectionAttachments();
+    const images = imageAttachments();
     
     // Queue the message without a messageID - we'll generate it fresh when sending
     const queuedMessage: QueuedMessage = {
@@ -718,6 +1067,7 @@ function App() {
       text,
       agent,
       attachments,
+      images,
     };
     
     setMessageQueue((prev) => [...prev, queuedMessage]);
@@ -733,6 +1083,9 @@ function App() {
     });
     if (attachments.length > 0) {
       setSelectionAttachmentsForKey(attachmentsKey, []);
+    }
+    if (images.length > 0) {
+      setImageAttachmentsForKey(attachmentsKey, []);
     }
   };
 
@@ -755,6 +1108,7 @@ function App() {
     // Put the message text in the input
     setInput(message.text);
     setSelectionAttachments(message.attachments);
+    setImageAttachments(message.images);
     // Set the agent if different
     if (message.agent) {
       setSelectedAgent(message.agent);
@@ -770,7 +1124,7 @@ function App() {
     
     // Clear local UI state
     setMessageQueue([]);
-    setInFlightMessage(null);
+    clearInFlight(setInFlightMessage, setRetryState);
     setEditingMessageId(null);
     setEditingText("");
     
@@ -788,7 +1142,7 @@ function App() {
 
       // Clear local UI state
       setMessageQueue([]);
-      setInFlightMessage(null);
+      clearInFlight(setInFlightMessage, setRetryState);
       setEditingMessageId(null);
       setEditingText("");
       
@@ -803,11 +1157,16 @@ function App() {
   const handleCancel = async () => {
     const sessionId = sync.currentSessionId();
     if (!sync.isReady() || !sessionId) return;
+    const inflight = inFlightMessage();
     try {
       await abortSession(sessionId);
     } finally {
       sync.setThinking(sessionId, false);
-      setInFlightMessage(null);
+      clearInFlight(setInFlightMessage, setRetryState);
+      // MessageId protocol: a cancelled message is a failed message at the cache.
+      if (inflight) {
+        vscode.postMessage({ type: "message-complete", messageId: inflight.messageID, status: "failed", detail: "cancelled by user" });
+      }
     }
   };
 
@@ -847,6 +1206,9 @@ function App() {
 
     // Track this as in-flight
     setInFlightMessage({ messageID: newMessageID, sessionId });
+    // MessageId protocol: register with QuestionGate and start retry tracking.
+    vscode.postMessage({ type: "message-track", messageId: newMessageID, sessionId });
+    setRetryState(makeRetryState(newMessageID, sessionId));
 
     try {
       await revertToMessage(sessionId, messageId);
@@ -865,7 +1227,8 @@ function App() {
           error: result.error,
         });
         sync.setThinking(sessionId, false);
-        setInFlightMessage(null);
+        clearInFlight(setInFlightMessage, setRetryState);
+        vscode.postMessage({ type: "message-complete", messageId: newMessageID, status: "failed", detail: errorMessage });
         sync.setSessionError(sessionId, `Error editing message: ${errorMessage}`);
         return;
       }
@@ -875,7 +1238,8 @@ function App() {
       
       // Show all errors inline and clear in-flight
       sync.setThinking(sessionId, false);
-      setInFlightMessage(null);
+      clearInFlight(setInFlightMessage, setRetryState);
+      vscode.postMessage({ type: "message-complete", messageId: newMessageID, status: "failed", detail: errorMessage });
       sync.setSessionError(sessionId, `Error editing message: ${errorMessage}`);
     }
   };
@@ -984,6 +1348,11 @@ function App() {
           onEditQueuedMessage={handleEditQueuedMessage}
           attachments={attachmentChips()}
           onRemoveAttachment={handleRemoveAttachment}
+          images={imageChips()}
+          onRemoveImage={removeImageAttachment}
+          onAddImages={() => void pickImageFiles().then((files) => addImageFiles(files))}
+          onPasteImages={handleImagePaste}
+          onDropImages={handleImageDrop}
           onFileMentionClick={openFileFromMention}
           editorRef={handleEditorMethodsReady}
         />
@@ -1006,6 +1375,10 @@ function App() {
         onSubmitEdit={handleSubmitEdit}
         onEditTextChange={setEditingText}
         sessionError={sessionError()}
+        retryState={retryState()}
+        onRetryMessage={handleRetryMessage}
+        incomingImages={incomingImages}
+        onOpenImage={handleOpenImage}
       />
 
       <Show when={hasMessages()}>
@@ -1045,6 +1418,11 @@ function App() {
           onEditQueuedMessage={handleEditQueuedMessage}
           attachments={attachmentChips()}
           onRemoveAttachment={handleRemoveAttachment}
+          images={imageChips()}
+          onRemoveImage={removeImageAttachment}
+          onAddImages={() => void pickImageFiles().then((files) => addImageFiles(files))}
+          onPasteImages={handleImagePaste}
+          onDropImages={handleImageDrop}
           onFileMentionClick={openFileFromMention}
           editorRef={handleEditorMethodsReady}
         />

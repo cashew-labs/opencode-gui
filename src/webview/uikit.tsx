@@ -22,8 +22,8 @@ import type {
 } from "./types";
 
 const fakeQueuedMessages: QueuedMessage[] = [
-  { id: "q1", text: "After that, can you add unit tests for the auth module?" },
-  { id: "q2", text: "Also update the README with the new API endpoints" },
+  { id: "q1", text: "After that, can you add unit tests for the auth module?", agent: null, attachments: [], images: [] },
+  { id: "q2", text: "Also update the README with the new API endpoints", agent: null, attachments: [], images: [] },
 ];
 
 // Fake data for UI development
@@ -682,6 +682,11 @@ function UIKit() {
               onEditQueuedMessage={() => {}}
               attachments={[]}
               onRemoveAttachment={() => {}}
+              images={[]}
+              onRemoveImage={() => {}}
+              onAddImages={() => {}}
+              onPasteImages={() => {}}
+              onDropImages={() => {}}
             />
           )}
 
@@ -716,6 +721,11 @@ function UIKit() {
                 onEditQueuedMessage={() => {}}
                 attachments={[]}
                 onRemoveAttachment={() => {}}
+                images={[]}
+                onRemoveImage={() => {}}
+                onAddImages={() => {}}
+                onPasteImages={() => {}}
+                onDropImages={() => {}}
               />
             </>
           )}

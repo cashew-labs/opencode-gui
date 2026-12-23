@@ -166,6 +166,36 @@ opencode-gui/
 ✅ Full TypeScript type safety
 ✅ VSCode theme integration
 
+## Ecosystem: QuestionGate, Todoer, and Splash
+
+This extension is one part of a three-component local ecosystem (full design in
+[QuestionGate/DESIGN-opencode-questiongate-splash.md](../QuestionGate/DESIGN-opencode-questiongate-splash.md)):
+
+```
+OpenCode extension (this repo, chat webview)
+    ↕  SDK / SSE, messageId retry
+QuestionGate (global daemon :8003 + per-window extension)
+    ↕  poll / SSE / capabilities
+Splash router (:8000) → Splash engine (:8001, local Qwen4 35B)
+```
+
+- **Three vertical tabs** in the activity bar container: **OpenCode** (chat/session
+  view for the current workspace namespace), **QuestionGate** (questions,
+  permissions, Splash connection tracker, event cache), **Todoer** (task
+  dashboard, workers, check-ins, cross-workspace intake).
+- **MessageId protocol:** every prompt carries a messageId (`x-request-id` header +
+  `message_id` body field). On timeout the client retries with the same messageId;
+  QuestionGate dedups and returns cached partial events (thinking/tool-call
+  milestones) so the UI shows live activity. "Continue" reuses the last messageId.
+- **Cross-workspace requests** (explicit `@workspace-B` targeting) are added as todo
+  items in the target workspace's Todoer store and picked up when that workspace is
+  active.
+- **Splash capabilities:** QuestionGate queries `GET /v1/capabilities` on the router
+  for supported input/output token counts and queue settings; the chat view shows
+  context usage against those live values.
+- **High availability:** if the QuestionGate daemon is down, the extension falls
+  back to direct Splash access (router-level dedup only).
+
 ## Future Enhancements
 
 - Real-time streaming responses

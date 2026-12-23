@@ -23,6 +23,23 @@ interface MessageListProps {
   onSubmitEdit?: (newText: string) => void;
   onEditTextChange?: (text: string) => void;
   sessionError?: string | null;
+  // MessageId retry protocol: when set, the thinking indicator shows a retry
+  // button and the auto-retry countdown.
+  retryState?: { messageID: string; sessionId: string; autoRetryAt: number; attempts: number; lastActivityAt: number } | null;
+  onRetryMessage?: () => void;
+  // Incoming image parts keyed by messageId (host-resolved webview URIs).
+  incomingImages?: Accessor<Map<string, ImageAttachmentLike[]>>;
+  onOpenImage?: (image: ImageAttachmentLike) => void;
+}
+
+export interface ImageAttachmentLike {
+  id: string;
+  name: string;
+  mime: string;
+  url: string;
+  size?: number;
+  origin: "outgoing" | "incoming";
+  messageID?: string;
 }
 
 export function MessageList(props: MessageListProps) {
@@ -260,7 +277,9 @@ export function MessageList(props: MessageListProps) {
               onQuestionRespond={props.onQuestionRespond}
               onQuestionCancel={props.onQuestionCancel}
               onQuestionQuit={props.onQuestionQuit}
-              isStreaming={isStreaming()} 
+              isStreaming={isStreaming()}
+              images={props.incomingImages?.().get(message.id) ?? []}
+              onOpenImage={props.onOpenImage}
             />
           </div>
         }
@@ -282,7 +301,7 @@ export function MessageList(props: MessageListProps) {
           {(message) => renderMessage(message)}
         </For>
 
-        <ThinkingIndicator when={props.isThinking} />
+        <ThinkingIndicator when={props.isThinking} retryState={props.retryState ?? null} onRetry={props.onRetryMessage} />
 
         <For each={separatedMessages().queued}>
           {(message) => renderMessage(message)}

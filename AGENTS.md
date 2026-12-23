@@ -58,3 +58,16 @@ This extension uses the Opencode SDK. Opencode (https://opencode.ai, https://git
 You will frequently find issues where some functionality from the SDK is not wired up correctly. For example, maybe context usage is not showing up properly b/c we're not parsing the right information from the SDK messages.
 
 In these cases, use the Opencode TUI (https://github.com/anomalyco/opencode/tree/dev/packages/console) as the reference. This is a reference client implementation that understands and uses the SDK optimally. Use the librarian task to explore and research the TUI client implementation, getting back references to specific files you can use for your implementation.
+
+## Ecosystem: QuestionGate, Todoer, Splash
+
+Design of record: `../QuestionGate/DESIGN-opencode-questiongate-splash.md` (approved 2026-12-22; implementation pending go-ahead — do not change code until the user gives the go-ahead).
+
+- **Topology:** OpenCode extension ↔ QuestionGate ↔ Splash router (:8000) → engine (:8001). QuestionGate becomes a **global headless daemon** (launchd, HTTP API on **:8003**) owning trackers, the messageId event cache, the workspace registry, and Splash capability fetch; this extension and the QuestionGate extension become thin UI clients.
+- **Ports:** OpenCode server :4196 (password `localdev`, owned by QuestionGate, adopted here), Splash router :8000, engine :8001, Ollama :8002, QuestionGate API :8003, oc-sentinel :8787.
+- **MessageId protocol:** every prompt gets a UUID messageId carried as `x-request-id` header + `message_id` body field; retries reuse the same messageId; "continue" reuses the last one. QuestionGate caches partial events per messageId (config level 1 = milestones default, level 2 = verbose per-message) so retries return cached progress instead of duplicating work.
+- **Timeout sources to respect:** QuestionGate `fetchJson` 8s default, router queue 240s (maxActive=1), engine 120s+. Retry is automatic after N seconds without events plus a manual retry button.
+- **Three vertical tabs:** `opencode.chatView` (session view for the current workspace namespace), `opencode.questionView` (Splash connection tracker + event cache), `opencode.todoerView` (task dashboard). Cross-workspace requests (explicit `@workspace-B`) become todo items in the target workspace, picked up when that workspace is active.
+- **Splash capabilities:** `GET /v1/capabilities` on the router returns contextLimit/maxOutputTokens/queue settings; surface context usage in the chat view from these live values, not hard-coded constants.
+- **HA fallback:** if the daemon is unreachable, fall back to direct Splash access (router-level dedup only) and show an offline indicator.
+- **End-state layout:** monorepo (`packages/core|daemon|questiongate|opencode-ext|splash|plugin`), one toolchain, two .vsix outputs.

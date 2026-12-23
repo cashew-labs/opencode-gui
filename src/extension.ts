@@ -65,7 +65,8 @@ export async function activate(context: vscode.ExtensionContext) {
   const provider = new OpenCodeViewProvider(
     context.extensionUri,
     openCodeService,
-    context.globalState
+    context.globalState,
+    context.globalStorageUri.fsPath
   );
 
   context.subscriptions.push(
