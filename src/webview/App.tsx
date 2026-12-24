@@ -159,6 +159,12 @@ function App() {
     clearHostError,
   } = useOpenCode();
 
+  // Log isReady state changes so we can see when the UI becomes interactive
+  createEffect(() => {
+    const ready = sync.isReady();
+    logger.info("[App] isReady changed", { ready, hostError: hostError() });
+  });
+
   // Get the current session key for drafts/agents
   const sessionKey = () => sync.currentSessionId() || NEW_SESSION_KEY;
 

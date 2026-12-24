@@ -99,6 +99,7 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
       // Handle proxy messages directly (they don't go through parseWebviewMessage)
       if (typeof data === "object" && data !== null) {
         const msg = data as Record<string, unknown>;
+        logger.info("[ViewProvider] received message from webview", { type: msg.type });
 
         // Handle log messages from webview
         if (msg.type === "log") {
@@ -448,6 +449,12 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
   }
 
   private async _handleReady() {
+    const logger = getLogger();
+    logger.info("[ViewProvider] _handleReady called", {
+      serviceReady: this._openCodeService.isReady(),
+      serviceUrl: this._openCodeService.getServerUrl(),
+      workspaceRoot: this._openCodeService.getWorkspaceRoot(),
+    });
     try {
       const currentSessionId =
         this._openCodeService.getCurrentSessionId() ??
@@ -470,7 +477,7 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
         }
       }
 
-      this._sendMessage({
+      const initMsg = {
         type: "init",
         ready: this._openCodeService.isReady(),
         workspaceRoot: this._openCodeService.getWorkspaceRoot(),
@@ -479,11 +486,20 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
         currentSessionTitle,
         currentSessionMessages: messages,
         defaultAgent: this._globalState.get<string>(LAST_AGENT_KEY),
+      };
+      logger.info("[ViewProvider] sending init message", {
+        ready: initMsg.ready,
+        serverUrl: initMsg.serverUrl,
+        workspaceRoot: initMsg.workspaceRoot,
+        currentSessionId,
+        hasMessages: !!messages,
+        messageCount: messages?.length ?? 0,
       });
+      this._sendMessage(initMsg);
       this._webviewReady = true;
       this._flushPendingMessages();
     } catch (error) {
-      console.error("Error handling ready:", error);
+      logger.error("[ViewProvider] _handleReady error", { error: String(error) });
       this._sendMessage({
         type: "error",
         message: `Failed to initialize: ${(error as Error).message}`,
@@ -783,7 +799,13 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
 
   private _sendMessage(message: HostMessage) {
     if (this._view) {
+      const msgType = (message as Record<string, unknown>).type;
+      if (msgType === "init" || msgType === "error") {
+        getLogger().info("[ViewProvider] _sendMessage", { type: msgType, hasView: !!this._view });
+      }
       this._view.webview.postMessage(message);
+    } else {
+      getLogger().warn("[ViewProvider] _sendMessage dropped — no view", { type: (message as Record<string, unknown>).type });
     }
   }
 

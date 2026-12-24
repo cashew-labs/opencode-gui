@@ -49,9 +49,12 @@ function createOpenCode() {
   const [serverUrl, setServerUrl] = createSignal<string | undefined>(undefined);
   const [hostError, setHostError] = createSignal<string | null>(null);
 
+  logger.info("[createOpenCode] hook initialized", { hasVscodeApi, isReady: isReady() });
+
   onMount(() => {
     // Check for standalone config (for E2E tests / web app)
     const globalConfig = (window as { OPENCODE_CONFIG?: GlobalConfig }).OPENCODE_CONFIG;
+    logger.info("[createOpenCode] onMount", { hasGlobalConfig: !!globalConfig?.serverUrl, globalConfigServerUrl: globalConfig?.serverUrl });
     if (globalConfig?.serverUrl) {
       const opencodeClient = createOpencodeClient({
         baseUrl: globalConfig.serverUrl,
@@ -69,6 +72,7 @@ function createOpenCode() {
 
     const handleMessage = (e: MessageEvent) => {
       const data = e.data;
+      logger.info("[createOpenCode] message received", { type: data?.type, keys: data ? Object.keys(data) : [] });
       
       // Handle error messages from host
       if (data?.type === "error") {
@@ -107,6 +111,7 @@ function createOpenCode() {
         setClient(opencodeClient);
         setServerUrl(url);
         setIsReady(true);
+        logger.info("[OpenCode] setIsReady(true) called", { url, hasClient: !!opencodeClient });
 
         // Store initial session data from 'init' message
         if (data.type === "init") {
@@ -121,6 +126,7 @@ function createOpenCode() {
     };
 
     window.addEventListener("message", handleMessage);
+    logger.info("[createOpenCode] message listener registered, sending ready", { hasVscodeApi });
     if (hasVscodeApi) {
       vscode.postMessage({ type: "ready" });
     }
