@@ -455,13 +455,8 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
       let messages: IncomingMessage[] | undefined;
       if (currentSessionId) {
         try {
-          const sdkMessages =
-            await this._openCodeService.getMessages(currentSessionId);
-          // Transform SDK Message[] to IncomingMessage[]
-          messages = sdkMessages.map((msg) => ({
-            id: msg.id,
-            role: msg.role,
-          }));
+          // getMessages already returns the IncomingMessage wire format.
+          messages = await this._openCodeService.getMessages(currentSessionId);
         } catch (error) {
           console.error("Error loading session messages:", error);
           this._sendMessage({
@@ -858,8 +853,11 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
     const scriptUri = webview.asWebviewUri(
       vscode.Uri.joinPath(this._extensionUri, "out", "main.js"),
     );
+    // vite renames the webview stylesheet to out/main.css (see
+    // vite.config.ts rollupOptions); out/App.css does not exist, so linking
+    // it left the webview unstyled.
     const styleUri = webview.asWebviewUri(
-      vscode.Uri.joinPath(this._extensionUri, "out", "App.css"),
+      vscode.Uri.joinPath(this._extensionUri, "out", "main.css"),
     );
 
     const nonce = getNonce();

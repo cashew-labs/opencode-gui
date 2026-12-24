@@ -1,8 +1,9 @@
 import childProcess from "child_process";
 import * as http from "http";
 import {
-  OPENCODE_SERVER_PORT,
-  OPENCODE_SERVER_PASSWORD,
+  getOpenCodeServerPort,
+  getOpenCodeServerPassword,
+  getOpenCodeServerOrigin,
   opencodeAuthHeader,
 } from "./opencodeServer";
 
@@ -14,12 +15,23 @@ import {
 // The base URL used by clients includes the /api prefix (see
 // opencodeServer.ts); the health probe here uses the bare origin because the
 // v2 server serves the JSON API under /api.
-const SERVER_ORIGIN = `http://127.0.0.1:${OPENCODE_SERVER_PORT}`;
+
+// Result of an authenticated health probe against a listening server.
+type ProbeResult =
+  | { state: "up" }
+  | { state: "unauthorized"; status: number }
+  | { state: "down" };
 
 export class OpenCodeServerProcess {
   private proc: childProcess.ChildProcess | null = null;
   private starting: Promise<void> | null = null;
   private stopping = false;
+  /** Origin of the last successful probe/adopt/spawn — used to detect that
+   *  opencode.serverUrl moved and the process state must be re-established. */
+  private lastOrigin: string | null = null;
+  /** True once the first start attempt has been made (surfaces the
+   *  "rejected our credentials" error only on that first attempt). */
+  private everStarted = false;
 
   constructor(private readonly log: (msg: string) => void = () => {}) {}
 
@@ -27,10 +39,10 @@ export class OpenCodeServerProcess {
     return this.proc !== null;
   }
 
-  private async isUp(): Promise<boolean> {
+  private async probe(): Promise<ProbeResult> {
     return await new Promise((resolve) => {
       const req = http.request(
-        `${SERVER_ORIGIN}/api/session`,
+        `${getOpenCodeServerOrigin()}/api/session`,
         {
           method: "GET",
           headers: { Authorization: opencodeAuthHeader() },
@@ -38,19 +50,50 @@ export class OpenCodeServerProcess {
         },
         (res) => {
           res.resume();
-          resolve(res.statusCode === 200);
+          if (res.statusCode === 200) {
+            resolve({ state: "up" });
+          } else if (res.statusCode === 401 || res.statusCode === 403) {
+            // Something is listening, but it does not accept our password —
+            // e.g. an orphaned `opencode serve` that generated its own random
+            // password, or a server started by another tool.
+            resolve({ state: "unauthorized", status: res.statusCode ?? 0 });
+          } else {
+            resolve({ state: "down" });
+          }
         }
       );
-      req.on("error", () => resolve(false));
+      req.on("error", () => resolve({ state: "down" }));
       req.on("timeout", () => {
         req.destroy();
-        resolve(false);
+        resolve({ state: "down" });
       });
       req.end();
     });
   }
 
+  private async isUp(): Promise<boolean> {
+    return (await this.probe()).state === "up";
+  }
+
   async ensureStarted(): Promise<void> {
+    // If the configured origin changed since the last start (e.g. the user
+    // fixed opencode.serverUrl after a failed attempt), drop the settled
+    // state so the new origin gets probed/spawned.
+    const origin = getOpenCodeServerOrigin();
+    if (this.lastOrigin !== null && this.lastOrigin !== origin) {
+      this.log(`Server origin changed (${this.lastOrigin} -> ${origin}); re-establishing.`);
+      if (this.proc) {
+        const proc = this.proc;
+        this.proc = null;
+        try {
+          proc.kill();
+        } catch {
+          /* already gone */
+        }
+      }
+      this.lastOrigin = null;
+      this.everStarted = false;
+    }
     if (this.proc) return;
     if (this.starting) return this.starting;
     this.starting = this.doStart().finally(() => {
@@ -61,22 +104,48 @@ export class OpenCodeServerProcess {
 
   private async doStart(): Promise<void> {
     // If something is already listening on the port (e.g. a server started by
-    // hand or a previous window), adopt it instead of fighting for the port.
-    if (await this.isUp()) {
+    // hand or a previous window), adopt it instead of fighting for the port —
+    // but only when it accepts our credentials. An unauthenticated listener
+    // (an orphaned `opencode serve` with a random password, or another tool)
+    // would leave every client call failing with 401, so refuse to adopt it
+    // and fail with an actionable message instead.
+    const probe = await this.probe();
+    if (probe.state === "up") {
       this.log("OpenCode server already listening; adopting existing process.");
+      this.lastOrigin = getOpenCodeServerOrigin();
+      this.everStarted = true;
       return;
     }
+    if (probe.state === "unauthorized") {
+      // On crash-restart probes a half-dead listener can answer with 401/502
+      // before the port is fully released; treat it as "down" and spawn so the
+      // retry loop can recover. Only the first attempt surfaces the actionable
+      // "occupied by another tool" error.
+      if (this.everStarted) {
+        this.log(
+          `Probe got HTTP ${probe.status} during restart; treating as down and spawning.`,
+        );
+      } else {
+        throw new Error(
+          `Port ${getOpenCodeServerPort()} is occupied by an OpenCode server that rejected our credentials (HTTP ${probe.status}). ` +
+            `It was likely started by another tool or an older extension version. ` +
+            `Stop that process or set "opencode.serverUrl" to point at the correct server.`,
+        );
+      }
+    }
 
-    this.log(`Starting OpenCode server on port ${OPENCODE_SERVER_PORT}...`);
+    this.log(`Starting OpenCode server on port ${getOpenCodeServerPort()}...`);
     const proc = childProcess.spawn(
       "opencode",
-      ["serve", "--hostname=127.0.0.1", `--port=${OPENCODE_SERVER_PORT}`],
+      ["serve", "--hostname=127.0.0.1", `--port=${getOpenCodeServerPort()}`],
       {
-        env: { ...process.env, OPENCODE_PASSWORD: OPENCODE_SERVER_PASSWORD },
+        env: { ...process.env, OPENCODE_PASSWORD: getOpenCodeServerPassword() },
         stdio: ["ignore", "pipe", "pipe"],
       }
     );
     this.proc = proc;
+    this.lastOrigin = getOpenCodeServerOrigin();
+    this.everStarted = true;
 
     proc.stdout?.on("data", (chunk: Buffer) => {
       const text = chunk.toString();
@@ -117,7 +186,7 @@ export class OpenCodeServerProcess {
       await new Promise((r) => setTimeout(r, 300));
     }
     throw new Error(
-      `OpenCode server did not become ready on port ${OPENCODE_SERVER_PORT}.`,
+      `OpenCode server did not become ready on port ${getOpenCodeServerPort()}.`,
     );
   }
 
@@ -125,6 +194,8 @@ export class OpenCodeServerProcess {
     this.stopping = true;
     const proc = this.proc;
     this.proc = null;
+    this.lastOrigin = null;
+    this.everStarted = false;
     if (!proc) return;
     await new Promise<void>((resolve) => {
       proc.once("exit", () => resolve());

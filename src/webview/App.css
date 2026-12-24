@@ -1255,6 +1255,95 @@ body.vscode-high-contrast {
   flex-shrink: 0;
 }
 
+/* Child/worker sessions are indented under their parent row. */
+.session-item--child {
+  padding-left: calc(var(--spacing-md) + 14px);
+  opacity: 0.85;
+}
+
+.session-item--child .session-item-name {
+  font-weight: 400;
+}
+
+.session-item-workspace {
+  flex-shrink: 0;
+  font-size: var(--font-size-small);
+  font-weight: 600;
+  opacity: 0.75;
+  color: color-mix(in oklab, var(--focus-border) 70%, var(--foreground));
+}
+
+.session-item-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+/* Idle-reason chips in the session dropdown. */
+.session-reason {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 8px;
+  border: 1px solid var(--border-color-muted);
+  color: var(--description-foreground);
+  text-transform: lowercase;
+}
+
+.session-reason--busy {
+  color: var(--focus-border);
+  border-color: color-mix(in oklab, var(--focus-border) 45%, transparent);
+}
+
+.session-reason--waiting {
+  color: var(--dropdown-warning-foreground, #b58900);
+  border-color: color-mix(in oklab, currentColor 45%, transparent);
+}
+
+.session-reason--retry {
+  color: var(--dropdown-warning-foreground, #b58900);
+  border-color: color-mix(in oklab, currentColor 45%, transparent);
+}
+
+.session-reason--error {
+  color: var(--error-foreground, #dc322f);
+  border-color: color-mix(in oklab, currentColor 45%, transparent);
+}
+
+.session-reason--idle {
+  opacity: 0.6;
+}
+
+/* Filter input at the top of the session dropdown. */
+.session-filter {
+  position: sticky;
+  top: 0;
+  padding: var(--spacing-sm);
+  background: var(--input-background);
+  border-bottom: 1px solid var(--border-color-muted);
+  z-index: 1;
+}
+
+.session-filter input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 4px 8px;
+  font-family: var(--font-family);
+  font-size: var(--font-size-small);
+  color: var(--input-foreground);
+  background: var(--input-background-muted);
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  outline: none;
+}
+
+.session-filter input:focus {
+  border-color: var(--focus-border);
+}
+
 .session-status-indicator {
   padding: 0;
   font-size: var(--font-size-small);
@@ -1812,4 +1901,56 @@ body.vscode-high-contrast {
 
 .message-image:hover .message-image__thumb {
   opacity: 0.9;
+}
+
+/* Child-session banner: shown when the current session is a child/worker so
+   the user sees what it is working on and can jump to the parent. */
+.child-session-banner {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-sm);
+  padding: var(--spacing-sm) var(--spacing-md);
+  margin: 0 0 var(--spacing-sm) 0;
+  background: color-mix(in oklab, var(--focus-border) 8%, var(--input-background));
+  border: 1px solid color-mix(in oklab, var(--focus-border) 30%, var(--border-color));
+  border-radius: 4px;
+  font-size: var(--font-size-small);
+  min-width: 0;
+}
+
+.child-session-banner__parent {
+  flex-shrink: 0;
+  background: transparent;
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  color: var(--focus-border);
+  font-family: var(--font-family);
+  font-size: var(--font-size-small);
+  font-weight: 600;
+  padding: 2px 8px;
+  cursor: pointer;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.child-session-banner__parent:hover {
+  background: var(--hover-background);
+}
+
+.child-session-banner__title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--foreground);
+}
+
+.child-session-banner__meta {
+  flex-shrink: 0;
+  opacity: 0.7;
+  font-size: var(--font-size-small);
 }

@@ -8,6 +8,7 @@ import { FileChangesSummary } from "./components/FileChangesSummary";
 import { InputBar } from "./components/InputBar";
 import { MessageList } from "./components/MessageList";
 import { TopBar } from "./components/TopBar";
+import type { SessionGroup } from "./components/SessionSwitcher";
 import { TiptapEditorTest } from "./components/TiptapEditorTest";
 import { FileMentionDropdown, type FileItem } from "./components/FileMentionDropdown";
 import { MockSyncProvider } from "./state/MockSyncProvider";
@@ -656,7 +657,7 @@ function UIKit() {
           </Show>
           
           <TopBar
-            sessions={sessions()}
+            sessions={sessions().map((session): SessionGroup => ({ session, children: [] }))}
             currentSessionId={currentSessionId()}
             currentSessionTitle={currentSessionTitle()}
             sessionStatus={() => null}

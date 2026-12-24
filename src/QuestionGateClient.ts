@@ -1,7 +1,7 @@
 // QuestionGate client — sidecar integration for the messageId retry protocol.
 //
 // QuestionGate runs as a global daemon (launchd) exposing an HTTP API on
-// :8003. This client lets the OpenCode extension:
+// :8004. This client lets the OpenCode extension:
 //   - register/refresh a messageId before sending a prompt (dedup key),
 //   - mark a messageId completed/failed when the session goes idle or errors,
 //   - fetch cached partial events for a messageId (retry path: instead of
@@ -14,7 +14,7 @@
 
 import * as http from "http";
 
-export const QUESTIONGATE_API_PORT = 8003;
+export const QUESTIONGATE_API_PORT = 8004;
 export const QUESTIONGATE_API_URL = `http://127.0.0.1:${QUESTIONGATE_API_PORT}`;
 // Short timeout: the sidecar is local and should answer in milliseconds. A
 // timeout here must never stall the chat UI.
@@ -59,6 +59,7 @@ function requestJson(
   timeoutMs = QUESTIONGATE_TIMEOUT_MS
 ): Promise<{ ok: boolean; status: number; body: any }> {
   return new Promise((resolve) => {
+    const t0 = Date.now();
     const payload = body === undefined ? undefined : JSON.stringify(body);
     const req = http.request(
       {
@@ -81,6 +82,7 @@ function requestJson(
         res.on("data", (chunk) => chunks.push(chunk as Buffer));
         res.on("end", () => {
           const text = Buffer.concat(chunks).toString("utf8");
+          const durationMs = Date.now() - t0;
           let parsed: any = null;
           if (text) {
             try {
@@ -89,14 +91,20 @@ function requestJson(
               parsed = text;
             }
           }
-          resolve({ ok: res.statusCode !== undefined && res.statusCode < 400, status: res.statusCode ?? 0, body: parsed });
+          const ok = res.statusCode !== undefined && res.statusCode < 400;
+          if (!ok) {
+            console.warn(`[QuestionGateClient] ${method} ${path} -> ${res.statusCode} (${durationMs}ms)`);
+          }
+          resolve({ ok, status: res.statusCode ?? 0, body: parsed });
         });
       }
     );
     req.setTimeout(timeoutMs, () => {
       req.destroy(new Error("QuestionGate API timeout"));
     });
-    req.on("error", () => {
+    req.on("error", (err) => {
+      const durationMs = Date.now() - t0;
+      console.warn(`[QuestionGateClient] ${method} ${path} -> error (${durationMs}ms): ${err.message}`);
       resolve({ ok: false, status: 0, body: null });
     });
     if (payload) req.write(payload);

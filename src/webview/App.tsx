@@ -220,6 +220,34 @@ function App() {
     return title && !isDefaultTitle(title) ? title : "New Session";
   });
 
+  // Child-session context: when the current session is a child/worker,
+  // resolve its parent so the UI can show an informative banner instead of
+  // a bare "Assistant … idle" view.
+  const currentChildInfo = createMemo(() => {
+    const id = sync.currentSessionId();
+    if (!id) return null;
+    const all = sync.sessions();
+    const current = all.find((s) => s.id === id);
+    if (!current?.parentID) return null;
+    const parent = all.find((s) => s.id === current.parentID);
+    return {
+      child: current,
+      parent: parent ?? null,
+      parentTitle: parent?.title || "Parent session",
+    };
+  });
+
+  const handleSelectParent = () => {
+    const info = currentChildInfo();
+    if (info?.parent) handleSessionSelect(info.parent.id);
+  };
+
+  const childWorkspaceName = (directory: string | undefined): string => {
+    if (!directory) return "";
+    const parts = directory.split("/").filter(Boolean);
+    return parts.length > 0 ? parts[parts.length - 1] : directory;
+  };
+
   // Current input for the active session
   const input = () => drafts().get(sessionKey()) || "";
   const setInput = (value: string) => {
@@ -535,19 +563,38 @@ function App() {
   const sessionsToShow = createMemo(() => {
     const root = sync.workspaceRoot();
     const currentId = sync.currentSessionId();
-    
-    return sessions()
-      .filter(s => {
-        // Only list sessions with primary agents (no parentID)
-        if (s.parentID) return false;
-        
-        // Filter to sessions in the same repo/worktree
-        if (root && s.directory !== root) return false;
-        
-        return true;
-      })
-      // Sort by edited time (updated) instead of started time (created)
-      .sort((a, b) => b.time.updated - a.time.updated);
+
+    // List ALL server conversations (every workspace), not just the current
+    // one. Primary sessions (no parentID) are listed with their child sessions
+    // attached; the current workspace sorts first, then by recency.
+    const all = sessions();
+    const current = currentId ? all.find((s) => s.id === currentId) : undefined;
+    const currentDir = current?.directory ?? root ?? "";
+
+    const primaries = all.filter((s) => !s.parentID);
+    const childrenByParent = new Map<string, Session[]>();
+    for (const s of all) {
+      if (!s.parentID) continue;
+      const list = childrenByParent.get(s.parentID) ?? [];
+      list.push(s);
+      childrenByParent.set(s.parentID, list);
+    }
+
+    const dirOf = (s: Session) => s.directory ?? "";
+    const wsRank = (s: Session) => (currentDir && dirOf(s) === currentDir ? 0 : 1);
+
+    return primaries
+      .map((s) => ({
+        session: s,
+        children: (childrenByParent.get(s.id) ?? []).sort(
+          (a, b) => b.time.updated - a.time.updated,
+        ),
+      }))
+      .sort((a, b) => {
+        const rank = wsRank(a.session) - wsRank(b.session);
+        if (rank !== 0) return rank;
+        return b.session.time.updated - a.session.time.updated;
+      });
   });
 
   const normalizeSelectionRange = (startLine?: number, endLine?: number) => {
@@ -712,6 +759,17 @@ function App() {
       });
     });
     onCleanup(cleanup);
+  });
+
+  // Select a session pushed from the host (Todoer "Open session" jump).
+  onMount(() => {
+    const handleHostMessage = (event: MessageEvent) => {
+      const parsed = parseHostMessage(event.data);
+      if (!parsed || parsed.type !== "select-session") return;
+      void handleSessionSelect(parsed.sessionId);
+    };
+    window.addEventListener("message", handleHostMessage);
+    onCleanup(() => window.removeEventListener("message", handleHostMessage));
   });
 
   // MessageId retry protocol: host pushes cached Splash events for a
@@ -1312,6 +1370,9 @@ function App() {
         currentSessionId={sync.currentSessionId()}
         currentSessionTitle={currentSessionTitle()}
         sessionStatus={sync.sessionStatus}
+        permissionsBySession={sync.permissionsBySession}
+        questionsBySession={sync.questionsBySession}
+        sessionErrors={sync.sessionErrorsBySession}
         onSessionSelect={handleSessionSelect}
         onNewSession={handleNewSession}
         onRefreshSessions={refreshSessions}
@@ -1356,6 +1417,31 @@ function App() {
           onFileMentionClick={openFileFromMention}
           editorRef={handleEditorMethodsReady}
         />
+      </Show>
+
+      <Show when={currentChildInfo()}>
+        {(info) => (
+          <div class="child-session-banner" role="status">
+            <button
+              type="button"
+              class="child-session-banner__parent"
+              title="Open the parent session"
+              onClick={handleSelectParent}
+            >
+              ← {info().parent ? `[${info().parentTitle}]` : "Parent session"}
+            </button>
+            <span class="child-session-banner__title">
+              {info().child.title && !isDefaultTitle(info().child.title)
+                ? info().child.title
+                : "Worker session"}
+            </span>
+            <span class="child-session-banner__meta">
+              {childWorkspaceName(info().child.directory)}
+              {" · updated "}
+              {new Date(info().child.time.updated).toLocaleTimeString()}
+            </span>
+          </div>
+        )}
       </Show>
 
       <MessageList

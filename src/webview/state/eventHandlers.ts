@@ -28,11 +28,16 @@ function toPart(sdkPart: Part): MessagePart {
 
 /** Convert SDK Session to our internal Session type */
 function toSession(sdkSession: SDKSession): Session {
+  // The v2 server nests the working directory under `location.directory`;
+  // older shapes put it at the top level. Accept both (same as bootstrap.ts).
+  const directory =
+    (sdkSession as { location?: { directory?: string } }).location?.directory ??
+    sdkSession.directory;
   return {
     id: sdkSession.id,
     title: sdkSession.title,
     projectID: sdkSession.projectID,
-    directory: sdkSession.directory,
+    directory,
     parentID: sdkSession.parentID,
     time: sdkSession.time,
     summary: sdkSession.summary

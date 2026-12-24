@@ -284,6 +284,12 @@ export const HostMessageSchema = z.discriminatedUnion("type", [
       })
     ),
   }),
+  // Select a session in the chat view (used by the Todoer cards'
+  // "Open session" jump-to-session buttons).
+  z.object({
+    type: z.literal("select-session"),
+    sessionId: z.string(),
+  }),
 ]);
 export type HostMessage = z.infer<typeof HostMessageSchema>;
 

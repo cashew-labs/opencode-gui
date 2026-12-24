@@ -58,6 +58,8 @@ export async function activate(context: vscode.ExtensionContext) {
   try {
     await openCodeService.initialize(workspaceRoot);
     logger.info("OpenCode service initialized successfully");
+    // Re-initialize when opencode.serverUrl changes at runtime.
+    context.subscriptions.push(openCodeService.watchServerUrlSetting());
   } catch (error) {
     logger.error("Failed to initialize OpenCode service", error);
   }
@@ -169,7 +171,7 @@ export async function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(openCodeService);
 
   // --- Todoer system ---
-  const todoer = new TodoerManager(context, openCodeService);
+  const todoer = new TodoerManager(context, openCodeService, provider);
   context.subscriptions.push(todoer);
 
   logger.info("OpenCode webview provider registered");
@@ -197,6 +199,7 @@ class TodoerManager implements vscode.Disposable {
   constructor(
     private context: vscode.ExtensionContext,
     private openCodeService: OpenCodeService,
+    private chatProvider: OpenCodeViewProvider,
   ) {
     this.statusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, -99);
     this.statusItem.command = "opencode.openTodoerWindow";
@@ -283,6 +286,7 @@ class TodoerManager implements vscode.Disposable {
             if (choice === open) this.openTodoerWindow();
           });
       }
+      this.notifyTodoerStateChanged(directory);
       void this.classifyTodoerWorkers(directory);
     } catch (e: unknown) {
       const message = e instanceof Error ? e.message : String(e);
@@ -294,6 +298,7 @@ class TodoerManager implements vscode.Disposable {
       if (directory === this.boundDir) {
         this.updateStatus(state);
       }
+      this.notifyTodoerStateChanged(directory);
     }
   }
 
@@ -316,6 +321,7 @@ class TodoerManager implements vscode.Disposable {
       if (directory === this.boundDir) {
         this.updateStatus(classified);
       }
+      this.notifyTodoerStateChanged(directory);
       await this.raiseWorkerAlerts(directory, latest, classified);
     } catch {
       /* classification is best-effort */
@@ -380,45 +386,271 @@ class TodoerManager implements vscode.Disposable {
       return;
     }
     this.initializeTodoer(dir);
-    // Open a simple webview panel showing the todoer state
+    // Open a webview panel showing the todoer state as expandable cards.
     const panel = vscode.window.createWebviewPanel(
       "opencode.todoer",
       "OpenCode Todoer",
       vscode.ViewColumn.Beside,
       { enableScripts: true, retainContextWhenHidden: true },
     );
-    const state = this.todoerStates.get(dir);
-    panel.webview.html = this.renderTodoerHtml(state, dir);
+    const push = () => {
+      const state = this.todoerStates.get(dir);
+      const workspace = this.todoerWorkspaces.get(dir);
+      panel.webview.html = this.renderTodoerHtml(state, dir, workspace);
+    };
+    push();
+    // Keep the panel live while its state changes (items.json watcher,
+    // worker classification, status-bar refreshes).
+    const refreshDisposable = this.onTodoerStateChanged((changedDir) => {
+      if (changedDir === dir && panel.visible) push();
+    });
+    panel.webview.onDidReceiveMessage(async (message: { type?: string; sessionID?: string; itemId?: string }) => {
+      if (message?.type === "open-session" && message.sessionID) {
+        // Jump-to-session: focus the chat view and select the session.
+        await vscode.commands.executeCommand("workbench.view.extension.opencode");
+        this.chatProvider.sendHostMessage({ type: "select-session", sessionId: message.sessionID });
+      } else if (message?.type === "open-log" && message.itemId) {
+        const workspace = this.todoerWorkspaces.get(dir);
+        if (!workspace) return;
+        const safeId = message.itemId.replace(/[^a-zA-Z0-9_-]/g, "_");
+        const logFile = path.join(workspace.logsDirectory, `${safeId}.jsonl`);
+        if (!fs.existsSync(logFile)) {
+          appendTodoLog(workspace, message.itemId, { type: "log-created", at: Date.now() });
+        }
+        const document = await vscode.workspace.openTextDocument(vscode.Uri.file(logFile));
+        await vscode.window.showTextDocument(document, { preview: false });
+      }
+    });
     panel.onDidDispose(() => {
+      refreshDisposable.dispose();
       // allow re-open
     });
   }
 
-  private renderTodoerHtml(state: TodoerState | undefined, directory: string): string {
+  /** Listeners notified whenever a workspace's todoer state is refreshed. */
+  private todoerStateListeners = new Set<(directory: string) => void>();
+
+  private onTodoerStateChanged(listener: (directory: string) => void): vscode.Disposable {
+    this.todoerStateListeners.add(listener);
+    return new vscode.Disposable(() => this.todoerStateListeners.delete(listener));
+  }
+
+  private notifyTodoerStateChanged(directory: string) {
+    for (const listener of this.todoerStateListeners) {
+      try {
+        listener(directory);
+      } catch {
+        /* listener errors must not break the refresh */
+      }
+    }
+  }
+
+  private escapeHtml(value: string): string {
+    return value
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  private renderTodoerHtml(
+    state: TodoerState | undefined,
+    directory: string,
+    workspace?: TodoerWorkspace,
+  ): string {
     const items = state?.items ?? [];
     const workers = state?.workers ?? [];
-    const rows = items
+    const workerByItem = new Map(workers.map((w) => [w.itemID, w]));
+    const itemById = new Map(items.map((i) => [i.id, i]));
+
+    const statusClass = (status: string) =>
+      status === "done"
+        ? "card--done"
+        : status === "inProgress"
+          ? "card--active"
+          : status === "blocked"
+            ? "card--blocked"
+            : "card--open";
+
+    const workerReason = (w: (typeof workers)[number]): string => {
+      switch (w.status) {
+        case "dead":
+          return `worker dead — ${w.reason}`;
+        case "hung":
+          return `worker hung — ${w.reason}`;
+        case "idle":
+          return `worker idle — ${w.reason}`;
+        default:
+          return w.checkInStatus === "stale"
+            ? `worker overdue (last check-in ${Math.round((state!.now - (w.lastCheckInAt ?? w.startedAt)) / 60000)}m ago)`
+            : `worker running${w.checkInMessage ? ` — ${w.checkInMessage}` : ""}`;
+      }
+    };
+
+    const renderCard = (item: (typeof items)[number], isDependent: boolean): string => {
+      const worker = workerByItem.get(item.id);
+      const depNames = item.dependsOn
+        .map((id) => itemById.get(id)?.title ?? id)
+        .join(", ");
+      const blockedBy = item.dependsOn.filter(
+        (id) => {
+          const dep = itemById.get(id);
+          return dep && dep.status !== "done";
+        },
+      );
+      const idleReason =
+        worker
+          ? workerReason(worker)
+          : blockedBy.length > 0
+            ? `blocked by: ${blockedBy.map((id) => itemById.get(id)?.title ?? id).join(", ")}`
+            : item.status === "done"
+              ? "completed"
+              : item.status === "open"
+                ? "waiting for a free worker slot"
+                : "";
+      const logTail = workspace
+        ? readTodoLogTail(workspace, item.id, 6)
+            .map((line) => {
+              try {
+                const row = JSON.parse(line) as Record<string, unknown>;
+                const at = typeof row.at === "number" ? new Date(row.at).toLocaleTimeString() : "";
+                const text =
+                  typeof row.text === "string"
+                    ? row.text
+                    : typeof row.status === "string"
+                      ? `status → ${row.status}`
+                      : typeof row.type === "string"
+                        ? row.type
+                        : line.slice(0, 120);
+                return `<li><span class="log-time">${this.escapeHtml(at)}</span> ${this.escapeHtml(String(text))}</li>`;
+              } catch {
+                return `<li>${this.escapeHtml(line.slice(0, 160))}</li>`;
+              }
+            })
+            .join("")
+        : "";
+
+      return `
+      <div class="card ${statusClass(item.status)} ${isDependent ? "card--dependent" : ""}" data-item="${this.escapeHtml(item.id)}">
+        <button class="card-header" onclick="toggleCard('${this.escapeHtml(item.id)}')">
+          <span class="card-toggle">▸</span>
+          <span class="card-status">${this.escapeHtml(item.status)}</span>
+          <span class="card-title">${this.escapeHtml(item.title)}</span>
+          <span class="card-id">${this.escapeHtml(item.id)}</span>
+        </button>
+        <div class="card-body" id="body-${this.escapeHtml(item.id)}" hidden>
+          ${item.details ? `<p class="card-details">${this.escapeHtml(item.details)}</p>` : ""}
+          ${depNames ? `<p class="card-meta">depends on: ${this.escapeHtml(depNames)}</p>` : ""}
+          ${worker ? `<p class="card-meta">worker session: <code>${this.escapeHtml(worker.sessionID)}</code> (attempt ${worker.attempt})</p>` : ""}
+          ${idleReason ? `<p class="card-reason">${this.escapeHtml(idleReason)}</p>` : ""}
+          ${logTail ? `<ul class="card-log">${logTail}</ul>` : ""}
+          <div class="card-actions">
+            ${worker ? `<button onclick="openSession('${this.escapeHtml(worker.sessionID)}')">Open session</button>` : ""}
+            <button onclick="openLog('${this.escapeHtml(item.id)}')">Open log</button>
+          </div>
+        </div>
+      </div>`;
+    };
+
+    // Root cards first; dependents render as sibling child cards (indented,
+    // outside the parent body) so per-card QuestionGate logs can stream in
+    // near-realtime later without nesting inside the parent.
+    const dependentIds = new Set<string>();
+    for (const item of items) {
+      for (const dep of item.dependsOn) {
+        if (itemById.has(dep)) dependentIds.add(item.id);
+      }
+    }
+    const roots = items.filter((i) => !dependentIds.has(i.id));
+    const childrenOf = new Map<string, typeof items>();
+    for (const item of items) {
+      if (!dependentIds.has(item.id)) continue;
+      for (const dep of item.dependsOn) {
+        const list = childrenOf.get(dep) ?? [];
+        list.push(item);
+        childrenOf.set(dep, list);
+      }
+    }
+    const renderedRoots = roots
       .map(
-        (item) =>
-          `<tr><td>${item.id}</td><td>${item.title}</td><td>${item.status}</td><td>${item.dependsOn.join(", ")}</td></tr>`,
+        (root) =>
+          renderCard(root, false) +
+          (childrenOf.get(root.id) ?? [])
+            .map((child) => renderCard(child, true))
+            .join(""),
       )
-      .join("\n");
+      .join("");
+    // Items that are dependents of unknown ids still render as roots.
+    const orphans = items.filter(
+      (i) => dependentIds.has(i.id) && !roots.some((r) => childrenOf.get(r.id)?.includes(i)),
+    );
+    const orphanCards = orphans.map((i) => renderCard(i, true)).join("");
+
     const workerRows = workers
       .map(
         (w) =>
-          `<tr><td>${w.itemID}</td><td>${w.sessionID.slice(0, 12)}</td><td>${w.status}</td><td>${w.reason}</td></tr>`,
+          `<tr><td>${this.escapeHtml(w.itemID)}</td><td><code>${this.escapeHtml(w.sessionID.slice(0, 12))}</code></td><td>${this.escapeHtml(w.status)}</td><td>${this.escapeHtml(w.reason)}</td></tr>`,
       )
       .join("\n");
+
     return `<!DOCTYPE html>
 <html><head><meta charset="UTF-8"><title>Todoer</title>
-<style>body{font-family:var(--vscode-font-family);padding:1em}table{border-collapse:collapse;width:100%}th,td{border:1px solid var(--vscode-panel-border);padding:4px 8px;text-align:left}th{background:var(--vscode-editor-background)}h2{margin-top:1.5em}</style>
+<style>
+body{font-family:var(--vscode-font-family);padding:1em;color:var(--vscode-foreground);background:var(--vscode-editor-background)}
+h1{font-size:1.2em}
+.card{border:1px solid var(--vscode-panel-border);border-radius:6px;margin:8px 0;background:var(--vscode-editor-background)}
+.card--dependent{margin-left:28px;border-left:3px solid var(--vscode-button-background)}
+.card--done{opacity:0.65}
+.card--active{border-color:var(--vscode-charts-blue,var(--vscode-button-background))}
+.card--blocked{border-color:var(--vscode-editorWarning-foreground,#b58900)}
+.card-header{display:flex;align-items:center;gap:8px;width:100%;padding:8px 10px;background:transparent;border:none;color:inherit;font:inherit;cursor:pointer;text-align:left}
+.card-header:hover{background:var(--vscode-list-hoverBackground)}
+.card-toggle{flex-shrink:0;transition:transform 0.15s}
+.card.open .card-toggle{transform:rotate(90deg)}
+.card-status{flex-shrink:0;font-size:0.75em;font-weight:700;text-transform:uppercase;padding:2px 6px;border-radius:8px;border:1px solid var(--vscode-panel-border)}
+.card--done .card-status{color:var(--vscode-charts-green,var(--vscode-terminal-ansiGreen))}
+.card--active .card-status{color:var(--vscode-charts-blue,var(--vscode-button-background))}
+.card--blocked .card-status{color:var(--vscode-editorWarning-foreground,#b58900)}
+.card-title{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
+.card-id{flex-shrink:0;font-size:0.7em;opacity:0.5;font-family:var(--vscode-editor-font-family)}
+.card-body{padding:4px 12px 10px 28px;border-top:1px solid var(--vscode-panel-border)}
+.card-details{margin:6px 0;white-space:pre-wrap}
+.card-meta{margin:4px 0;font-size:0.85em;opacity:0.8}
+.card-reason{margin:4px 0;font-size:0.85em;color:var(--vscode-editorWarning-foreground,#b58900)}
+.card-log{margin:6px 0;padding:6px 10px;list-style:none;background:var(--vscode-textCodeBlock-background);border-radius:4px;font-family:var(--vscode-editor-font-family);font-size:0.8em;max-height:160px;overflow-y:auto}
+.card-log .log-time{opacity:0.6;margin-right:6px}
+.card-actions{display:flex;gap:8px;margin-top:8px}
+.card-actions button{padding:3px 10px;font:inherit;font-size:0.85em;cursor:pointer;border:1px solid var(--vscode-button-border,transparent);border-radius:4px;background:var(--vscode-button-secondaryBackground,var(--vscode-list-hoverBackground));color:var(--vscode-button-secondaryForeground,var(--vscode-foreground))}
+.card-actions button:hover{background:var(--vscode-list-hoverBackground)}
+table{border-collapse:collapse;width:100%;margin-top:8px}
+th,td{border:1px solid var(--vscode-panel-border);padding:4px 8px;text-align:left}
+th{background:var(--vscode-editor-background)}
+h2{margin-top:1.5em;font-size:1em}
+</style>
 </head><body>
-<h1>Todoer — ${directory}</h1>
-${state?.error ? `<p style="color:red">${state.error}</p>` : ""}
+<h1>Todoer — ${this.escapeHtml(directory)}</h1>
+${state?.error ? `<p style="color:var(--vscode-errorForeground)">${this.escapeHtml(state.error)}</p>` : ""}
 <h2>Items (${items.length})</h2>
-<table><tr><th>ID</th><th>Title</th><th>Status</th><th>Depends On</th></tr>${rows || "<tr><td colspan=4>No items</td></tr>"}</table>
+${renderedRoots || orphanCards || "<p>No items</p>"}
 <h2>Workers (${workers.length})</h2>
 <table><tr><th>Item</th><th>Session</th><th>Status</th><th>Reason</th></tr>${workerRows || "<tr><td colspan=4>No workers</td></tr>"}</table>
+<script>
+const vscodeApi = acquireVsCodeApi();
+function toggleCard(id) {
+  const card = document.querySelector('[data-item="' + CSS.escape(id) + '"]');
+  const body = document.getElementById('body-' + id);
+  if (!card || !body) return;
+  const open = !body.hidden;
+  body.hidden = open;
+  card.classList.toggle('open', !open);
+}
+function openSession(sessionID) {
+  vscodeApi.postMessage({ type: 'open-session', sessionID });
+}
+function openLog(itemId) {
+  vscodeApi.postMessage({ type: 'open-log', itemId });
+}
+</script>
 </body></html>`;
   }
 

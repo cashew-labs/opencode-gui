@@ -34,7 +34,7 @@
             "null"
           ],
           "default": null,
-          "description": "Override the OpenCode server URL. Leave null to use the built-in server on port 4196."
+          "description": "Override the OpenCode server URL (e.g. http://127.0.0.1:4196). Leave null to use the built-in server on port 4196. When set, the extension connects to this server instead of spawning one."
         },
         "opencode.pollIntervalMs": {
           "type": "number",

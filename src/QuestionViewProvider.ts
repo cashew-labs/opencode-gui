@@ -7,6 +7,7 @@ import type { Question } from "./shared/messages";
 
 // Webview -> extension messages used by the Questions view.
 type QuestionViewMessage =
+  | { type: "ready" }
   | { type: "question-resolve"; requestId: string; decision: "respond" | "cancel" | "quit"; answers?: string[] }
   | { type: "question-answer"; requestID: string; answers: string[][] }
   | { type: "question-reject"; requestID: string };

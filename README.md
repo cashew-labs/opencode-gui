@@ -174,7 +174,7 @@ This extension is one part of a three-component local ecosystem (full design in
 ```
 OpenCode extension (this repo, chat webview)
     ↕  SDK / SSE, messageId retry
-QuestionGate (global daemon :8003 + per-window extension)
+QuestionGate (global daemon :8004 + per-window extension)
     ↕  poll / SSE / capabilities
 Splash router (:8000) → Splash engine (:8001, local Qwen4 35B)
 ```

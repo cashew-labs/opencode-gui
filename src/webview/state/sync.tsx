@@ -389,6 +389,30 @@ function createSync() {
   const getParts = (messageId: string) => store.part[messageId] ?? [];
   const sessionStatus = (sessionId: string) => store.sessionStatus[sessionId] ?? null;
 
+  // Per-session maps for the session dropdown's idle-reason chips. Plain
+  // functions (not createMemo) so consumers track the store proxy directly.
+  const permissionsBySession = () => {
+    const map = new Map<string, Permission[]>();
+    for (const [sessionId, perms] of Object.entries(store.permission)) {
+      if (perms.length > 0) map.set(sessionId, perms);
+    }
+    return map;
+  };
+  const questionsBySession = () => {
+    const map = new Map<string, Question[]>();
+    for (const [sessionId, qs] of Object.entries(store.question)) {
+      if (qs.length > 0) map.set(sessionId, qs);
+    }
+    return map;
+  };
+  const sessionErrorsBySession = () => {
+    const map = new Map<string, string>();
+    for (const [sessionId, err] of Object.entries(store.sessionError)) {
+      if (err) map.set(sessionId, err);
+    }
+    return map;
+  };
+
   return {
     messages,
     sessions,
@@ -400,6 +424,9 @@ function createSync() {
     isThinking,
     sessionError,
     sessionStatus,
+    permissionsBySession,
+    questionsBySession,
+    sessionErrorsBySession,
     contextInfo,
     fileChanges,
     status: () => store.status,
