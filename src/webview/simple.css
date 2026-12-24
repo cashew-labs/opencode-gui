@@ -1,0 +1,424 @@
+/* SimpleChat — styles for the lean Copilot-style chat tab.
+   Reuses App.css layout classes (.app, .top-bar, .messages-container,
+   .message--user/--assistant, .tool-call, .input-container, .shortcut-button,
+   .session-dropdown, .reasoning-block); only the pieces unique to this tab
+   live here. */
+
+.simple-chat {
+  position: relative;
+}
+
+/* Empty state */
+.simple-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 48px 16px;
+  text-align: center;
+}
+
+.simple-empty__title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--foreground);
+}
+
+.simple-empty__hint {
+  font-size: 12px;
+  color: var(--description-foreground);
+  max-width: 320px;
+  line-height: 1.5;
+}
+
+/* Mode switch (Plan | Agent) */
+.simple-mode-switch {
+  display: inline-flex;
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.simple-mode-button {
+  background: transparent;
+  border: none;
+  color: var(--description-foreground);
+  font-family: var(--font-family);
+  font-size: 11px;
+  padding: 3px 8px;
+  cursor: pointer;
+  line-height: 1.4;
+}
+
+.simple-mode-button + .simple-mode-button {
+  border-left: 1px solid var(--border-color);
+}
+
+.simple-mode-button.active {
+  background: var(--input-background);
+  color: var(--foreground);
+  font-weight: 600;
+}
+
+.simple-mode-button:hover:not(.active) {
+  color: var(--foreground);
+}
+
+/* Model picker */
+.simple-model-picker {
+  position: relative;
+  flex-shrink: 0;
+}
+
+.simple-model-button {
+  background: transparent;
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  color: var(--description-foreground);
+  font-family: var(--font-family);
+  font-size: 11px;
+  padding: 3px 8px;
+  cursor: pointer;
+  max-width: 130px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.simple-model-button:hover {
+  color: var(--foreground);
+  border-color: var(--focus-border-color, var(--border-color));
+}
+
+.simple-model-menu {
+  position: absolute;
+  top: 100%;
+  right: 0;
+  margin-top: 4px;
+  min-width: 240px;
+  max-height: 260px;
+  overflow-y: auto;
+  background: var(--input-background);
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  box-shadow: var(--shadow-subtle);
+  z-index: 1000;
+}
+
+.simple-model-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid var(--border-color-muted);
+  color: color-mix(in oklab, var(--foreground) 80%, var(--input-background));
+  font-family: var(--font-family);
+  font-size: 11px;
+  padding: 6px 8px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.simple-model-option:last-child {
+  border-bottom: none;
+}
+
+.simple-model-option:hover {
+  background: var(--input-background-muted);
+  color: var(--foreground);
+}
+
+.simple-model-option.active {
+  color: var(--foreground);
+  font-weight: 600;
+}
+
+.simple-model-option__name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.simple-model-option__tag {
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  border: 1px solid var(--panel-border);
+  border-radius: 3px;
+  padding: 0 4px;
+  color: var(--description-foreground);
+  flex-shrink: 0;
+}
+
+/* Conversation list extras */
+.simple-mode-chip {
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  border: 1px solid var(--panel-border);
+  border-radius: 3px;
+  padding: 0 4px;
+  color: var(--description-foreground);
+  margin-left: 6px;
+  flex-shrink: 0;
+}
+
+.simple-delete-button {
+  background: transparent;
+  border: none;
+  color: var(--description-foreground);
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+  padding: 2px 6px;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+
+.simple-delete-button:hover {
+  background: var(--input-background);
+  color: #f85149;
+}
+
+/* Tool call status + permission row */
+.simple-tool-status {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  color: var(--description-foreground);
+  flex-shrink: 0;
+}
+
+.simple-tool-status--completed {
+  color: #3fb950;
+}
+
+.simple-tool-status--error,
+.simple-tool-status--rejected {
+  color: #f85149;
+}
+
+.simple-tool-status--awaiting-permission {
+  color: #d29922;
+  font-weight: 600;
+}
+
+.simple-tool-status--running {
+  color: var(--description-foreground);
+}
+
+/* Inline error with retry */
+.simple-error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 6px 10px;
+  border: 1px solid #f8514960;
+  border-radius: 4px;
+  background: #f8514915;
+  color: #f85149;
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.simple-retry-button {
+  background: transparent;
+  border: 1px solid #f8514960;
+  border-radius: 3px;
+  color: #f85149;
+  font-family: var(--font-family);
+  font-size: 11px;
+  padding: 2px 8px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.simple-retry-button:hover {
+  background: #f8514920;
+}
+
+/* Plan card */
+.simple-plan {
+  border: 1px solid var(--border-color-muted);
+  border-radius: 4px;
+  background: var(--input-background-muted);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.simple-plan__title {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  color: var(--description-foreground);
+}
+
+.simple-plan__item {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.simple-plan__box {
+  flex-shrink: 0;
+  width: 14px;
+  text-align: center;
+  color: var(--description-foreground);
+}
+
+.simple-plan__item--done .simple-plan__text {
+  color: var(--description-foreground);
+  text-decoration: line-through;
+}
+
+.simple-plan__item--in_progress .simple-plan__box,
+.simple-plan__item--in_progress .simple-plan__text {
+  color: var(--foreground);
+  font-weight: 600;
+}
+
+/* Changed files panel */
+.simple-changed {
+  border: 1px solid var(--border-color-muted);
+  border-radius: 4px;
+  background: var(--input-background-muted);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.simple-changed__title {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  color: var(--description-foreground);
+  margin-bottom: 4px;
+}
+
+.simple-changed__file {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: transparent;
+  border: none;
+  border-radius: 3px;
+  color: color-mix(in oklab, var(--foreground) 85%, var(--input-background));
+  font-family: var(--font-family);
+  font-size: 12px;
+  padding: 3px 4px;
+  cursor: pointer;
+  text-align: left;
+  width: 100%;
+}
+
+.simple-changed__file:hover {
+  background: var(--input-background);
+  color: var(--foreground);
+}
+
+.simple-changed__path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
+  text-align: left;
+}
+
+.simple-changed__stats {
+  display: inline-flex;
+  gap: 6px;
+  font-size: 11px;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.simple-changed__add {
+  color: #3fb950;
+}
+
+.simple-changed__del {
+  color: #f85149;
+}
+
+.simple-changed__file--added .simple-changed__path::before {
+  content: "A ";
+  color: #3fb950;
+}
+
+.simple-changed__file--deleted .simple-changed__path::before {
+  content: "D ";
+  color: #f85149;
+}
+
+.simple-changed__file--renamed .simple-changed__path::before {
+  content: "R ";
+  color: #d29922;
+}
+
+/* Microphone button */
+.simple-mic-button.active {
+  color: #f85149;
+  border-color: #f8514960;
+  animation: simple-mic-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes simple-mic-pulse {
+  0%, 100% { opacity: 0.6; }
+  50% { opacity: 1; }
+}
+
+/* Streaming indicator */
+.simple-streaming-dot {
+  animation: simple-pulse 1.2s ease-in-out infinite;
+  font-size: 10px;
+}
+
+@keyframes simple-pulse {
+  0%, 100% { opacity: 0.3; }
+  50% { opacity: 1; }
+}
+
+/* Status row under the input */
+.simple-status-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 0 4px 4px;
+  min-height: 16px;
+}
+
+.simple-chip {
+  font-size: 10px;
+  color: var(--description-foreground);
+  border: 1px solid var(--panel-border);
+  border-radius: 3px;
+  padding: 0 5px;
+  line-height: 15px;
+  white-space: nowrap;
+}
+
+.simple-chip--warn {
+  color: #d29922;
+  border-color: #d2992260;
+}
+
+.simple-speech-error {
+  font-size: 10px;
+  color: #f85149;
+}

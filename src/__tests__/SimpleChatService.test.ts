@@ -1,0 +1,303 @@
+import { describe, it, expect } from "vitest";
+import {
+  parseChatCompletionChunk,
+  splitSseData,
+  resolveWorkspacePath,
+  matchesPermissionPattern,
+  resolvePermissionEffect,
+  parseGitStatus,
+  applyNumstat,
+  truncateOutput,
+  DEFAULT_PERMISSIONS,
+  type PermissionRule,
+} from "../SimpleChatService";
+
+describe("parseChatCompletionChunk", () => {
+  it("extracts content deltas", () => {
+    const chunk = JSON.stringify({
+      choices: [{ index: 0, delta: { content: "hello" }, finish_reason: null }],
+    });
+    expect(parseChatCompletionChunk(chunk)).toEqual({ content: "hello" });
+  });
+
+  it("extracts reasoning_content deltas", () => {
+    const chunk = JSON.stringify({
+      choices: [{ index: 0, delta: { reasoning_content: "thinking" }, finish_reason: null }],
+    });
+    expect(parseChatCompletionChunk(chunk)).toEqual({ reasoning: "thinking" });
+  });
+
+  it("extracts finish reasons", () => {
+    const chunk = JSON.stringify({
+      choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+    });
+    expect(parseChatCompletionChunk(chunk)).toEqual({ finishReason: "tool_calls" });
+  });
+
+  it("accumulates streamed tool-call arguments", () => {
+    const chunk = JSON.stringify({
+      choices: [
+        {
+          index: 0,
+          delta: {
+            tool_calls: [
+              {
+                index: 0,
+                id: "call_1",
+                type: "function",
+                function: { name: "read_file", arguments: '{"path":"a' },
+              },
+            ],
+          },
+          finish_reason: null,
+        },
+      ],
+    });
+    expect(parseChatCompletionChunk(chunk)).toEqual({
+      toolCalls: [
+        { index: 0, id: "call_1", name: "read_file", argumentsDelta: '{"path":"a' },
+      ],
+    });
+  });
+
+  it("returns null for [DONE], keep-alives, and malformed JSON", () => {
+    expect(parseChatCompletionChunk("[DONE]")).toBeNull();
+    expect(parseChatCompletionChunk("")).toBeNull();
+    expect(parseChatCompletionChunk("   ")).toBeNull();
+    expect(parseChatCompletionChunk("{not json")).toBeNull();
+  });
+
+  it("returns null for chunks with no usable delta", () => {
+    const chunk = JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: null }] });
+    expect(parseChatCompletionChunk(chunk)).toBeNull();
+  });
+
+  it("returns null when there are no choices", () => {
+    expect(parseChatCompletionChunk(JSON.stringify({ id: "x" }))).toBeNull();
+  });
+});
+
+describe("splitSseData", () => {
+  it("splits complete data lines and keeps the remainder", () => {
+    const { payloads, rest } = splitSseData(
+      'data: {"a":1}\n\ndata: {"b":2}\n\ndata: {"c":',
+    );
+    // The trailing partial line has no newline yet, so it stays in the buffer.
+    expect(payloads).toEqual(['{"a":1}', '{"b":2}']);
+    expect(rest).toBe('data: {"c":');
+  });
+
+  it("emits a data line once its newline arrives", () => {
+    const first = splitSseData('data: {"c":');
+    expect(first.payloads).toEqual([]);
+    const second = splitSseData(`${first.rest}}\n`);
+    expect(second.payloads).toEqual(['{"c":}']);
+    expect(second.rest).toBe("");
+  });
+
+  it("ignores comment lines and heartbeats", () => {
+    const { payloads } = splitSseData(": heartbeat\ndata: {\"a\":1}\n");
+    expect(payloads).toEqual(['{"a":1}']);
+  });
+
+  it("strips carriage returns", () => {
+    const { payloads } = splitSseData('data: {"a":1}\r\n');
+    expect(payloads).toEqual(['{"a":1}']);
+  });
+});
+
+/** POSIX path host so the pure path tests do not depend on the OS separator. */
+const posixPaths = {
+  isAbsolute: (target: string) => target.startsWith("/"),
+  normalize: (target: string) => {
+    const absolute = target.startsWith("/");
+    const stack: string[] = [];
+    for (const part of target.split("/")) {
+      if (!part || part === ".") continue;
+      if (part === "..") stack.pop();
+      else stack.push(part);
+    }
+    return `${absolute ? "/" : ""}${stack.join("/")}`;
+  },
+  resolve: (...parts: string[]) => {
+    let absolute = false;
+    const stack: string[] = [];
+    for (const part of parts) {
+      if (!part) continue;
+      if (part.startsWith("/")) {
+        absolute = true;
+        stack.length = 0;
+      }
+      for (const segment of part.split("/")) {
+        if (!segment || segment === ".") continue;
+        if (segment === "..") stack.pop();
+        else stack.push(segment);
+      }
+    }
+    return `${absolute ? "/" : ""}${stack.join("/")}`;
+  },
+  relative: (from: string, to: string) => {
+    const a = from.split("/").filter(Boolean);
+    const b = to.split("/").filter(Boolean);
+    let common = 0;
+    while (common < a.length && common < b.length && a[common] === b[common]) common++;
+    return [...Array(a.length - common).fill(".."), ...b.slice(common)].join("/");
+  },
+  dirname: (target: string) => target.split("/").slice(0, -1).join("/"),
+  join: (...parts: string[]) => parts.join("/"),
+  sep: "/",
+  platform: "darwin",
+  cwd: () => "/",
+};
+
+describe("resolveWorkspacePath", () => {
+  const root = "/ws/project";
+
+  it("resolves relative paths inside the workspace", () => {
+    expect(resolveWorkspacePath(posixPaths, root, "src/a.ts")).toBe("/ws/project/src/a.ts");
+  });
+
+  it("resolves absolute paths inside the workspace", () => {
+    expect(resolveWorkspacePath(posixPaths, root, "/ws/project/src/a.ts")).toBe("/ws/project/src/a.ts");
+  });
+
+  it("accepts the workspace root itself", () => {
+    expect(resolveWorkspacePath(posixPaths, root, ".")).toBe("/ws/project");
+  });
+
+  it("rejects paths that escape the workspace", () => {
+    expect(resolveWorkspacePath(posixPaths, root, "../outside.ts")).toBeNull();
+    expect(resolveWorkspacePath(posixPaths, root, "/elsewhere/a.ts")).toBeNull();
+  });
+
+  it("rejects a sibling directory with a shared prefix", () => {
+    expect(resolveWorkspacePath(posixPaths, "/ws/project", "/ws/project-old/a.ts")).toBeNull();
+  });
+
+  it("rejects empty targets", () => {
+    expect(resolveWorkspacePath(posixPaths, root, "")).toBeNull();
+  });
+});
+
+describe("matchesPermissionPattern", () => {
+  it("matches everything with *", () => {
+    expect(matchesPermissionPattern("*", "anything/at/all")).toBe(true);
+  });
+
+  it("matches exact patterns", () => {
+    expect(matchesPermissionPattern("src/a.ts", "src/a.ts")).toBe(true);
+    expect(matchesPermissionPattern("src/a.ts", "src/b.ts")).toBe(false);
+  });
+
+  it("matches trailing-star prefixes", () => {
+    expect(matchesPermissionPattern("src/*", "src/a.ts")).toBe(true);
+    expect(matchesPermissionPattern("src/*", "lib/a.ts")).toBe(false);
+  });
+});
+
+describe("resolvePermissionEffect", () => {
+  it("falls back to ask when no rule matches", () => {
+    expect(resolvePermissionEffect([], "shell", "ls")).toBe("ask");
+  });
+
+  it("honours allow rules", () => {
+    const rules: PermissionRule[] = [{ tool: "read_file", pattern: "*", effect: "allow" }];
+    expect(resolvePermissionEffect(rules, "read_file", "a.ts")).toBe("allow");
+  });
+
+  it("deny wins over allow", () => {
+    const rules: PermissionRule[] = [
+      { tool: "shell", pattern: "*", effect: "allow" },
+      { tool: "shell", pattern: "rm *", effect: "deny" },
+    ];
+    expect(resolvePermissionEffect(rules, "shell", "rm -rf x")).toBe("deny");
+    expect(resolvePermissionEffect(rules, "shell", "ls")).toBe("allow");
+  });
+
+  it("ask wins over allow", () => {
+    const rules: PermissionRule[] = [
+      { tool: "write_file", pattern: "*", effect: "allow" },
+      { tool: "write_file", pattern: "src/*", effect: "ask" },
+    ];
+    expect(resolvePermissionEffect(rules, "write_file", "src/a.ts")).toBe("ask");
+  });
+
+  it("ignores rules for other tools", () => {
+    const rules: PermissionRule[] = [{ tool: "read_file", pattern: "*", effect: "allow" }];
+    expect(resolvePermissionEffect(rules, "write_file", "a.ts")).toBe("ask");
+  });
+
+  it("supports a wildcard tool rule", () => {
+    const rules: PermissionRule[] = [{ tool: "*", pattern: "*", effect: "deny" }];
+    expect(resolvePermissionEffect(rules, "shell", "ls")).toBe("deny");
+  });
+
+  it("defaults read/list/search to allow and write/edit/shell to ask", () => {
+    expect(resolvePermissionEffect(DEFAULT_PERMISSIONS, "read_file", "a.ts")).toBe("allow");
+    expect(resolvePermissionEffect(DEFAULT_PERMISSIONS, "list_dir", ".")).toBe("allow");
+    expect(resolvePermissionEffect(DEFAULT_PERMISSIONS, "search", "foo")).toBe("allow");
+    expect(resolvePermissionEffect(DEFAULT_PERMISSIONS, "write_file", "a.ts")).toBe("ask");
+    expect(resolvePermissionEffect(DEFAULT_PERMISSIONS, "edit_file", "a.ts")).toBe("ask");
+    expect(resolvePermissionEffect(DEFAULT_PERMISSIONS, "shell", "ls")).toBe("ask");
+  });
+});
+
+describe("parseGitStatus", () => {
+  it("parses modified, added, deleted, and untracked entries", () => {
+    const porcelain = [
+      " M src/a.ts",
+      "A  src/b.ts",
+      " D src/c.ts",
+      "?? src/d.ts",
+      "R  old.ts -> new.ts",
+    ].join("\n");
+    expect(parseGitStatus(porcelain)).toEqual([
+      { path: "src/a.ts", status: "modified" },
+      { path: "src/b.ts", status: "added" },
+      { path: "src/c.ts", status: "deleted" },
+      { path: "src/d.ts", status: "added" },
+      { path: "new.ts", status: "renamed" },
+    ]);
+  });
+
+  it("returns an empty list for clean output", () => {
+    expect(parseGitStatus("")).toEqual([]);
+  });
+});
+
+describe("applyNumstat", () => {
+  it("merges additions and deletions by path", () => {
+    const files = [
+      { path: "src/a.ts", status: "modified" as const },
+      { path: "src/b.ts", status: "added" as const },
+    ];
+    const result = applyNumstat(files, "3\t1\tsrc/a.ts\n10\t0\tsrc/b.ts\n");
+    expect(result[0]).toMatchObject({ additions: 3, deletions: 1 });
+    expect(result[1]).toMatchObject({ additions: 10, deletions: 0 });
+  });
+
+  it("ignores numstat lines for unknown paths", () => {
+    const files = [{ path: "src/a.ts", status: "modified" as const }];
+    const result = applyNumstat(files, "1\t1\tsrc/unknown.ts\n");
+    expect(result).toEqual([{ path: "src/a.ts", status: "modified" }]);
+  });
+
+  it("handles binary entries (dashes)", () => {
+    const files = [{ path: "img.png", status: "modified" as const }];
+    const result = applyNumstat(files, "-\t-\timg.png\n");
+    expect(result[0]).toMatchObject({ additions: 0, deletions: 0 });
+  });
+});
+
+describe("truncateOutput", () => {
+  it("leaves short output untouched", () => {
+    expect(truncateOutput("hello", 100)).toBe("hello");
+  });
+
+  it("marks truncated output", () => {
+    const result = truncateOutput("a".repeat(50), 10);
+    expect(result.startsWith("a".repeat(10))).toBe(true);
+    expect(result).toContain("truncated");
+    expect(result).toContain("40 more chars");
+  });
+});
