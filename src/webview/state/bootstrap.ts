@@ -129,14 +129,21 @@ export async function fetchBootstrapData(ctx: BootstrapContext): Promise<Bootstr
     client.session.list(workspaceRoot ? { directory: workspaceRoot } : undefined),
     sessionStatusPromise,
   ]);
+
+  // The SDK's session.list() returns { data: { data: Session[], cursor } },
+  // not a flat array. Unwrap the inner array.
+  const rawSessions = Array.isArray(sessionsRes?.data)
+    ? sessionsRes.data
+    : (sessionsRes?.data as any)?.data ?? [];
+
   logger.info("[Bootstrap] Raw responses received", {
     agentsCount: (agentsRes?.data ?? []).length,
-    sessionsRawCount: (sessionsRes?.data ?? []).length,
-    sessionsRawSample: (sessionsRes?.data ?? []).slice(0, 5).map((s) => ({
+    sessionsRawCount: rawSessions.length,
+    sessionsRawSample: rawSessions.slice(0, 5).map((s: any) => ({
       id: s?.id,
       parentID: s?.parentID,
       title: s?.title,
-      directory: (s as any)?.location?.directory ?? s?.directory,
+      directory: s?.location?.directory ?? s?.directory,
     })),
   });
 
@@ -146,12 +153,12 @@ export async function fetchBootstrapData(ctx: BootstrapContext): Promise<Bootstr
     )
     .map(toAgent);
 
-  const sessions = (sessionsRes?.data ?? [])
-    .filter((s): s is SDKSession => !!s?.id && !s.parentID)
+  const sessions = rawSessions
+    .filter((s: any): s is SDKSession => !!s?.id && !s.parentID)
     .map(toSession)
     .sort((a, b) => a.id.localeCompare(b.id));
   logger.info("[Bootstrap] Sessions after filter", {
-    rawCount: (sessionsRes?.data ?? []).length,
+    rawCount: rawSessions.length,
     filteredCount: sessions.length,
     filteredSample: sessions.slice(0, 5).map((s) => s.id),
   });
