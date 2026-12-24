@@ -1349,7 +1349,9 @@ function App() {
   // host so the Questions sidebar view can render the same dropdown list.
   createEffect(() => {
     if (!sync.isReady()) return;
-    const questions = Array.from(pendingQuestions.values());
+    const questionsMap = pendingQuestions();
+    if (!questionsMap || typeof questionsMap.values !== "function") return;
+    const questions = Array.from(questionsMap.values());
     const currentSessionId = sync.currentSessionId();
     vscode.postMessage({
       type: "questions-state",

@@ -63,18 +63,23 @@ export function usePermission(
   pendingPermissions: () => Map<string, Permission> | undefined,
 ) {
   return createMemo(() => {
-    // Call the accessor inside memo to track it as a dependency
-    const perms = pendingPermissions();
-    if (!perms) return undefined;
-    const callID = part.callID;
+    try {
+      // Call the accessor inside memo to track it as a dependency
+      const perms = typeof pendingPermissions === "function" ? pendingPermissions() : undefined;
+      if (!perms) return undefined;
+      const callID = part.callID;
 
-    if (callID && perms.has(callID)) {
-      return perms.get(callID);
+      if (callID && perms.has(callID)) {
+        return perms.get(callID);
+      }
+      if (perms.has(part.id)) {
+        return perms.get(part.id);
+      }
+    } catch {
+      // Defensive: if the accessor throws (e.g. during initial render
+      // before the store is populated), return undefined instead of
+      // crashing the entire component tree.
     }
-    if (perms.has(part.id)) {
-      return perms.get(part.id);
-    }
-
     return undefined;
   });
 }
@@ -85,17 +90,20 @@ export function useQuestion(
   pendingQuestions: () => Map<string, Question> | undefined,
 ) {
   return createMemo(() => {
-    const qs = pendingQuestions();
-    if (!qs) return undefined;
-    const callID = part.callID;
+    try {
+      const qs = typeof pendingQuestions === "function" ? pendingQuestions() : undefined;
+      if (!qs) return undefined;
+      const callID = part.callID;
 
-    if (callID && qs.has(callID)) {
-      return qs.get(callID);
+      if (callID && qs.has(callID)) {
+        return qs.get(callID);
+      }
+      if (qs.has(part.id)) {
+        return qs.get(part.id);
+      }
+    } catch {
+      // Defensive: same as usePermission.
     }
-    if (qs.has(part.id)) {
-      return qs.get(part.id);
-    }
-
     return undefined;
   });
 }
