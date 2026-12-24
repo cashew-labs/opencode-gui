@@ -1365,6 +1365,16 @@ function App() {
 
   return (
     <div class={`app ${hasMessages() ? "app--has-messages" : ""}`}>
+      {/* Debug banner: shows ready state so we can see if the UI is interactive */}
+      <div style={{
+        padding: "2px 8px",
+        "font-size": "11px",
+        background: sync.isReady() ? "#2ea04320" : "#f8514920",
+        color: sync.isReady() ? "#2ea043" : "#f85149",
+        "border-bottom": "1px solid #30363d",
+      }}>
+        {sync.isReady() ? "READY" : "NOT READY"} | server: {sync.workspaceRoot() ? "connected" : "no workspace"} | error: {hostError() ?? "none"}
+      </div>
       <Show when={hostError()}>
         <div class="error-banner">
           <span class="error-banner__message">{hostError()}</span>
