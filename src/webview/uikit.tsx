@@ -737,7 +737,9 @@ function UIKit() {
   );
 }
 
-const root = document.getElementById("root");
+// The build merges every entry into one main.js, so this playground renders
+// only into its own mount element and never over the chat's #root.
+const root = document.getElementById("uikit-root");
 if (root) {
   render(() => <UIKit />, root);
 }

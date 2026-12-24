@@ -3,7 +3,7 @@ import * as path from "path";
 import * as fs from "fs";
 import * as crypto from "crypto";
 import { OpenCodeService } from "./OpenCodeService";
-import { OpenCodeViewProvider } from "./OpenCodeViewProvider";
+import { SimpleChatViewProvider } from "./SimpleChatViewProvider";
 import { QuestionViewProvider } from "./QuestionViewProvider";
 import type { HostMessage } from "./shared/messages";
 import { registerPlugin, deregisterPlugin } from "./plugin-install";
@@ -64,26 +64,26 @@ export async function activate(context: vscode.ExtensionContext) {
     logger.error("Failed to initialize OpenCode service", error);
   }
 
-  const provider = new OpenCodeViewProvider(
+  // The chat tab is the lean Copilot-style UI: conversations, tools, and
+  // permissions handled by SimpleChatService, routed through QuestionGate.
+  // The heavier agent webview (OpenCodeViewProvider) is no longer registered;
+  // it remains in the tree for reference and for the stashed agent work.
+  const provider = new SimpleChatViewProvider(
     context.extensionUri,
-    openCodeService,
     context.globalState,
-    context.globalStorageUri.fsPath
   );
 
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(
-      OpenCodeViewProvider.viewType,
+      SimpleChatViewProvider.viewType,
       provider
     )
   );
 
   // Questions sidebar view — dropdown of pending questions across
   // conversations with state icons, last-update times, and a
-  // current-conversation filter. The chat webview forwards its question
-  // state (and current session) through the sink below.
+  // current-conversation filter.
   const questionProvider = new QuestionViewProvider(context.extensionUri, openCodeService);
-  provider.setQuestionSink(questionProvider);
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(QuestionViewProvider.viewType, questionProvider),
     questionProvider
@@ -119,7 +119,13 @@ export async function activate(context: vscode.ExtensionContext) {
       };
 
       await vscode.commands.executeCommand("workbench.view.extension.opencode");
-      provider.sendHostMessage(message);
+      // The lean chat tab has no editor-selection inbox, so focus the view and
+      // surface the selection in the notification bar for manual paste.
+      void message;
+      const label = selection.isEmpty
+        ? filePath
+        : `${filePath}:${selection.start.line + 1}-${selection.end.line + 1}`;
+      void vscode.window.showInformationMessage(`OpenCode: selection ${label} — paste into the chat.`);
     }
   );
 
@@ -155,10 +161,6 @@ export async function activate(context: vscode.ExtensionContext) {
       const { readCopilotRequests } = require("./copilot-bridge");
       const staleAfterMs = vscode.workspace.getConfiguration("opencode").get<number>("staleAfterMs", 600000);
       const result = readCopilotRequests(dir, staleAfterMs);
-      provider.sendHostMessage({
-        type: "mcp-questions",
-        questions: result.questions,
-      } as HostMessage);
       questionProvider.setCopilotQuestions(result.questions, result.sessions);
     } catch {
       // Non-fatal: bridge directory may not exist yet.
@@ -171,7 +173,7 @@ export async function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(openCodeService);
 
   // --- Todoer system ---
-  const todoer = new TodoerManager(context, openCodeService, provider);
+  const todoer = new TodoerManager(context, openCodeService);
   context.subscriptions.push(todoer);
 
   logger.info("OpenCode webview provider registered");
@@ -199,7 +201,6 @@ class TodoerManager implements vscode.Disposable {
   constructor(
     private context: vscode.ExtensionContext,
     private openCodeService: OpenCodeService,
-    private chatProvider: OpenCodeViewProvider,
   ) {
     this.statusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, -99);
     this.statusItem.command = "opencode.openTodoerWindow";
@@ -406,9 +407,9 @@ class TodoerManager implements vscode.Disposable {
     });
     panel.webview.onDidReceiveMessage(async (message: { type?: string; sessionID?: string; itemId?: string }) => {
       if (message?.type === "open-session" && message.sessionID) {
-        // Jump-to-session: focus the chat view and select the session.
+        // Jump-to-session: focus the chat view. The lean chat tab keeps its
+        // own conversations, so there is no session to select here.
         await vscode.commands.executeCommand("workbench.view.extension.opencode");
-        this.chatProvider.sendHostMessage({ type: "select-session", sessionId: message.sessionID });
       } else if (message?.type === "open-log" && message.itemId) {
         const workspace = this.todoerWorkspaces.get(dir);
         if (!workspace) return;
