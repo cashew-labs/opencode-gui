@@ -23,7 +23,11 @@ import {
 } from "./transport/SseClient";
 
 const LAST_AGENT_KEY = "opencode.lastUsedAgent";
-const LAST_SESSION_KEY = "opencode.lastSessionId";
+const LAST_SESSION_KEY_PREFIX = "opencode.lastSessionId.";
+
+function sessionKey(workspaceRoot: string | undefined): string {
+  return workspaceRoot ? `${LAST_SESSION_KEY_PREFIX}${workspaceRoot}` : LAST_SESSION_KEY_PREFIX + "_global";
+}
 
 interface DevServerConfig {
   origin: string;
@@ -447,7 +451,7 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
     try {
       const currentSessionId =
         this._openCodeService.getCurrentSessionId() ??
-        this._globalState.get<string | undefined>(LAST_SESSION_KEY) ??
+        this._globalState.get<string | undefined>(sessionKey(this._openCodeService.getWorkspaceRoot())) ??
         undefined;
       const currentSessionTitle =
         this._openCodeService.getCurrentSessionTitle();
@@ -504,11 +508,12 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
 
   private async _handleSessionChanged(sessionId: string | null) {
     const logger = getLogger();
+    const key = sessionKey(this._openCodeService.getWorkspaceRoot());
     if (sessionId) {
-      await this._globalState.update(LAST_SESSION_KEY, sessionId);
-      logger.info("[ViewProvider] Current session persisted:", sessionId);
+      await this._globalState.update(key, sessionId);
+      logger.info("[ViewProvider] Current session persisted:", sessionId, "for workspace:", this._openCodeService.getWorkspaceRoot());
     } else {
-      await this._globalState.update(LAST_SESSION_KEY, undefined);
+      await this._globalState.update(key, undefined);
       logger.info("[ViewProvider] Current session cleared");
     }
   }
