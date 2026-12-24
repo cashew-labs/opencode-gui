@@ -3,17 +3,7 @@
  * Falls back to console logging in standalone mode (E2E tests, web app).
  */
 
-// Check if VS Code API is available
-const hasVscodeApi = typeof (window as any).acquireVsCodeApi === "function" 
-  || typeof (window as any).vscode !== "undefined";
-
-// Get VS Code API if available
-function getVscode(): { postMessage(message: unknown): void } | null {
-  if (typeof (window as any).vscode !== "undefined") {
-    return (window as any).vscode;
-  }
-  return null;
-}
+import { vscode, hasVscodeApi } from "./vscode";
 
 function serializeForLog(value: unknown): string {
   if (value === undefined) return "";
@@ -48,10 +38,9 @@ function serializeForLog(value: unknown): string {
 }
 
 function log(level: "debug" | "info" | "error", message: string, data?: unknown) {
-  const vscode = getVscode();
   const serialized = data !== undefined ? serializeForLog(data) : undefined;
   
-  if (vscode) {
+  if (hasVscodeApi) {
     // Send to extension host
     vscode.postMessage({
       type: "log",

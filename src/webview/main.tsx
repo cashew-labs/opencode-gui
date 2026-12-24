@@ -2,14 +2,14 @@ import { render } from 'solid-js/web';
 import App from './App';
 import { OpenCodeProvider } from './hooks/useOpenCode';
 import { SyncProvider } from './state/sync';
+import { vscode, hasVscodeApi } from './utils/vscode';
 import './App.css';
 
 // Report any unhandled errors to the extension host so we can diagnose
 // webview crashes from the Output panel.
 window.addEventListener('error', (event) => {
   try {
-    const vscode = (window as any).vscode;
-    if (vscode) {
+    if (hasVscodeApi) {
       vscode.postMessage({
         type: 'log',
         level: 'error',
@@ -22,8 +22,7 @@ window.addEventListener('error', (event) => {
 
 window.addEventListener('unhandledrejection', (event) => {
   try {
-    const vscode = (window as any).vscode;
-    if (vscode) {
+    if (hasVscodeApi) {
       vscode.postMessage({
         type: 'log',
         level: 'error',
@@ -34,7 +33,9 @@ window.addEventListener('unhandledrejection', (event) => {
   } catch { /* best effort */ }
 });
 
-console.info('[OpenCode] main.tsx loaded, rendering...');
+if (hasVscodeApi) {
+  vscode.postMessage({ type: 'log', level: 'info', message: '[main.tsx] loaded, rendering...' });
+}
 
 try {
   render(
@@ -47,18 +48,16 @@ try {
     ),
     document.getElementById('root')!
   );
-  console.info('[OpenCode] render() completed successfully');
+  if (hasVscodeApi) {
+    vscode.postMessage({ type: 'log', level: 'info', message: '[main.tsx] render() completed successfully' });
+  }
 } catch (error) {
-  console.error('[OpenCode] Error rendering webview:', error);
-  try {
-    const vscode = (window as any).vscode;
-    if (vscode) {
-      vscode.postMessage({
-        type: 'log',
-        level: 'error',
-        message: `[webview-render-error] ${error}`,
-        data: (error as Error)?.stack ?? '',
-      });
-    }
-  } catch { /* best effort */ }
+  if (hasVscodeApi) {
+    vscode.postMessage({
+      type: 'log',
+      level: 'error',
+      message: `[webview-render-error] ${error}`,
+      data: (error as Error)?.stack ?? '',
+    });
+  }
 }
