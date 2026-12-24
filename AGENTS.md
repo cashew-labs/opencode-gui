@@ -14,8 +14,42 @@
 
 VSCode extension with SolidJS webview. Two build targets:
 
-- **Extension** (`src/extension.ts`, `OpenCodeService.ts`, `OpenCodeViewProvider.ts`) - VSCode extension host
-- **Webview** (`src/webview/`) - SolidJS chat UI communicating via `@opencode-ai/sdk`
+- **Extension** (`src/extension.ts`, `SimpleChatViewProvider.ts`, `SimpleChatService.ts`) - VSCode extension host
+- **Webview** (`src/webview/`) - SolidJS chat UI, plain signals, no store
+
+### The chat tab (`opencode.chatView`)
+
+The chat tab is a lean, Copilot-style UI. It does **not** use the Opencode
+SDK or its event stream; `SimpleChatService` talks straight to the Splash
+router's OpenAI-compatible `/v1/chat/completions`, tracked through
+QuestionGate:
+
+- `POST /track` → stream → `POST /track/:id/complete`, with milestone events
+  mirrored to `POST /track/:id/event` so a retry can replay cached progress.
+- Router/model discovery via `GET /connections` on the daemon (:8004), falling
+  back to `http://127.0.0.1:8000`.
+- An agent loop (max 12 iterations) runs `read_file`, `write_file`,
+  `edit_file`, `list_dir`, `search`, `shell`, and `plan`. Permissions are
+  per-workspace; `write_file`/`edit_file`/`shell` ask, the read-only tools
+  auto-allow. Paths outside the workspace are always denied.
+- Tool continuations must **not** reuse the prompt's messageId — the router
+  dedupes on `x-request-id`, so a repeat is answered from cache and the loop
+  never sees the tool results. Continuations use `<messageId>_t<n>`.
+
+`SimpleChatService` is platform agnostic: all I/O goes through the injected
+`SimpleChatPlatform` (`src/simpleChatPlatform.ts`). The extension host supplies
+Node implementations (`src/simpleChatHost.ts`); the webview bundle supplies
+fetch-based ones plus a file/process bridge back to the extension
+(`src/simpleChatWebHost.ts`). Never import `http`/`fs`/`child_process` in the
+service — Vite externalizes them and the webview build breaks.
+
+`src/webview/simpleBridge.ts` is the webview's transport. Inside VS Code it
+posts to the extension; in standalone mode (Playwright, or any page setting
+`window.OPENCODE_CONFIG`) it runs the same service in-page, which is how
+`tests/e2e/simple-chat.spec.ts` drives the real UI against fake servers.
+
+The heavier agent UI (`App.tsx`, providers, store, `OpenCodeViewProvider.ts`)
+is no longer registered as a view; it lives in git history and the stash.
 
 ## Code Style
 
@@ -53,7 +87,7 @@ CRITICAL: If you try to run a command get an error related to the user not being
 
 ## Opencode SDK
 
-This extension uses the Opencode SDK. Opencode (https://opencode.ai, https://github.com/anomalyco/opencode) is a coding agent employing a client-server architecture. The frontend for this extension acts as a client. The extension backend spawns the Opencode server as a separate Bun process.
+The Questions and Todoer tabs still use the Opencode SDK. Opencode (https://opencode.ai, https://github.com/anomalyco/opencode) is a coding agent employing a client-server architecture. The frontend for this extension acts as a client. The extension backend spawns the Opencode server as a separate Bun process. The chat tab does not — see above.
 
 You will frequently find issues where some functionality from the SDK is not wired up correctly. For example, maybe context usage is not showing up properly b/c we're not parsing the right information from the SDK messages.
 
@@ -67,7 +101,7 @@ Design of record: `../QuestionGate/DESIGN-opencode-questiongate-splash.md` (appr
 - **Ports:** OpenCode server :4196 (password `localdev`, owned by QuestionGate, adopted here), Splash router :8000, engine :8001, Ollama :8002, QuestionGate API :8004, oc-sentinel :8787.
 - **MessageId protocol:** every prompt gets a UUID messageId carried as `x-request-id` header + `message_id` body field; retries reuse the same messageId; "continue" reuses the last one. QuestionGate caches partial events per messageId (config level 1 = milestones default, level 2 = verbose per-message) so retries return cached progress instead of duplicating work.
 - **Timeout sources to respect:** QuestionGate `fetchJson` 8s default, router queue 240s (maxActive=1), engine 120s+. Retry is automatic after N seconds without events plus a manual retry button.
-- **Three vertical tabs:** `opencode.chatView` (session view for the current workspace namespace), `opencode.questionView` (Splash connection tracker + event cache), `opencode.todoerView` (task dashboard). Cross-workspace requests (explicit `@workspace-B`) become todo items in the target workspace, picked up when that workspace is active.
+- **Three vertical tabs:** `opencode.chatView` (the lean chat described above), `opencode.questionView` (Splash connection tracker + event cache), `opencode.todoerView` (task dashboard). Cross-workspace requests (explicit `@workspace-B`) become todo items in the target workspace, picked up when that workspace is active.
 - **Splash capabilities:** `GET /v1/capabilities` on the router returns contextLimit/maxOutputTokens/queue settings; surface context usage in the chat view from these live values, not hard-coded constants.
 - **HA fallback:** if the daemon is unreachable, fall back to direct Splash access (router-level dedup only) and show an offline indicator.
 - **End-state layout:** monorepo (`packages/core|daemon|questiongate|opencode-ext|splash|plugin`), one toolchain, two .vsix outputs.
