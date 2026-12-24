@@ -189,7 +189,8 @@ export async function fetchBootstrapData(ctx: BootstrapContext): Promise<Bootstr
         client.session.get({ sessionID: sessionId }),
       ]);
 
-      const rawMessages = messagesRes?.data ?? [];
+      // The SDK returns { data: { data: Message[], cursor: {...} } }, not a flat array.
+      const rawMessages = messagesRes?.data?.data ?? [];
       console.log("[Bootstrap] Fetched messages", { count: rawMessages.length, sessionId });
 
       messageList = rawMessages
