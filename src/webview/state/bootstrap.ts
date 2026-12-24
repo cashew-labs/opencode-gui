@@ -130,14 +130,20 @@ export async function fetchBootstrapData(ctx: BootstrapContext): Promise<Bootstr
     sessionStatusPromise,
   ]);
 
-  // The SDK's session.list() returns { data: { data: Session[], cursor } },
-  // not a flat array. Unwrap the inner array.
-  const rawSessions = Array.isArray(sessionsRes?.data)
-    ? sessionsRes.data
-    : (sessionsRes?.data as any)?.data ?? [];
+  // The SDK wraps list responses in { data: { data: T[], ... } } or
+  // { location, data: T[] }. Unwrap to a flat array in all cases.
+  function unwrapData<T>(res: any): T[] {
+    if (!res?.data) return [];
+    if (Array.isArray(res.data)) return res.data;
+    if (Array.isArray(res.data.data)) return res.data.data;
+    return [];
+  }
+
+  const rawAgents = unwrapData<SDKAgent>(agentsRes);
+  const rawSessions = unwrapData<SDKSession>(sessionsRes);
 
   logger.info("[Bootstrap] Raw responses received", {
-    agentsCount: (agentsRes?.data ?? []).length,
+    agentsCount: rawAgents.length,
     sessionsRawCount: rawSessions.length,
     sessionsRawSample: rawSessions.slice(0, 5).map((s: any) => ({
       id: s?.id,
@@ -147,7 +153,7 @@ export async function fetchBootstrapData(ctx: BootstrapContext): Promise<Bootstr
     })),
   });
 
-  const agents = (agentsRes?.data ?? [])
+  const agents = rawAgents
     .filter((a): a is SDKAgent => 
       (a.mode === "primary" || a.mode === "all") && !HIDDEN_AGENTS.has(a.name)
     )
