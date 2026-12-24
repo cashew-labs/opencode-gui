@@ -149,12 +149,33 @@ function createOpenCode() {
       vscode.postMessage({ type: "message-track", messageId: messageID, sessionId });
     }
 
-    return c.session.prompt({
-      sessionID: sessionId,
+    // The SDK's session.prompt() maps to POST /session/{id}/message, but the
+    // current server only exposes POST /session/{id}/prompt. Call the correct
+    // endpoint directly via proxyFetch instead of going through the SDK.
+    const baseUrl = serverUrl();
+    if (!baseUrl) throw new Error("Not connected");
+    const url = `${baseUrl}/session/${sessionId}/prompt`;
+    const body: Record<string, unknown> = {
+      text,
       parts: [{ type: "text", text }, ...extraParts],
-      ...(agent ? { agent } : {}),
-      ...(messageID ? { messageID } : {}),
+    };
+    if (agent) body.agent = agent;
+    if (messageID) body.messageID = messageID;
+
+    const res = await proxyFetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
     });
+
+    const text2 = await res.text();
+    let parsed: unknown = null;
+    try { parsed = JSON.parse(text2); } catch { parsed = text2; }
+
+    if (!res.ok) {
+      return { error: { message: `HTTP ${res.status}: ${text2.slice(0, 200)}` }, data: null, response: res };
+    }
+    return { data: parsed, error: undefined, response: res };
   }
 
   // Subscribe to events for the workspace through the extension proxy

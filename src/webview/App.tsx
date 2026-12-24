@@ -897,6 +897,7 @@ function App() {
   // Handlers
   const handleSubmit = async () => {
     const text = input().trim();
+    logger.info("handleSubmit", { textLen: text.length, isReady: sync.isReady(), hasEditor: !!editorMethods });
     if (!text || !sync.isReady()) {
       return;
     }
