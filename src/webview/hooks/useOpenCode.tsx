@@ -162,17 +162,23 @@ function createOpenCode() {
     if (agent) body.agent = agent;
     if (messageID) body.messageID = messageID;
 
+    const t0 = Date.now();
+    logger.info("[sendPrompt] POST", { url, sessionId, messageID, agent, textLen: text.length, partsCount: body.parts ? (body.parts as unknown[]).length : 0 });
     const res = await proxyFetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
+    const durationMs = Date.now() - t0;
 
     const text2 = await res.text();
     let parsed: unknown = null;
     try { parsed = JSON.parse(text2); } catch { parsed = text2; }
 
+    logger.info("[sendPrompt] response", { status: res.status, durationMs, bodyLen: text2.length });
+
     if (!res.ok) {
+      logger.error("[sendPrompt] error", { status: res.status, durationMs, body: text2.slice(0, 500) });
       return { error: { message: `HTTP ${res.status}: ${text2.slice(0, 200)}` }, data: null, response: res };
     }
     return { data: parsed, error: undefined, response: res };
