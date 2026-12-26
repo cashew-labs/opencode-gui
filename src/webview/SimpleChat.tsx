@@ -15,6 +15,10 @@ import type {
   ChatModelsSnapshot as HostModelsSnapshot,
   ChatVerbosity,
   ChatGearScope,
+  ExchangeRecord,
+  WorkspaceTodo,
+  MemoryEntry,
+  MemoryScope,
   SimpleChatHostMessage,
 } from "../SimpleChatService";
 import "./App.css";
@@ -87,6 +91,11 @@ interface ChatState {
   setStatus: (status: "idle" | "streaming" | "waiting-permission") => void;
   setHostError: (message: string | null) => void;
   setVerbosity: (verbosity: ChatVerbosity) => void;
+  setTodos: (todos: WorkspaceTodo[]) => void;
+  setMemories: (memories: MemoryEntry[]) => void;
+  setDiffs: (
+    update: (prev: Map<string, string>) => Map<string, string>,
+  ) => void;
   setGearScope: (scope: ChatGearScope) => void;
   setGearLogging: (logging: boolean) => void;
   setGearMcp: (servers: string[]) => void;
@@ -123,6 +132,8 @@ function applyHostMessage(msg: HostMessage, state: ChatState) {
       state.setPermissions(msg.permissions);
       state.setWorkspaceRoot(msg.workspaceRoot);
       if (msg.verbosity) state.setVerbosity(msg.verbosity);
+      if (msg.todos) state.setTodos(msg.todos);
+      if (msg.memories) state.setMemories(msg.memories);
       break;
     case "sc-conversations":
       state.setConversations(() => msg.conversations);
@@ -220,6 +231,33 @@ function applyHostMessage(msg: HostMessage, state: ChatState) {
         prev.map((c) => (c.id === msg.conversationId ? { ...c, changedFiles: msg.files } : c)),
       );
       break;
+    case "sc-exchange":
+      state.setConversations((prev) =>
+        prev.map((c) => {
+          if (c.id !== msg.conversationId) return c;
+          const list = c.exchanges ?? [];
+          const index = list.findIndex((e) => e.id === msg.exchange.id);
+          const next =
+            index >= 0
+              ? list.map((e, i) => (i === index ? msg.exchange : e))
+              : [...list, msg.exchange];
+          return { ...c, exchanges: next };
+        }),
+      );
+      break;
+    case "sc-diff":
+      state.setDiffs((prev) => {
+        const next = new Map(prev);
+        next.set(`${msg.conversationId}:${msg.path}`, msg.diff);
+        return next;
+      });
+      break;
+    case "sc-todos":
+      state.setTodos(msg.todos);
+      break;
+    case "sc-memories":
+      state.setMemories(msg.memories);
+      break;
     case "sc-status":
       state.setStatus(msg.status);
       if (msg.model) state.setModel(msg.model);
@@ -302,6 +340,17 @@ function App() {
   const [speechError, setSpeechError] = createSignal<string | null>(null);
   const [dragOver, setDragOver] = createSignal(false);
   const [resolvedPermissions, setResolvedPermissions] = createSignal<Map<string, "allow" | "ask" | "deny">>(new Map());
+  const [todos, setTodos] = createSignal<WorkspaceTodo[]>([]);
+  const [memories, setMemories] = createSignal<MemoryEntry[]>([]);
+  const [diffs, setDiffs] = createSignal<Map<string, string>>(new Map());
+  const [rememberOpen, setRememberOpen] = createSignal(false);
+  const [rememberText, setRememberText] = createSignal("");
+  const [rememberScope, setRememberScope] = createSignal<MemoryScope>("workspace");
+  const [renamingId, setRenamingId] = createSignal<string | null>(null);
+  const [renameDraft, setRenameDraft] = createSignal("");
+  const [openDiffPath, setOpenDiffPath] = createSignal<string | null>(null);
+  /** Per-prompt verbosity override for the current conversation's next turn. */
+  const [promptVerbosity, setPromptVerbosity] = createSignal<ChatVerbosity | null>(null);
   let editorMethods: TiptapEditorMethods | null = null;
   let containerRef!: HTMLDivElement;
   let fileInputRef!: HTMLInputElement;
@@ -373,6 +422,9 @@ function App() {
       gearOpen,
       setProgress,
       setResolvedPermissions,
+      setTodos,
+      setMemories,
+      setDiffs,
       currentConversationId,
       status,
     };
@@ -505,6 +557,9 @@ function App() {
     const text = input().trim();
     const attached = images();
     if (!text && attached.length === 0) return;
+    // Prompt-level verbosity rides along with the prompt so the host can send
+    // the matching directive to Splash and mirror events at that detail level.
+    const turnVerbosity = promptVerbosity() ?? undefined;
     // The prompt box stays alive while a turn runs: submitting mid-stream
     // steers the in-flight turn instead of being rejected.
     if (isStreaming()) {
@@ -520,6 +575,7 @@ function App() {
         text,
         images: attached.length > 0 ? attached : undefined,
         steer: true,
+        verbosity: turnVerbosity,
       });
       setInput("");
       editorMethods?.clear();
@@ -540,6 +596,7 @@ function App() {
       messageId,
       text,
       images: attached.length > 0 ? attached : undefined,
+      verbosity: turnVerbosity,
     });
     setInput("");
     editorMethods?.clear();
@@ -601,6 +658,52 @@ function App() {
     send({ type: "sc-gear-set", scope: "conversation", agentIds: safe });
   };
 
+  const startRename = (id: string, title: string) => {
+    setRenamingId(id);
+    setRenameDraft(title);
+  };
+
+  const commitRename = () => {
+    const id = renamingId();
+    const title = renameDraft().trim();
+    if (!id || !title) {
+      setRenamingId(null);
+      return;
+    }
+    send({ type: "sc-rename", conversationId: id, title });
+    setConversations((prev) =>
+      prev.map((c) => (c.id === id ? { ...c, title } : c)),
+    );
+    setRenamingId(null);
+  };
+
+  const submitRemember = () => {
+    const text = rememberText().trim();
+    if (!text) return;
+    send({ type: "sc-remember", scope: rememberScope(), text });
+    setRememberText("");
+    setRememberOpen(false);
+  };
+
+  const toggleTodoStatus = (id: string, status: WorkspaceTodo["status"]) => {
+    setTodos((prev) => prev.map((t) => (t.id === id ? { ...t, status } : t)));
+    send({ type: "sc-todo-toggle", id, status });
+  };
+
+  const requestDiff = (path: string) => {
+    const conversationId = currentConversationId();
+    if (!conversationId) return;
+    setOpenDiffPath(path);
+    if (!diffs().has(`${conversationId}:${path}`)) {
+      send({ type: "sc-diff-request", conversationId, path });
+    }
+  };
+
+  const exchanges = createMemo(() => currentConversation()?.exchanges ?? []);
+  /** Exchange cards belonging to one assistant message, oldest first. */
+  const exchangesForMessage = (messageId: string): ExchangeRecord[] =>
+    exchanges().filter((e) => messageId.startsWith(e.messageId.split("_t")[0]));
+
   const currentTitle = createMemo(() => currentConversation()?.title ?? "New chat");
   const activeModel = createMemo(() => currentConversation()?.model ?? model() ?? "");
 
@@ -655,8 +758,44 @@ function App() {
                       }}
                     >
                       <div class="session-item-title">
-                        <span class="session-item-name">{conversation.title}</span>
-                        <span class="simple-mode-chip">{conversation.mode}</span>
+                        <Show
+                          when={renamingId() === conversation.id}
+                          fallback={
+                            <>
+                              <span class="session-item-name">{conversation.title}</span>
+                              <button
+                                type="button"
+                                class="simple-rename-button"
+                                aria-label="Rename chat"
+                                title="Rename this conversation"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  startRename(conversation.id, conversation.title);
+                                }}
+                              >
+                                ✎
+                              </button>
+                            </>
+                          }
+                        >
+                          <input
+                            class="simple-rename-input"
+                            value={renameDraft()}
+                            aria-label="Conversation title"
+                            onClick={(e) => e.stopPropagation()}
+                            onInput={(e) => setRenameDraft(e.currentTarget.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                commitRename();
+                              } else if (e.key === "Escape") {
+                                e.preventDefault();
+                                setRenamingId(null);
+                              }
+                            }}
+                            onBlur={() => commitRename()}
+                          />
+                        </Show>
                       </div>
                       <div class="session-item-time">
                         {formatRelativeTime(conversation.updatedAt)}
@@ -699,13 +838,16 @@ function App() {
         <div class="simple-verbosity-picker">
           <button
             type="button"
-            class="simple-model-button"
+            class={`simple-model-button ${promptVerbosity() ? "simple-verbosity-picker--prompt" : ""}`}
             onClick={() => setVerbosityMenuOpen((v) => !v)}
             aria-label="Prompt verbosity"
             aria-expanded={verbosityMenuOpen()}
-            title="Verbosity of the live prompt-processing readout"
+            title="Thought verbosity for this prompt: changes the detail sent to and from Splash and QuestionGate"
           >
-            {verbosity()}
+            {promptVerbosity() ?? verbosity()}
+            <Show when={promptVerbosity()}>
+              <span class="simple-verbosity-picker__badge" title="Per-prompt override">•</span>
+            </Show>
           </button>
           <Show when={verbosityMenuOpen()}>
             <div class="simple-model-menu">
@@ -713,12 +855,19 @@ function App() {
                 {(entry) => (
                   <button
                     type="button"
-                    class={`simple-model-option ${entry.id === verbosity() ? "active" : ""}`}
+                    class={`simple-model-option ${entry.id === (promptVerbosity() ?? verbosity()) ? "active" : ""}`}
                     title={entry.title}
                     onClick={() => {
+                      // Prompt-level: the override applies to this conversation's
+                      // next prompts and travels with each request.
+                      const conversationId = currentConversationId();
                       setVerbosity(entry.id);
+                      setPromptVerbosity(entry.id);
                       setVerbosityMenuOpen(false);
                       send({ type: "sc-verbosity", verbosity: entry.id });
+                      if (conversationId) {
+                        send({ type: "sc-prompt-verbosity", conversationId, verbosity: entry.id });
+                      }
                     }}
                   >
                     <span class="simple-model-option__name">{entry.label}</span>
@@ -812,6 +961,65 @@ function App() {
                   </label>
                 )}
               </For>
+              <div class="simple-gear-section">Remember mode</div>
+              <Show
+                when={memories().length > 0}
+                fallback={<div class="simple-gear-empty">No memories stored yet.</div>}
+              >
+                <For each={memories()}>
+                  {(memory) => (
+                    <div class="simple-gear-row simple-memory-row" title={new Date(memory.createdAt).toLocaleString()}>
+                      <span class="simple-memory-scope">{memory.scope}</span>
+                      <span class="simple-memory-text">{memory.text}</span>
+                    </div>
+                  )}
+                </For>
+              </Show>
+              <Show when={rememberOpen()}>
+                <div class="simple-remember-form">
+                  <input
+                    class="simple-rename-input"
+                    placeholder="Remember…"
+                    aria-label="Memory text"
+                    value={rememberText()}
+                    onInput={(e) => setRememberText(e.currentTarget.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        submitRemember();
+                      }
+                    }}
+                  />
+                  <div class="simple-gear-row" role="group" aria-label="Memory scope">
+                    <For each={(["conversation", "workspace", "global"] as MemoryScope[])}>
+                      {(scope) => (
+                        <button
+                          type="button"
+                          class={`simple-mode-button ${rememberScope() === scope ? "active" : ""}`}
+                          onClick={() => setRememberScope(scope)}
+                        >
+                          {scope}
+                        </button>
+                      )}
+                    </For>
+                    <button
+                      type="button"
+                      class="simple-mode-button"
+                      onClick={submitRemember}
+                      aria-label="Save memory"
+                    >
+                      save
+                    </button>
+                  </div>
+                </div>
+              </Show>
+              <button
+                type="button"
+                class="simple-mode-button simple-remember-toggle"
+                onClick={() => setRememberOpen((v) => !v)}
+              >
+                {rememberOpen() ? "Close remember" : "Add memory"}
+              </button>
             </div>
           </Show>
         </div>
@@ -911,17 +1119,18 @@ function App() {
       >
         <div class="messages-content">
           <Show
-            when={hasMessages() || images().length > 0}
-            fallback={
-              <div class="simple-empty">
-                <div class="simple-empty__title">OpenCode</div>
-                <div class="simple-empty__hint">
-                  Ask anything. Text, files, and images — answered by the local
-                  model through QuestionGate.
-                </div>
-              </div>
-            }
+            when={!hasMessages() && images().length === 0}
+            fallback={null}
           >
+            <div class="simple-empty">
+              <div class="simple-empty__title">OpenCode</div>
+              <div class="simple-empty__hint">
+                Ask anything. Text, files, and images — answered by the local
+                model through QuestionGate.
+              </div>
+            </div>
+          </Show>
+          <Show when={hasMessages() || images().length > 0}>
             <For each={messages()}>
               {(message) => (
                 <Show when={message.role !== "tool"}>
@@ -1051,6 +1260,14 @@ function App() {
                               </button>
                             </div>
                           </Show>
+
+                          <Show when={exchangesForMessage(message.id).length > 0}>
+                            <div class="simple-exchanges" role="group" aria-label="Request and response cards">
+                              <For each={exchangesForMessage(message.id)}>
+                                {(exchange) => <ExchangeCard exchange={exchange} baseMessageId={message.id} />}
+                              </For>
+                            </div>
+                          </Show>
                         </Show>
                       </div>
                     </div>
@@ -1094,24 +1311,92 @@ function App() {
                 </div>
                 <For each={changedFiles()}>
                   {(file) => (
-                    <button
-                      type="button"
-                      class={`simple-changed__file simple-changed__file--${file.status}`}
-                      onClick={() => openFile(file.path)}
-                      title={file.path}
-                    >
-                      <span class="simple-changed__path">{file.path}</span>
-                      <Show when={file.additions !== undefined || file.deletions !== undefined}>
-                        <span class="simple-changed__stats">
-                          <span class="simple-changed__add">+{file.additions ?? 0}</span>
-                          <span class="simple-changed__del">−{file.deletions ?? 0}</span>
-                        </span>
+                    <div class={`simple-changed__row simple-changed__row--${file.status}`}>
+                      <button
+                        type="button"
+                        class={`simple-changed__file simple-changed__file--${file.status}`}
+                        onClick={() => requestDiff(file.path)}
+                        title={`Show diff for ${file.path}`}
+                      >
+                        <span class="simple-changed__path">{file.path}</span>
+                        <Show when={file.additions !== undefined || file.deletions !== undefined}>
+                          <span class="simple-changed__stats">
+                            <span class="simple-changed__add">+{file.additions ?? 0}</span>
+                            <span class="simple-changed__del">−{file.deletions ?? 0}</span>
+                          </span>
+                        </Show>
+                      </button>
+                      <button
+                        type="button"
+                        class="simple-changed__open"
+                        title={`Open ${file.path} in the editor`}
+                        onClick={() => openFile(file.path)}
+                      >
+                        ⧉
+                      </button>
+                      <Show when={openDiffPath() === file.path}>
+                        <div class="simple-diff" role="group" aria-label={`Diff for ${file.path}`}>
+                          <div class="simple-diff__header">
+                            <span class="simple-diff__path">{file.path}</span>
+                            <button
+                              type="button"
+                              class="simple-diff__close"
+                              aria-label="Close diff"
+                              onClick={() => setOpenDiffPath(null)}
+                            >
+                              ×
+                            </button>
+                          </div>
+                          <Show
+                            when={(diffs().get(`${currentConversationId()}:${file.path}`) ?? "").length > 0}
+                            fallback={<div class="simple-diff__empty">No diff available for this file.</div>}
+                          >
+                            <pre class="simple-diff__body">
+                              {diffs().get(`${currentConversationId()}:${file.path}`)}
+                            </pre>
+                          </Show>
+                        </div>
                       </Show>
-                    </button>
+                    </div>
                   )}
                 </For>
               </div>
             </Show>
+
+          </Show>
+
+          <Show when={todos().length > 0}>
+            <div class="simple-todos" role="group" aria-label="Workspace todos">
+              <div class="simple-todos__title">Workspace todos</div>
+              <For each={todos()}>
+                {(todo) => (
+                  <div class={`simple-todos__item simple-todos__item--${todo.status}`}>
+                    <button
+                      type="button"
+                      class="simple-todos__box"
+                      aria-label={`Toggle todo: ${todo.text}`}
+                      title="Toggle status"
+                      onClick={() =>
+                        toggleTodoStatus(
+                          todo.id,
+                          todo.status === "done" ? "pending" : todo.status === "in_progress" ? "done" : "in_progress",
+                        )
+                      }
+                    >
+                      {todo.status === "done" ? "✓" : todo.status === "in_progress" ? "→" : "○"}
+                    </button>
+                    <span class="simple-todos__text">{todo.text}</span>
+                    <Show when={todo.agents.length > 0}>
+                      <span class="simple-todos__agents">
+                        <For each={todo.agents}>
+                          {(agentId) => <span class="simple-todos__agent">{agentId}</span>}
+                        </For>
+                      </span>
+                    </Show>
+                  </div>
+                )}
+              </For>
+            </div>
           </Show>
         </div>
       </div>
@@ -1364,6 +1649,91 @@ function toolTargetLabel(toolCall: ToolCallRecord): string {
     if (typeof value === "string" && value.length > 0) return value;
   }
   return toolCall.summary || toolCall.name;
+}
+
+/**
+ * One request/response card: the outgoing completion request and the incoming
+ * streamed response for a single agent-loop iteration. Drills into the
+ * thoughts (reasoning) and the processing steps (tool calls); the inner
+ * content scrolls when it exceeds the viewport.
+ */
+function ExchangeCard(props: { exchange: ExchangeRecord; baseMessageId: string }) {
+  const [open, setOpen] = createSignal(false);
+  const exchange = () => props.exchange;
+  /** The prompt's base messageId (continuations append _t<n>). */
+  const baseMessageId = () => props.baseMessageId;
+  const label = createMemo(() => {
+    const iteration = exchange().iteration;
+    const agent = exchange().agentId;
+    return iteration > 0
+      ? `Iteration ${iteration + 1} · ${agent}`
+      : `Request · ${agent}`;
+  });
+  const status = createMemo(() => {
+    if (exchange().error) return "error";
+    if (exchange().streaming) return "streaming";
+    return exchange().finishReason ?? "done";
+  });
+
+  return (
+    <div class={`simple-exchange ${open() ? "simple-exchange--open" : ""}`}>
+      <button
+        type="button"
+        class="simple-exchange__header"
+        aria-expanded={open()}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <span class="simple-exchange__title">{label()}</span>
+        <span class={`simple-exchange__status simple-exchange__status--${status()}`}>
+          {status()}
+        </span>
+        <span class="simple-exchange__meta">
+          {exchange().requestMessages.length} msgs · {exchange().toolCount} tools
+        </span>
+      </button>
+      <Show when={open()}>
+        <div class="simple-exchange__body">
+          <section class="simple-exchange__section">
+            <div class="simple-exchange__section-title">Request</div>
+            <pre class="simple-exchange__pre">
+              {exchange().requestMessages
+                .map((m) => `${m.role}: ${typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? null)}`)
+                .join("\n\n")}
+            </pre>
+          </section>
+          <Show when={(exchange().responseReasoning ?? "").length > 0}>
+            <section class="simple-exchange__section">
+              <div class="simple-exchange__section-title">Thoughts</div>
+              <pre class="simple-exchange__pre simple-exchange__pre--thoughts">
+                {exchange().responseReasoning}
+              </pre>
+            </section>
+          </Show>
+          <Show when={exchange().toolCalls.length > 0}>
+            <section class="simple-exchange__section">
+              <div class="simple-exchange__section-title">Processing steps</div>
+              <For each={exchange().toolCalls}>
+                {(toolCall) => (
+                  <div class="simple-exchange__step">
+                    <span class="simple-exchange__step-name">{toolCall.summary || toolCall.name}</span>
+                    <span class={`simple-tool-status simple-tool-status--${toolCall.status}`}>
+                      {toolCall.status}
+                    </span>
+                  </div>
+                )}
+              </For>
+            </section>
+          </Show>
+          <section class="simple-exchange__section">
+            <div class="simple-exchange__section-title">Response</div>
+            <pre class="simple-exchange__pre">
+              {exchange().responseText || (exchange().streaming ? "…" : "(empty)")}
+            </pre>
+          </section>
+        </div>
+      </Show>
+    </div>
+  );
 }
 
 function ToolCallCard(props: {

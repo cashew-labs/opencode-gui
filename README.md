@@ -205,6 +205,20 @@ Splash router (:8000) → Splash engine (:8001, local Qwen4 35B)
   context usage against those live values.
 - **High availability:** if the QuestionGate daemon is down, the extension falls
   back to direct Splash access (router-level dedup only).
+- **Local image/file generation:** the served model answers text only, so the
+  lean chat produces files locally — `generate_image` rasterizes the model's
+  SVG into a workspace PNG with the local `qlmanage`/`sips` (macOS) or
+  `rsvg-convert`/`inkscape` stack, and `generate_file` builds real PDF/ZIP/text
+  bytes in-process. Artifacts attach to the assistant message and mirror into
+  the QuestionGate image store (`POST :8004/images`). When the model advertises
+  image output, the router itself rasterizes replies into image blocks.
+- **Lean chat interplay:** the chat tab tracks each completion through
+  QuestionGate (`POST /track` → streamed milestone events → `/complete`),
+  sends the completion to the Splash router's `/v1/chat/completions`, records
+  per-turn request/response cards, computes unified diffs for changed files
+  from git, supports remember-mode memories (conversation/workspace/global),
+  prompt-level thought verbosity that changes the Splash request body and the
+  QuestionGate event detail, and shows workspace todos with their agents.
 
 ## Future Enhancements
 

@@ -155,16 +155,12 @@
   flex-shrink: 0;
 }
 
-/* Conversation list extras */
-.simple-mode-chip {
-  font-size: 9px;
-  text-transform: uppercase;
-  letter-spacing: 0.4px;
-  border: 1px solid var(--panel-border);
-  border-radius: 3px;
-  padding: 0 4px;
-  color: var(--description-foreground);
-  margin-left: 6px;
+/* Mode switch (Plan | Agent) */
+.simple-mode-switch {
+  display: inline-flex;
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  overflow: hidden;
   flex-shrink: 0;
 }
 
@@ -596,4 +592,332 @@
   color: var(--description-foreground);
   font-style: italic;
   padding: 2px 4px;
+}
+
+/* Reasoning text renders darker than the answer text (both surfaces). */
+.reasoning-block .reasoning-content,
+.reasoning-content {
+  color: color-mix(in srgb, var(--foreground) 92%, transparent);
+}
+
+/* Conversation rename */
+.simple-rename-button {
+  background: transparent;
+  border: none;
+  color: var(--description-foreground);
+  cursor: pointer;
+  font-size: 11px;
+  padding: 0 2px;
+  flex-shrink: 0;
+}
+
+.simple-rename-button:hover {
+  color: var(--foreground);
+}
+
+.simple-rename-input {
+  background: var(--input-background);
+  border: 1px solid var(--input-border);
+  border-radius: 3px;
+  color: var(--input-foreground);
+  font-family: var(--font-family);
+  font-size: 11px;
+  padding: 2px 4px;
+  width: 100%;
+  min-width: 0;
+}
+
+/* Prompt-verbosity override badge */
+.simple-verbosity-picker--prompt {
+  border-color: var(--focus-border);
+}
+
+.simple-verbosity-picker__badge {
+  color: var(--focus-border);
+  margin-left: 2px;
+}
+
+/* Remember mode rows and form */
+.simple-memory-row {
+  cursor: default;
+  align-items: baseline;
+}
+
+.simple-memory-scope {
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  border: 1px solid var(--panel-border);
+  border-radius: 3px;
+  padding: 0 4px;
+  color: var(--description-foreground);
+  flex-shrink: 0;
+}
+
+.simple-memory-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.simple-remember-form {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 4px;
+}
+
+.simple-remember-toggle {
+  align-self: flex-start;
+  margin: 2px 4px;
+}
+
+/* Changed-file rows with inline diff */
+.simple-changed__row {
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+
+.simple-changed__open {
+  position: absolute;
+  right: 4px;
+  top: 3px;
+  background: transparent;
+  border: none;
+  color: var(--description-foreground);
+  cursor: pointer;
+  font-size: 11px;
+}
+
+.simple-changed__file {
+  position: relative;
+  padding-right: 22px;
+}
+
+.simple-diff {
+  border: 1px solid var(--border-color-muted);
+  border-radius: 3px;
+  margin: 4px 0;
+  background: var(--text-code-block-background);
+  display: flex;
+  flex-direction: column;
+  max-height: 40vh;
+  min-height: 0;
+}
+
+.simple-diff__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 3px 6px;
+  border-bottom: 1px solid var(--border-color-muted);
+  font-size: 11px;
+  color: var(--description-foreground);
+  flex-shrink: 0;
+}
+
+.simple-diff__close {
+  background: transparent;
+  border: none;
+  color: var(--description-foreground);
+  cursor: pointer;
+}
+
+.simple-diff__body {
+  margin: 0;
+  padding: 6px 8px;
+  font-family: var(--font-family);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre;
+  overflow: auto;
+  min-height: 0;
+}
+
+.simple-diff__empty {
+  padding: 6px 8px;
+  font-size: 11px;
+  color: var(--description-foreground);
+  font-style: italic;
+}
+
+/* Workspace todos with agents */
+.simple-todos {
+  border: 1px solid var(--border-color-muted);
+  border-radius: 4px;
+  background: var(--input-background-muted);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.simple-todos__title {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  color: var(--description-foreground);
+  margin-bottom: 4px;
+}
+
+.simple-todos__item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  padding: 2px 4px;
+}
+
+.simple-todos__box {
+  background: transparent;
+  border: none;
+  color: var(--description-foreground);
+  cursor: pointer;
+  font-size: 12px;
+  padding: 0;
+  flex-shrink: 0;
+}
+
+.simple-todos__item--done .simple-todos__text {
+  text-decoration: line-through;
+  color: var(--description-foreground);
+}
+
+.simple-todos__item--in_progress .simple-todos__box,
+.simple-todos__item--in_progress .simple-todos__text {
+  color: var(--foreground);
+  font-weight: 600;
+}
+
+.simple-todos__agents {
+  display: inline-flex;
+  gap: 4px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.simple-todos__agent {
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  border: 1px solid var(--panel-border);
+  border-radius: 3px;
+  padding: 0 4px;
+  color: var(--description-foreground);
+}
+
+/* Request/response exchange cards */
+.simple-exchanges {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.simple-exchange {
+  border: 1px solid var(--border-color-muted);
+  border-radius: 4px;
+  background: var(--input-background-muted);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.simple-exchange__header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: transparent;
+  border: none;
+  color: var(--description-foreground);
+  font-family: var(--font-family);
+  font-size: 11px;
+  padding: 4px 8px;
+  cursor: pointer;
+  text-align: left;
+  width: 100%;
+}
+
+.simple-exchange__header:hover {
+  color: var(--foreground);
+}
+
+.simple-exchange__title {
+  font-weight: 600;
+  color: var(--foreground);
+}
+
+.simple-exchange__status--streaming {
+  color: var(--focus-border);
+}
+
+.simple-exchange__status--error {
+  color: var(--error-foreground);
+}
+
+.simple-exchange__meta {
+  margin-left: auto;
+  font-size: 10px;
+  flex-shrink: 0;
+}
+
+/* Card inner content scrolls when it exceeds the viewport. */
+.simple-exchange__body {
+  border-top: 1px solid var(--border-color-muted);
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  overflow-y: auto;
+  max-height: 45vh;
+  min-height: 0;
+}
+
+.simple-exchange__section-title {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  color: var(--description-foreground);
+  margin-bottom: 2px;
+}
+
+.simple-exchange__pre {
+  margin: 0;
+  font-family: var(--font-family);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  color: var(--foreground);
+  max-height: 30vh;
+  overflow-y: auto;
+}
+
+.simple-exchange__pre--thoughts {
+  color: color-mix(in srgb, var(--foreground) 92%, transparent);
+}
+
+.simple-exchange__step {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  padding: 1px 0;
+}
+
+.simple-exchange__step-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Tool output inside cards also scrolls when long. */
+.tool-output-container {
+  max-height: 30vh;
+  overflow-y: auto;
+  min-height: 0;
 }

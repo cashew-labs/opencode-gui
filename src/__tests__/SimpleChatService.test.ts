@@ -19,8 +19,16 @@ import {
   encodeUtf8Bytes,
   buildPdfBytes,
   buildZipBytes,
+  trimExchangeMessages,
+  verbosityDirective,
+  stripDiffHeaders,
+  SimpleChatService,
   DEFAULT_PERMISSIONS,
+  EXCHANGE_TEXT_LIMIT,
+  EXCHANGE_MESSAGE_LIMIT,
   type PermissionRule,
+  type SimpleChatHostMessage,
+  type SimpleChatPlatform,
 } from "../SimpleChatService";
 
 describe("parseChatCompletionChunk", () => {
@@ -461,5 +469,192 @@ describe("image output extraction", () => {
     const bytes = new Uint8Array([0, 1, 127, 128, 255, 42]);
     const encoded = encodeBase64Bytes(bytes);
     expect(Array.from(decodeBase64Bytes(encoded))).toEqual(Array.from(bytes));
+  });
+});
+
+describe("trimExchangeMessages", () => {
+  it("keeps the most recent messages and caps long text", () => {
+    const messages = Array.from({ length: EXCHANGE_MESSAGE_LIMIT + 5 }, (_, i) => ({
+      role: "user",
+      content: `message ${i}`,
+    }));
+    const trimmed = trimExchangeMessages(messages);
+    expect(trimmed).toHaveLength(EXCHANGE_MESSAGE_LIMIT);
+    expect(trimmed[0].content).toBe(`message ${messages.length - EXCHANGE_MESSAGE_LIMIT}`);
+  });
+
+  it("truncates overlong string content", () => {
+    const long = "x".repeat(EXCHANGE_TEXT_LIMIT + 500);
+    const trimmed = trimExchangeMessages([{ role: "user", content: long }]);
+    const content = trimmed[0].content as string;
+    expect(content.length).toBeLessThan(long.length);
+    expect(content).toContain("truncated");
+  });
+
+  it("replaces image parts with a marker and keeps the text", () => {
+    const trimmed = trimExchangeMessages([
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "look at this" },
+          { type: "image_url", image_url: { url: "data:image/png;base64,AAA" } },
+        ],
+      },
+    ]);
+    expect(trimmed[0].content).toContain("look at this");
+    expect(trimmed[0].content).toContain("[1 image attachment(s)]");
+  });
+});
+
+describe("verbosityDirective", () => {
+  it("maps each verbosity to a distinct system-prompt directive", () => {
+    const quiet = verbosityDirective("quiet");
+    const normal = verbosityDirective("normal");
+    const detailed = verbosityDirective("detailed");
+    expect(quiet).toContain("quiet");
+    expect(normal).toContain("normal");
+    expect(detailed).toContain("detailed");
+    expect(new Set([quiet, normal, detailed]).size).toBe(3);
+  });
+});
+
+describe("stripDiffHeaders", () => {
+  it("removes git diff --no-index header lines", () => {
+    const diff = [
+      "diff --git a/dev/null b/new.txt",
+      "new file mode 100644",
+      "index 0000000..ce01362",
+      "--- /dev/null",
+      "+++ b/new.txt",
+      "@@ -0,0 +1 @@",
+      "+hello",
+    ].join("\n");
+    const stripped = stripDiffHeaders(diff);
+    expect(stripped).toContain("@@ -0,0 +1 @@");
+    expect(stripped).toContain("+hello");
+    expect(stripped).not.toContain("diff --git");
+    expect(stripped).not.toContain("index 0000000");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Service-level behavior (rename, memory, todos, prompt verbosity)
+// ---------------------------------------------------------------------------
+
+function createTestService(overrides?: {
+  gateBaseUrl?: string;
+  conversations?: unknown[];
+}) {
+  const posted: SimpleChatHostMessage[] = [];
+  const store = new Map<string, unknown>();
+  if (overrides?.conversations) store.set("opencode.simpleChat.conversations", overrides.conversations);
+  const service = new SimpleChatService({
+    globalState: {
+      get<T>(key: string): T | undefined {
+        return store.get(key) as T | undefined;
+      },
+      update(key: string, value: unknown) {
+        store.set(key, value);
+        return { then: () => undefined } as any;
+      },
+    },
+    getWorkspaceRoot: () => "/ws/project",
+    log: () => undefined,
+    post: (message) => posted.push(message),
+    openFile: async () => undefined,
+    searchFiles: async () => [],
+    gateBaseUrl: overrides?.gateBaseUrl ?? "http://127.0.0.1:1",
+    platform: {
+      http: Object.assign(
+        async () => ({ status: 200, headers: {}, text: "{}" }),
+        {
+          stream: () => Object.assign(Promise.resolve({ status: 200, headers: {}, text: "" }), { cancel: () => undefined }),
+        },
+      ) as SimpleChatPlatform["http"],
+      fs: {
+        stat: async () => ({ isFile: true, size: 0 }),
+        readFile: async () => "",
+        writeFile: async () => undefined,
+        writeBytes: async () => undefined,
+        readBytes: async () => new Uint8Array(),
+        readSlice: async () => ({ text: "", truncatedBytes: 0 }),
+        readdir: async () => [],
+      },
+      run: async () => ({ code: 1, stdout: "", stderr: "" }),
+      hash: (text: string) => text,
+      path: posixPaths,
+    },
+  });
+  return { service, posted, store };
+}
+
+describe("SimpleChatService rename", () => {
+  it("renames the current conversation and pushes the list", () => {
+    const { service, posted } = createTestService();
+    const conversation = service.newConversation();
+    service.renameConversation(conversation.id, "  My new title  ");
+    expect(service.getConversations()[0].title).toBe("My new title");
+    expect(posted.some((m) => m.type === "sc-conversations")).toBe(true);
+  });
+
+  it("ignores empty titles and unknown ids", () => {
+    const { service } = createTestService();
+    const conversation = service.newConversation();
+    service.renameConversation(conversation.id, "   ");
+    service.renameConversation("sc_missing", "x");
+    expect(service.getConversations()[0].title).toBe("New chat");
+  });
+});
+
+describe("SimpleChatService remember mode", () => {
+  it("stores scoped memories and filters them per conversation", () => {
+    const { service } = createTestService();
+    const first = service.newConversation();
+    service.addMemory("conversation", "likes tabs");
+    service.addMemory("workspace", "pnpm only");
+    service.addMemory("global", "answer briefly");
+    expect(service.getMemories(first.id).map((m) => m.text)).toEqual([
+      "likes tabs",
+      "pnpm only",
+      "answer briefly",
+    ]);
+    const second = service.newConversation();
+    expect(service.getMemories(second.id).map((m) => m.text)).toEqual(["pnpm only", "answer briefly"]);
+  });
+
+  it("ignores blank memory text", () => {
+    const { service } = createTestService();
+    service.newConversation();
+    expect(service.addMemory("global", "   ")).toBeUndefined();
+    expect(service.getMemories()).toHaveLength(0);
+  });
+});
+
+describe("SimpleChatService workspace todos", () => {
+  it("records todos with agents and toggles status", () => {
+    const { service, posted } = createTestService();
+    service.newConversation();
+    service.setTodos([
+      { id: "t1", text: "ship it", status: "pending", agents: ["agent"], source: "manual" },
+    ]);
+    expect(posted.some((m) => m.type === "sc-todos")).toBe(true);
+    service.toggleTodo("t1", "done");
+    expect(service.getTodos()[0].status).toBe("done");
+    service.toggleTodo("missing", "done");
+    expect(service.getTodos()).toHaveLength(1);
+  });
+});
+
+describe("SimpleChatService prompt verbosity", () => {
+  it("tracks a per-conversation override separate from the global setting", () => {
+    const { service } = createTestService();
+    const conversation = service.newConversation();
+    expect(service.getPromptVerbosity(conversation.id)).toBe("normal");
+    service.setPromptVerbosity(conversation.id, "detailed");
+    expect(service.getPromptVerbosity(conversation.id)).toBe("detailed");
+    expect(service.getVerbosity()).toBe("normal");
+    // Changing the global verbosity clears the overrides.
+    service.setVerbosity("quiet");
+    expect(service.getPromptVerbosity(conversation.id)).toBe("quiet");
   });
 });

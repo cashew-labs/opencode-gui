@@ -1036,11 +1036,15 @@ body {
   margin-top: var(--spacing-xs);
   background-color: var(--input-background-muted);
   border-left: 2px solid var(--border-color);
-  color: var(--description-foreground);
+  /* Thoughts render darker than the answer text. */
+  color: color-mix(in srgb, var(--foreground) 92%, transparent);
   font-size: var(--font-size-small);
   line-height: 1.5;
   white-space: pre-wrap;
   word-wrap: break-word;
+  /* Long thoughts scroll inside the block instead of stretching the page. */
+  max-height: 40vh;
+  overflow-y: auto;
 }
 
 /* Step Indicator */

@@ -181,17 +181,21 @@ export class SimpleChatViewProvider implements vscode.WebviewViewProvider {
           permissions: this.service.getPermissions(),
           workspaceRoot: vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? null,
           verbosity: this.service.getVerbosity(),
+          todos: this.service.getTodos(),
+          memories: this.service.getCurrentConversationId()
+            ? this.service.getMemories(this.service.getCurrentConversationId()!)
+            : [],
         });
         break;
       case "sc-prompt":
         if (msg.steer) {
           const steered = this.service.steer(msg.conversationId, msg.messageId, msg.text, msg.images);
           if (!steered) {
-            await this.service.handlePrompt(msg.conversationId, msg.messageId, msg.text, msg.images);
+            await this.service.handlePrompt(msg.conversationId, msg.messageId, msg.text, msg.images, msg.verbosity);
           }
           break;
         }
-        await this.service.handlePrompt(msg.conversationId, msg.messageId, msg.text, msg.images);
+        await this.service.handlePrompt(msg.conversationId, msg.messageId, msg.text, msg.images, msg.verbosity);
         break;
       case "sc-new":
         this.service.newConversation();
@@ -222,6 +226,21 @@ export class SimpleChatViewProvider implements vscode.WebviewViewProvider {
         break;
       case "sc-verbosity":
         this.service.setVerbosity(msg.verbosity);
+        break;
+      case "sc-prompt-verbosity":
+        this.service.setPromptVerbosity(msg.conversationId, msg.verbosity);
+        break;
+      case "sc-rename":
+        this.service.renameConversation(msg.conversationId, msg.title);
+        break;
+      case "sc-remember":
+        this.service.addMemory(msg.scope, msg.text);
+        break;
+      case "sc-todo-toggle":
+        this.service.toggleTodo(msg.id, msg.status);
+        break;
+      case "sc-diff-request":
+        await this.service.requestDiff(msg.conversationId, msg.path);
         break;
       case "sc-attachment-action":
         this.service.attachmentAction(

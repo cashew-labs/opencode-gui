@@ -1,5 +1,6 @@
 import * as fs from "fs";
 import * as path from "path";
+import { execFileSync } from "child_process";
 import {
   test,
   expect,
@@ -703,5 +704,205 @@ test.describe("SimpleChat image output", () => {
       .locator('[role="article"][aria-label="assistant message"] .message-image--generated')
       .first();
     await expect(chip.locator(".message-image__file")).toHaveText("ZIP", { timeout: 15000 });
+  });
+});
+
+test.describe("SimpleChat batch: cards, diffs, rename, remember, todos, verbosity", () => {
+  test("shows request/response cards with drill-in for a turn", async ({
+    openSimpleChat,
+    fakeServers,
+  }) => {
+    const messageId = "msg_exchange_test";
+    const page = await openSimpleChat({
+      scriptsByMessageId: {
+        [messageId]: [
+          toolCallCompletion({
+            id: "call_read_x",
+            name: "read_file",
+            args: { path: "notes.txt" },
+          }),
+        ],
+      },
+      completionChunks: textCompletion("read it for you."),
+    });
+
+    await send(page, "read notes", messageId);
+    await expect(
+      page.locator('[role="article"][aria-label="assistant message"]'),
+    ).toContainText("read it for you.", { timeout: 15000 });
+
+    // One card per completion (initial + continuation).
+    const cards = page.locator(".simple-exchange");
+    await expect(cards.first()).toBeVisible({ timeout: 15000 });
+    const count = await cards.count();
+    expect(count).toBeGreaterThanOrEqual(1);
+
+    // Drill into the first card: request, response, and processing steps.
+    await cards.first().locator(".simple-exchange__header").click();
+    const body = cards.first().locator(".simple-exchange__body");
+    await expect(body).toBeVisible();
+    await expect(body).toContainText("Request");
+    await expect(body).toContainText("Response");
+    await expect(body).toContainText("Processing steps");
+    await expect(body.locator(".simple-exchange__step")).toContainText("read notes.txt");
+
+    // The continuation card (iteration 2) carries the streamed answer text.
+    const continuation = cards.nth(Math.min(count - 1, 1));
+    await continuation.locator(".simple-exchange__header").click();
+    await expect(continuation.locator(".simple-exchange__body")).toContainText("read it for you.", {
+      timeout: 15000,
+    });
+
+    // The outgoing request really carried the prompt to the router.
+    const completions = fakeServers.completions();
+    expect(completions.length).toBeGreaterThanOrEqual(1);
+    expect(
+      completions.some((c) =>
+        (c.messages as any[]).some((m) => m.role === "user" && m.content === "read notes"),
+      ),
+    ).toBe(true);
+  });
+
+  test("opens a unified diff for a changed file", async ({
+    openSimpleChat,
+    workspaceRoot,
+  }) => {
+    // Seed a git-tracked file so `git diff HEAD` has a baseline to diff
+    // against; without git the service falls back to an empty diff.
+    execFileSync("git", ["init", "-q"], { cwd: workspaceRoot });
+    fs.writeFileSync(path.join(workspaceRoot, "tracked.txt"), "before\n");
+    execFileSync("git", ["add", "tracked.txt"], { cwd: workspaceRoot });
+    execFileSync("git", [
+      "-c", "user.email=test@example.com",
+      "-c", "user.name=test",
+      "commit", "-qm", "seed",
+    ], { cwd: workspaceRoot });
+    const messageId = "msg_diff_test";
+    const page = await openSimpleChat({
+      scriptsByMessageId: {
+        [messageId]: [
+          toolCallCompletion({
+            id: "call_edit_diff",
+            name: "edit_file",
+            args: { path: "tracked.txt", old: "before", new: "after" },
+          }),
+        ],
+      },
+      completionChunks: textCompletion("edited."),
+      workspaceRoot,
+    });
+
+    await send(page, "edit tracked", messageId);
+    const card = page.locator(".tool-call").first();
+    await expect(card).toContainText("edit tracked.txt", { timeout: 15000 });
+    await card.getByRole("button", { name: "Allow once" }).click();
+
+    const changed = page.locator('[role="group"][aria-label="Changed files"]');
+    await expect(changed).toBeVisible({ timeout: 15000 });
+    await changed.locator(".simple-changed__file").first().click();
+
+    const diff = page.locator(".simple-diff");
+    await expect(diff).toBeVisible({ timeout: 15000 });
+    await expect(diff.locator(".simple-diff__path")).toContainText("tracked.txt");
+    const body = diff.locator(".simple-diff__body");
+    await expect(body).toBeVisible({ timeout: 15000 });
+    await expect(body).toContainText("-before");
+    await expect(body).toContainText("+after");
+
+    // The open-in-editor button is separate from the diff toggle.
+    await expect(changed.locator(".simple-changed__open").first()).toBeVisible();
+  });
+
+  test("renames a conversation from the dropdown", async ({ openSimpleChat }) => {
+    const page = await openSimpleChat({ completionChunks: textCompletion("hi") });
+    await send(page, "first thing", "msg_rename_1");
+    await expect(page.locator('[role="article"][aria-label="assistant message"]')).toContainText("hi", {
+      timeout: 15000,
+    });
+
+    await page.getByRole("button", { name: "Switch conversation" }).click();
+    const item = page.locator(".session-item").first();
+    await item.getByRole("button", { name: "Rename chat" }).click();
+    const input = item.locator(".simple-rename-input");
+    await input.fill("Renamed chat");
+    await input.press("Enter");
+
+    // The rename closes the inline editor and updates the switcher label.
+    await expect(item.locator(".simple-rename-input")).toHaveCount(0);
+    await expect(page.locator(".session-switcher-button")).toContainText("Renamed chat");
+    await expect(page.getByRole("button", { name: "Switch conversation" })).toContainText("Renamed chat");
+    // The mode chip noise is gone from the dropdown.
+    await expect(page.locator(".simple-mode-chip")).toHaveCount(0);
+  });
+
+  test("remember mode stores scoped memories and injects them into requests", async ({
+    openSimpleChat,
+    fakeServers,
+  }) => {
+    const page = await openSimpleChat({ completionChunks: textCompletion("ok") });
+    await page.getByRole("button", { name: "New chat" }).click();
+
+    // Open the gear and add a workspace-scoped memory.
+    await page.getByRole("button", { name: "Conversation settings" }).click();
+    await page.getByRole("button", { name: "Add memory" }).click();
+    await page.getByRole("button", { name: "workspace" }).click();
+    await page.getByLabel("Memory text").fill("always use pnpm");
+    await page.getByRole("button", { name: "Save memory" }).click();
+    await expect(page.locator(".simple-memory-row")).toContainText("always use pnpm");
+    await page.getByRole("button", { name: "Conversation settings" }).click();
+
+    await send(page, "remember this", "msg_remember_1");
+    await expect(page.locator('[role="article"][aria-label="assistant message"]')).toContainText("ok", {
+      timeout: 15000,
+    });
+
+    // The memory rides along in the system prompt of the next request.
+    const completions = fakeServers.completions();
+    const system = completions.find((c) => c.message_id === "msg_remember_1")?.messages?.[0];
+    expect(system?.role).toBe("system");
+    expect(String(system?.content)).toContain("always use pnpm");
+  });
+
+  test("prompt-level verbosity changes the request body sent to Splash", async ({
+    openSimpleChat,
+    fakeServers,
+  }) => {
+    const page = await openSimpleChat({ completionChunks: textCompletion("ok") });
+    await page.getByRole("button", { name: "New chat" }).click();
+
+    // Set prompt-level verbosity to detailed.
+    await page.getByRole("button", { name: "Prompt verbosity" }).click();
+    await page.locator(".simple-model-option", { hasText: "Detailed" }).click();
+    await expect(page.locator(".simple-verbosity-picker .simple-model-button")).toContainText("detailed");
+
+    await send(page, "verbose please", "msg_verb_test");
+    await expect(page.locator('[role="article"][aria-label="assistant message"]')).toContainText("ok", {
+      timeout: 15000,
+    });
+
+    const request = fakeServers
+      .completions()
+      .find((c) => c.message_id === "msg_verb_test");
+    expect(String(request?.messages?.[0]?.content)).toContain("Verbosity: detailed");
+  });
+
+  test("shows workspace todos with agents and toggles status", async ({ openSimpleChat }) => {
+    const page = await openSimpleChat({ completionChunks: textCompletion("ok") });
+    await page.getByRole("button", { name: "New chat" }).click();
+
+    // Seed todos through the in-page service the standalone bridge runs.
+    await page.evaluate(() => {
+      const svc = (window as any).__simpleChatService;
+      svc.setTodos([
+        { id: "t1", text: "wire the diff view", status: "pending", agents: ["agent"], source: "manual" },
+      ]);
+    });
+    const todos = page.locator('[role="group"][aria-label="Workspace todos"]');
+    await expect(todos).toBeVisible({ timeout: 15000 });
+    await expect(todos).toContainText("wire the diff view");
+    await expect(todos.locator(".simple-todos__agent")).toContainText("agent");
+
+    await todos.getByRole("button", { name: "Toggle todo: wire the diff view" }).click();
+    await expect(todos.locator(".simple-todos__item--in_progress")).toHaveCount(1);
   });
 });

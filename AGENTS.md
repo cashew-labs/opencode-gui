@@ -77,7 +77,20 @@ Beyond the chat tab it adds:
 - **Agents** — Plan / Agent / Reviewer / Explorer, multi-select; each selected
   agent runs its own parallel loop with its own assistant message.
 - **Gear menu** — scope switch (this conversation / all), conversation logging
-  toggle, MCP server checkboxes, and agent multi-select.
+  toggle, MCP server checkboxes, agent multi-select, and the remember-mode
+  memory list/form (conversation / workspace / global scopes).
+- **Conversation rename** — the ✎ button on a dropdown item renames the
+  conversation inline (`sc-rename`).
+- **Request/response cards** — each completion gets a drill-in card showing
+  the outgoing request, the streamed response, thoughts, and the processing
+  steps; card bodies scroll when they exceed the viewport.
+- **Changed-file diffs** — the changed-files group opens a unified diff per
+  file inline (computed from git) plus an open-in-editor button.
+- **Prompt-level verbosity** — the verbosity picker sets a per-prompt
+  override that changes the system prompt sent to Splash and the detail
+  mirrored to QuestionGate, not just the UI readout.
+- **Workspace todos** — todos with their assigned agents render in the chat
+  with status toggles; finished agent loops attach themselves to open todos.
 - **Conversation logging** — JSONL per conversation under
   `<workspace>/.opencode-lite/logs/<id>.jsonl` (globalStorage fallback), with
   prompt / delta / tool / permission / steer / attachment / complete events.
@@ -141,3 +154,56 @@ Design of record: `../QuestionGate/DESIGN-opencode-questiongate-splash.md` (appr
 - **Splash capabilities:** `GET /v1/capabilities` on the router returns contextLimit/maxOutputTokens/queue settings; surface context usage in the chat view from these live values, not hard-coded constants.
 - **HA fallback:** if the daemon is unreachable, fall back to direct Splash access (router-level dedup only) and show an offline indicator.
 - **End-state layout:** monorepo (`packages/core|daemon|questiongate|opencode-ext|splash|plugin`), one toolchain, two .vsix outputs.
+
+### Interplay: extension ↔ QuestionGate daemon ↔ Splash router/engine
+
+The lean chat (`SimpleChatService`) is the reference implementation of the
+three-way interplay; every step below maps to code in this repo:
+
+1. **Discovery** — the service asks the QuestionGate daemon
+   (`GET http://127.0.0.1:8004/connections`) for the Splash router URL and
+   capabilities (model, contextLimit, maxOutputTokens, output modalities).
+   When the daemon is down it falls back to `http://127.0.0.1:8000` directly.
+2. **Tracking** — before each completion the service registers the messageId
+   with the daemon (`POST /track` with messageId, workspace, sessionID,
+   promptHash). While the response streams, milestone events are mirrored to
+   `POST /track/:id/event` (`thinking_started`, `thinking_delta`,
+   `text_delta`, `tool_call_started`, `tool_call_completed`,
+   `response_complete`, `image_delta`) so a retry can replay cached progress
+   instead of re-running the model. The turn ends with
+   `POST /track/:id/complete`.
+3. **Completion** — the actual text comes from the Splash router's
+   OpenAI-compatible `POST /v1/chat/completions` (SSE stream), routed to the
+   engine on :8001. The router dedupes on `x-request-id`, which is why tool
+   continuations use derived ids (`<messageId>_t<n>`).
+4. **Prompt-level verbosity** — the verbosity chosen in the UI rides along
+   with each prompt (`sc-prompt.verbosity`). It changes the wire traffic, not
+   just the display: a `verbosityDirective` line is appended to the system
+   prompt sent to Splash (quiet/detailed/normal), and the QuestionGate event
+   mirror throttles accordingly (quiet skips thinking events, normal mirrors
+   every 8th delta, detailed mirrors every delta).
+5. **Local image/file generation** — the served model answers text only, so
+   pixels and binary files are produced locally. `generate_image` rasterizes
+   the model's SVG with the local stack (`qlmanage`/`sips` on macOS, else
+   `rsvg-convert`/`inkscape`) into a workspace PNG; `generate_file` builds
+   real PDF/ZIP/text bytes in-process. Both attach the artifact to the
+   assistant message and mirror it into the QuestionGate image store
+   (`POST :8004/images`) so other windows resolve the same bytes. Separately,
+   when the model advertises `outputModalities` containing `image`, the
+   request sends `modalities: ["image","text"]` and the Splash router itself
+   rasterizes the reply into `message.images`/`delta.images` data-URL blocks.
+6. **Request/response cards** — every completion is recorded as an
+   `ExchangeRecord` (trimmed request messages, streamed response text and
+   reasoning, tool calls, finish reason) and rendered as a drill-in card per
+   agent-loop iteration.
+7. **Changed files + diffs** — after each turn the service runs
+   `git status --porcelain` / `git diff --numstat HEAD`, merges in files
+   touched by write/edit/generate tools, and pre-computes a unified diff per
+   file (`git diff --unified=3 HEAD -- <path>`; untracked files diff against
+   `/dev/null`). The UI opens the diff inline and offers open-in-editor.
+8. **Remember mode** — memory entries scoped to the conversation, the
+   workspace, or globally are stored in globalState and injected into the
+   system prompt of future requests.
+9. **Workspace todos** — todos with their assigned agents are pushed to the
+   chat UI (`sc-todos`); each finished agent loop attaches its id to open
+   todos, and the UI can toggle statuses.

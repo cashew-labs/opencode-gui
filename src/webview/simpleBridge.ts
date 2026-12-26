@@ -159,6 +159,9 @@ export function startStandaloneBridge(config: StandaloneConfig): SimpleChatServi
   if (config.routerUrl) {
     service.overrideRouterUrl = config.routerUrl;
   }
+  // Expose the service so the harness can seed workspace todos and inspect
+  // state without going through the message channel.
+  (window as { __simpleChatService?: SimpleChatService }).__simpleChatService = service;
   void service.refreshModels();
   return service;
 }
@@ -215,17 +218,19 @@ export function send(message: SimpleChatWebviewMessage) {
           permissions: svc.getPermissions(),
           workspaceRoot: readStandaloneConfig().workspaceRoot ?? null,
           verbosity: svc.getVerbosity(),
+          todos: svc.getTodos(),
+          memories: svc.getCurrentConversationId() ? svc.getMemories(svc.getCurrentConversationId()!) : [],
         });
         break;
       case "sc-prompt":
         if (message.steer) {
           const steered = svc.steer(message.conversationId, message.messageId, message.text, message.images);
           if (!steered) {
-            await svc.handlePrompt(message.conversationId, message.messageId, message.text, message.images);
+            await svc.handlePrompt(message.conversationId, message.messageId, message.text, message.images, message.verbosity);
           }
           break;
         }
-        await svc.handlePrompt(message.conversationId, message.messageId, message.text, message.images);
+        await svc.handlePrompt(message.conversationId, message.messageId, message.text, message.images, message.verbosity);
         break;
       case "sc-new":
         svc.newConversation();
@@ -256,6 +261,21 @@ export function send(message: SimpleChatWebviewMessage) {
         break;
       case "sc-verbosity":
         svc.setVerbosity(message.verbosity);
+        break;
+      case "sc-prompt-verbosity":
+        svc.setPromptVerbosity(message.conversationId, message.verbosity);
+        break;
+      case "sc-rename":
+        svc.renameConversation(message.conversationId, message.title);
+        break;
+      case "sc-remember":
+        svc.addMemory(message.scope, message.text);
+        break;
+      case "sc-todo-toggle":
+        svc.toggleTodo(message.id, message.status);
+        break;
+      case "sc-diff-request":
+        await svc.requestDiff(message.conversationId, message.path);
         break;
       case "sc-attachment-action":
         svc.attachmentAction(

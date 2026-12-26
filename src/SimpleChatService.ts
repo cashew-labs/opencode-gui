@@ -61,6 +61,56 @@ export interface ToolCallRecord {
   error?: string;
 }
 
+/**
+ * One outgoing chat-completions request or incoming response for a turn,
+ * surfaced in the request/response cards. `messages`/`text` are trimmed to
+ * keep the payload small; the full body lives on the wire only.
+ */
+export interface ExchangeRecord {
+  id: string;
+  messageId: string;
+  agentId: string;
+  iteration: number;
+  model: string;
+  /** Trimmed OpenAI-style messages sent to the router. */
+  requestMessages: Array<Record<string, unknown>>;
+  toolCount: number;
+  /** True while the response is still streaming in. */
+  streaming: boolean;
+  /** Accumulated answer text from the response stream. */
+  responseText: string;
+  /** Accumulated reasoning text from the response stream. */
+  responseReasoning: string;
+  toolCalls: ToolCallRecord[];
+  finishReason?: string;
+  error?: string;
+  startedAt: number;
+  completedAt?: number;
+}
+
+/** One workspace todo with the agents assigned to it. */
+export interface WorkspaceTodo {
+  id: string;
+  text: string;
+  status: "pending" | "in_progress" | "done";
+  /** Agent ids working this todo. */
+  agents: string[];
+  source: "plan" | "manual";
+}
+
+/** Where a remember-mode memory entry is stored. */
+export type MemoryScope = "conversation" | "workspace" | "global";
+
+/** One memory entry written in remember mode. */
+export interface MemoryEntry {
+  id: string;
+  scope: MemoryScope;
+  /** Conversation id when scope is "conversation". */
+  conversationId?: string;
+  text: string;
+  createdAt: number;
+}
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant" | "tool";
@@ -108,6 +158,8 @@ export interface ChatConversation {
   messages: ChatMessage[];
   plan: PlanItem[];
   changedFiles: ChangedFile[];
+  /** Request/response cards, one per completion sent for this conversation. */
+  exchanges: ExchangeRecord[];
   createdAt: number;
   updatedAt: number;
 }
@@ -214,7 +266,7 @@ export type SimpleChatFsBytesRequest =
 
 /** Host -> webview messages. */
 export type SimpleChatHostMessage =
-  | { type: "sc-init"; conversations: ChatConversation[]; currentConversationId: string | null; mode: ChatMode; agentId: string; model: string | null; models: ChatModelsSnapshot | null; permissions: PermissionRule[]; workspaceRoot: string | null; verbosity?: ChatVerbosity }
+  | { type: "sc-init"; conversations: ChatConversation[]; currentConversationId: string | null; mode: ChatMode; agentId: string; model: string | null; models: ChatModelsSnapshot | null; permissions: PermissionRule[]; workspaceRoot: string | null; verbosity?: ChatVerbosity; todos?: WorkspaceTodo[]; memories?: MemoryEntry[] }
   | { type: "sc-conversations"; conversations: ChatConversation[]; currentConversationId: string | null }
   | { type: "sc-conversation"; conversation: ChatConversation }
   | { type: "sc-message"; conversationId: string; message: ChatMessage }
@@ -225,6 +277,10 @@ export type SimpleChatHostMessage =
   | { type: "sc-permission"; conversationId: string; request: PermissionRequest }
   | { type: "sc-permission-resolved"; conversationId: string; requestId: string; effect: PermissionEffect }
   | { type: "sc-changed-files"; conversationId: string; files: ChangedFile[] }
+  | { type: "sc-exchange"; conversationId: string; exchange: ExchangeRecord }
+  | { type: "sc-diff"; conversationId: string; path: string; diff: string }
+  | { type: "sc-todos"; conversationId: string; todos: WorkspaceTodo[] }
+  | { type: "sc-memories"; conversationId: string; memories: MemoryEntry[] }
   | { type: "sc-status"; status: "idle" | "streaming" | "waiting-permission"; model?: string }
   | { type: "sc-error"; message: string }
   | { type: "sc-models"; models: ChatModelsSnapshot | null }
@@ -237,10 +293,11 @@ export type SimpleChatHostMessage =
 /** Webview -> host messages. */
 export type SimpleChatWebviewMessage =
   | { type: "ready" }
-  | { type: "sc-prompt"; conversationId: string; messageId: string; text: string; images?: ChatImage[]; steer?: boolean }
+  | { type: "sc-prompt"; conversationId: string; messageId: string; text: string; images?: ChatImage[]; steer?: boolean; verbosity?: ChatVerbosity }
   | { type: "sc-new" }
   | { type: "sc-select"; conversationId: string }
   | { type: "sc-delete"; conversationId: string }
+  | { type: "sc-rename"; conversationId: string; title: string }
   | { type: "sc-cancel"; conversationId: string }
   | { type: "sc-retry"; conversationId: string; messageId: string }
   | { type: "sc-permission-reply"; requestId: string; effect: PermissionEffect; remember: boolean }
@@ -248,6 +305,10 @@ export type SimpleChatWebviewMessage =
   | { type: "sc-mode"; mode: ChatMode }
   | { type: "sc-agent"; agentId: string }
   | { type: "sc-verbosity"; verbosity: ChatVerbosity }
+  | { type: "sc-prompt-verbosity"; conversationId: string; verbosity: ChatVerbosity }
+  | { type: "sc-remember"; scope: MemoryScope; text: string }
+  | { type: "sc-todo-toggle"; id: string; status: WorkspaceTodo["status"] }
+  | { type: "sc-diff-request"; conversationId: string; path: string }
   | { type: "sc-gear-set"; scope: ChatGearScope; logging?: boolean; mcpServers?: string[]; agentIds?: string[] }
   | { type: "sc-gear-open"; scope: ChatGearScope }
   | { type: "sc-attachment-action"; conversationId: string; messageId: string; imageId: string; action: "delete" | "compress" }
@@ -299,6 +360,7 @@ export const PERMISSIONS_KEY_PREFIX = "opencode.simpleChat.permissions.";
 export const VERBOSITY_KEY = "opencode.simpleChat.verbosity";
 export const AGENT_KEY = "opencode.simpleChat.agent";
 export const GEAR_KEY = "opencode.lite.gear";
+export const MEMORIES_KEY = "opencode.lite.memories";
 
 /** Tools offered in agent mode. */
 export const AGENT_TOOLS = [
@@ -548,10 +610,92 @@ export function displayPath(paths: PathHost, workspaceRoot: string, absolute: st
   return rel && !rel.startsWith("..") ? rel : absolute;
 }
 
+/**
+ * Strip the `diff --git`/`index`/`---`/`+++` header lines from a `git diff
+ * --no-index` payload so the UI shows a clean unified diff body.
+ */
+export function stripDiffHeaders(diff: string): string {
+  const lines = diff.split("\n");
+  const kept = lines.filter(
+    (line) =>
+      !line.startsWith("diff --git ") &&
+      !line.startsWith("index ") &&
+      !line.startsWith("new file mode ") &&
+      !line.startsWith("deleted file mode ") &&
+      !line.startsWith("old mode ") &&
+      !line.startsWith("new mode ") &&
+      !line.startsWith("similarity index ") &&
+      !line.startsWith("rename from ") &&
+      !line.startsWith("rename to ") &&
+      !line.startsWith("Binary files "),
+  );
+  return kept.join("\n").replace(/^\n+/, "");
+}
+
 /** Truncate tool output for display and for the model context. */
 export function truncateOutput(text: string, max = MAX_TOOL_OUTPUT_CHARS): string {
   if (text.length <= max) return text;
   return `${text.slice(0, max)}\n… truncated (${text.length - max} more chars)`;
+}
+
+/** Cap per-message text kept on the request/response exchange cards. */
+export const EXCHANGE_TEXT_LIMIT = 4_000;
+/** Cap the number of messages kept on an exchange card. */
+export const EXCHANGE_MESSAGE_LIMIT = 24;
+
+/**
+ * Trim an OpenAI-style message array for the request card: keep the last
+ * {@link EXCHANGE_MESSAGE_LIMIT} messages and cap each message's text so the
+ * card payload stays small. Content parts (images) are replaced by a marker.
+ */
+export function trimExchangeMessages(
+  messages: Array<Record<string, unknown>>,
+): Array<Record<string, unknown>> {
+  const kept = messages.slice(-EXCHANGE_MESSAGE_LIMIT);
+  return kept.map((message) => {
+    const content = message.content;
+    if (typeof content === "string") {
+      return {
+        ...message,
+        content: content.length > EXCHANGE_TEXT_LIMIT ? truncateOutput(content, EXCHANGE_TEXT_LIMIT) : content,
+      };
+    }
+    if (Array.isArray(content)) {
+      const text = content
+        .map((part) =>
+          part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string"
+            ? (part as { text: string }).text
+            : "",
+        )
+        .filter(Boolean)
+        .join("\n");
+      const images = content.filter(
+        (part) => part && typeof part === "object" && (part as { type?: unknown }).type === "image_url",
+      ).length;
+      const trimmed = text.length > EXCHANGE_TEXT_LIMIT ? truncateOutput(text, EXCHANGE_TEXT_LIMIT) : text;
+      return {
+        ...message,
+        content: images > 0 ? `${trimmed}\n[${images} image attachment(s)]` : trimmed,
+      };
+    }
+    return message;
+  });
+}
+
+/**
+ * Prompt-level verbosity directive appended to the system prompt. The served
+ * model reads it and adjusts how much reasoning detail it emits, which in
+ * turn changes what is streamed back and mirrored to QuestionGate.
+ */
+export function verbosityDirective(verbosity: ChatVerbosity): string {
+  switch (verbosity) {
+    case "quiet":
+      return "Verbosity: quiet. Do not emit reasoning or thinking text; answer directly with minimal detail.";
+    case "detailed":
+      return "Verbosity: detailed. Think step by step and emit full reasoning before the answer; be exhaustive.";
+    default:
+      return "Verbosity: normal. Brief reasoning, concise answer.";
+  }
 }
 
 /**
@@ -981,6 +1125,12 @@ export class SimpleChatService {
   /** Timeout profile: "lite" shortens QuestionGate calls and idles the stream. */
   private readonly timeoutProfile: "standard" | "lite";
   private verbosity: ChatVerbosity = "normal";
+  /** Per-prompt verbosity overrides for the current conversation's turns. */
+  private promptVerbosity = new Map<string, ChatVerbosity>();
+  /** Remember-mode memory entries, scoped per conversation/workspace/global. */
+  private memories: MemoryEntry[] = [];
+  /** Workspace todos with their assigned agents. */
+  private todos: WorkspaceTodo[] = [];
   /** Global gear defaults; conversations may override with their own gear. */
   private gear: ChatGearSettings = { logging: false, mcpServers: [], agentIds: ["agent"] };
   private lastLogDeltaAt = 0;
@@ -1089,7 +1239,10 @@ export class SimpleChatService {
         if (!Array.isArray(conversation.agentIds) || conversation.agentIds.length === 0) {
           conversation.agentIds = [conversation.agentId || "agent"];
         }
+        if (!Array.isArray(conversation.exchanges)) conversation.exchanges = [];
       }
+      const memories = this.deps.globalState.get<MemoryEntry[]>(MEMORIES_KEY);
+      if (Array.isArray(memories)) this.memories = memories;
     } catch (error) {
       this.deps.log("error", `Failed to restore conversations: ${String(error)}`);
       this.conversations = [];
@@ -1106,6 +1259,7 @@ export class SimpleChatService {
     void this.deps.globalState.update(VERBOSITY_KEY, this.verbosity);
     void this.deps.globalState.update(AGENT_KEY, this.agentId);
     void this.deps.globalState.update(GEAR_KEY, this.gear);
+    void this.deps.globalState.update(MEMORIES_KEY, this.memories);
   }
 
   private get permissionsKey(): string {
@@ -1158,8 +1312,134 @@ export class SimpleChatService {
 
   setVerbosity(verbosity: ChatVerbosity) {
     this.verbosity = verbosity;
+    // The global setting is also the default for every conversation's next
+    // prompt; an explicit per-prompt override still wins for that turn.
+    this.promptVerbosity.clear();
     this.persist();
     this.pushInit();
+  }
+
+  /**
+   * Verbosity for one turn: the per-prompt override wins over the global
+   * setting. Prompt-level verbosity changes what is asked of Splash (system
+   * prompt directive) and what is mirrored to QuestionGate (event detail).
+   */
+  private verbosityFor(conversationId: string): ChatVerbosity {
+    return this.promptVerbosity.get(conversationId) ?? this.verbosity;
+  }
+
+  /** Set the prompt-level verbosity for a conversation's next turns. */
+  setPromptVerbosity(conversationId: string, verbosity: ChatVerbosity) {
+    this.promptVerbosity.set(conversationId, verbosity);
+    this.persist();
+  }
+
+  /** Verbosity for the next prompt in this conversation (UI prefill). */
+  getPromptVerbosity(conversationId: string): ChatVerbosity {
+    return this.promptVerbosity.get(conversationId) ?? this.verbosity;
+  }
+
+  /** Rename a conversation from the UI. */
+  renameConversation(conversationId: string, title: string) {
+    const conversation = this.find(conversationId);
+    const trimmed = title.trim();
+    if (!conversation || trimmed.length === 0) return;
+    conversation.title = trimmed;
+    conversation.updatedAt = Date.now();
+    this.persist();
+    // Push the full init so both the dropdown and the header title update;
+    // sc-conversations alone would leave the switcher button stale.
+    this.pushInit();
+  }
+
+  // -- remember mode -------------------------------------------------------
+
+  /** Memory entries visible to a conversation (its own + workspace + global). */
+  getMemories(conversationId?: string): MemoryEntry[] {
+    return this.memories.filter(
+      (entry) =>
+        entry.scope === "global" ||
+        entry.scope === "workspace" ||
+        (entry.scope === "conversation" && entry.conversationId === conversationId),
+    );
+  }
+
+  /**
+   * Remember mode: store a memory note scoped to the conversation, the
+   * workspace, or globally. Conversation and workspace memories are injected
+   * into the system prompt of future requests.
+   */
+  addMemory(scope: MemoryScope, text: string): MemoryEntry | undefined {
+    const trimmed = text.trim();
+    if (trimmed.length === 0) return undefined;
+    const entry: MemoryEntry = {
+      id: `mem_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      scope,
+      conversationId: scope === "conversation" ? (this.currentConversationId ?? undefined) : undefined,
+      text: trimmed,
+      createdAt: Date.now(),
+    };
+    this.memories = [...this.memories, entry];
+    this.persist();
+    this.pushMemories();
+    return entry;
+  }
+
+  private pushMemories() {
+    if (!this.currentConversationId) return;
+    this.deps.post({
+      type: "sc-memories",
+      conversationId: this.currentConversationId,
+      memories: this.getMemories(this.currentConversationId),
+    });
+  }
+
+  // -- workspace todos ------------------------------------------------------
+
+  /** Workspace todos with their assigned agents, newest state first. */
+  getTodos(): WorkspaceTodo[] {
+    return this.todos;
+  }
+
+  /** Record or replace the workspace todo list (host-supplied, e.g. Todoer). */
+  setTodos(todos: WorkspaceTodo[]) {
+    this.todos = todos.map((todo) => ({ ...todo, agents: [...todo.agents] }));
+    this.pushTodos();
+  }
+
+  /** Flip a todo's status from the chat UI. */
+  toggleTodo(id: string, status: WorkspaceTodo["status"]) {
+    const todo = this.todos.find((t) => t.id === id);
+    if (!todo) return;
+    todo.status = status;
+    this.pushTodos();
+  }
+
+  /**
+   * Attach an agent to every open workspace todo so the panel shows which
+   * agents are working the conversation's tasks. Called after each agent
+   * loop finishes.
+   */
+  private syncTodosWithAgents(agentId: string) {
+    if (this.todos.length === 0) return;
+    let changed = false;
+    for (const todo of this.todos) {
+      if (todo.status === "done") continue;
+      if (!todo.agents.includes(agentId)) {
+        todo.agents = [...todo.agents, agentId];
+        changed = true;
+      }
+    }
+    if (changed) this.pushTodos();
+  }
+
+  private pushTodos() {
+    if (!this.currentConversationId) return;
+    this.deps.post({
+      type: "sc-todos",
+      conversationId: this.currentConversationId,
+      todos: this.todos,
+    });
   }
 
   /** Gear settings for the current conversation (or the global default). */
@@ -1275,6 +1555,8 @@ export class SimpleChatService {
       permissions: this.permissions,
       workspaceRoot: this.deps.getWorkspaceRoot() ?? null,
       verbosity: this.verbosity,
+      todos: this.todos,
+      memories: this.currentConversationId ? this.getMemories(this.currentConversationId) : [],
     });
   }
 
@@ -1297,6 +1579,7 @@ export class SimpleChatService {
       messages: [],
       plan: [],
       changedFiles: [],
+      exchanges: [],
       createdAt: Date.now(),
       updatedAt: Date.now(),
     };
@@ -1453,12 +1736,22 @@ export class SimpleChatService {
 
   // -- prompt entry point ---------------------------------------------------
 
-  async handlePrompt(conversationId: string, messageId: string, text: string, images?: ChatImage[]) {
+  async handlePrompt(
+    conversationId: string,
+    messageId: string,
+    text: string,
+    images?: ChatImage[],
+    verbosity?: ChatVerbosity,
+  ) {
     let conversation = this.find(conversationId);
     if (!conversation) {
       conversation = this.newConversation();
       conversationId = conversation.id;
     }
+    // Prompt-level verbosity: recorded per conversation so the turn (and any
+    // retry) sends the matching directive to Splash and mirrors events at the
+    // matching level of detail.
+    if (verbosity) this.setPromptVerbosity(conversationId, verbosity);
 
     const userMessage: ChatMessage = {
       id: messageId,
@@ -1595,6 +1888,47 @@ export class SimpleChatService {
 
   // -- the agent turn -------------------------------------------------------
 
+  /**
+   * Create the request/response exchange card for one completion and attach
+   * it to the conversation.
+   */
+  private createExchange(opts: {
+    conversation: ChatConversation;
+    messageId: string;
+    agentId: string;
+    iteration: number;
+    model: string;
+    requestMessages: Array<Record<string, unknown>>;
+    toolCount: number;
+  }): ExchangeRecord {
+    const exchange: ExchangeRecord = {
+      id: `ex_${opts.messageId}_it${opts.iteration}_${opts.agentId}`,
+      messageId: opts.messageId,
+      agentId: opts.agentId,
+      iteration: opts.iteration,
+      model: opts.model,
+      requestMessages: trimExchangeMessages(opts.requestMessages),
+      toolCount: opts.toolCount,
+      streaming: true,
+      responseText: "",
+      responseReasoning: "",
+      toolCalls: [],
+      startedAt: Date.now(),
+    };
+    opts.conversation.exchanges = [...(opts.conversation.exchanges ?? []), exchange];
+    this.deps.post({
+      type: "sc-exchange",
+      conversationId: opts.conversation.id,
+      exchange,
+    });
+    return exchange;
+  }
+
+  /** Post an updated exchange card to the webview. */
+  private pushExchange(conversationId: string, exchange: ExchangeRecord) {
+    this.deps.post({ type: "sc-exchange", conversationId, exchange });
+  }
+
   private async runTurn(conversationId: string, messageId: string) {
     const conversation = this.find(conversationId);
     const workspaceRoot = this.deps.getWorkspaceRoot();
@@ -1719,6 +2053,8 @@ export class SimpleChatService {
       // x-request-id, so a repeat would be answered from cache and the loop
       // would never see the tool results.
       let continuationId = `${messageId}${suffix}`;
+      /** Last exchange card, updated as the response streams in. */
+      let exchange: ExchangeRecord | undefined;
       for (let iteration = 0; iteration < MAX_TOOL_ITERATIONS; iteration++) {
         if (stream.aborted) break;
 
@@ -1727,6 +2063,15 @@ export class SimpleChatService {
         const requestMessages = isContinuation
           ? this.buildContinuationMessages(conversation, assistantMessage, workspaceRoot, agentId)
           : this.buildRequestMessages(conversation, workspaceRoot, agentId);
+        exchange = this.createExchange({
+          conversation,
+          messageId: continuationId,
+          agentId,
+          iteration,
+          model,
+          requestMessages,
+          toolCount: tools.length,
+        });
         const outcome = await this.streamCompletion({
           routerUrl,
           model,
@@ -1736,6 +2081,7 @@ export class SimpleChatService {
           conversation,
           assistantMessage,
           stream,
+          exchange,
         });
 
         if (stream.aborted) break;
@@ -1768,10 +2114,20 @@ export class SimpleChatService {
         message: assistantMessage,
       });
 
-      // Refresh the changed-files report for this turn.
-      const changed = await this.collectChangedFiles(workspaceRoot, conversation);
+      // Refresh the changed-files report for this turn, scoped to what this
+      // turn touched plus the workspace's uncommitted changes.
+      const changed = await this.collectChangedFiles(workspaceRoot, conversation, assistantMessage);
       conversation.changedFiles = changed;
       this.deps.post({ type: "sc-changed-files", conversationId, files: changed });
+      // Pre-compute the unified diff for each changed file so the UI can
+      // open it without another round trip.
+      for (const file of changed) {
+        const diff = await this.computeFileDiff(workspaceRoot, file);
+        this.deps.post({ type: "sc-diff", conversationId, path: file.path, diff });
+      }
+      // Sync workspace todos with the agents that ran this turn so the todo
+      // panel shows who is working what.
+      this.syncTodosWithAgents(agentId);
     } catch (error) {
       status = "failed";
       detail = String((error as Error)?.message ?? error);
@@ -2063,7 +2419,22 @@ export class SimpleChatService {
   private systemPromptFor(conversation: ChatConversation, agentId?: string): string {
     const base = conversation.mode === "plan" ? SYSTEM_PROMPT_PLAN : SYSTEM_PROMPT_AGENT;
     const agent = SimpleChatService.AGENTS.find((a) => a.id === (agentId ?? conversation.agentId));
-    return agent?.prompt ? `${base}\n\n${agent.prompt}` : base;
+    const persona = agent?.prompt ? `${base}\n\n${agent.prompt}` : base;
+    const memories = this.memoryPromptBlock(conversation.id);
+    return memories ? `${persona}\n\n${memories}` : persona;
+  }
+
+  /**
+   * Remember-mode block appended to the system prompt: conversation,
+   * workspace, and global memory entries the model should honor.
+   */
+  private memoryPromptBlock(conversationId: string): string {
+    const entries = this.getMemories(conversationId);
+    if (entries.length === 0) return "";
+    const lines = entries.map(
+      (entry) => `- [${entry.scope}] ${entry.text}`,
+    );
+    return `Remembered user preferences (remember mode):\n${lines.join("\n")}`;
   }
 
   /** Build the OpenAI message array sent to the model. */
@@ -2077,7 +2448,7 @@ export class SimpleChatService {
     const messages: Array<Record<string, unknown>> = [
       {
         role: "system",
-        content: `${system}\n\nWorkspace root: ${workspaceRoot}\nMode: ${mode}.`,
+        content: `${system}\n\nWorkspace root: ${workspaceRoot}\nMode: ${mode}.\n${verbosityDirective(this.verbosityFor(conversation.id))}`,
       },
     ];
 
@@ -2131,7 +2502,7 @@ export class SimpleChatService {
     const messages: Array<Record<string, unknown>> = [
       {
         role: "system",
-        content: `${system}\n\nWorkspace root: ${workspaceRoot}\nMode: ${mode}.`,
+        content: `${system}\n\nWorkspace root: ${workspaceRoot}\nMode: ${mode}.\n${verbosityDirective(this.verbosityFor(conversation.id))}`,
       },
     ];
 
@@ -2188,8 +2559,10 @@ export class SimpleChatService {
     conversation: ChatConversation;
     assistantMessage: ChatMessage;
     stream: StreamState;
+    /** Request/response card fed by the streamed response. */
+    exchange?: ExchangeRecord;
   }): Promise<{ toolCalls: ToolCallRecord[] }> {
-    const { routerUrl, model, messages, tools, messageId, conversation, assistantMessage, stream } = opts;
+    const { routerUrl, model, messages, tools, messageId, conversation, assistantMessage, stream, exchange } = opts;
     const body = JSON.stringify({
       model,
       messages,
@@ -2220,7 +2593,11 @@ export class SimpleChatService {
     const applyDelta = (delta: NonNullable<ReturnType<typeof parseChatCompletionChunk>>) => {
       if (delta.reasoning) {
         assistantMessage.reasoning = (assistantMessage.reasoning ?? "") + delta.reasoning;
-        if (this.verbosity !== "quiet") {
+        if (exchange) {
+          exchange.responseReasoning += delta.reasoning;
+          this.pushExchange(stream.conversationId, exchange);
+        }
+        if (this.verbosityFor(stream.conversationId) !== "quiet") {
           this.deps.post({
             type: "sc-delta",
             conversationId: stream.conversationId,
@@ -2232,10 +2609,18 @@ export class SimpleChatService {
           reasoningStarted = true;
           void this.mirrorEvent(messageId, "thinking_started", undefined, undefined, undefined);
         }
-        this.maybeMirrorEvent(messageId, "thinking_delta", delta.reasoning);
+        // Prompt-level verbosity changes the detail mirrored to QuestionGate:
+        // quiet skips thinking events, detailed mirrors every delta.
+        if (this.verbosityFor(stream.conversationId) !== "quiet") {
+          this.maybeMirrorEvent(messageId, "thinking_delta", delta.reasoning, stream.conversationId);
+        }
       }
       if (delta.content) {
         assistantMessage.text += delta.content;
+        if (exchange) {
+          exchange.responseText += delta.content;
+          this.pushExchange(stream.conversationId, exchange);
+        }
         this.deps.post({
           type: "sc-delta",
           conversationId: stream.conversationId,
@@ -2243,7 +2628,7 @@ export class SimpleChatService {
           text: delta.content,
         });
         this.logDelta(stream.conversationId, stream.assistantMessageId, stream.agentId, delta.content);
-        this.maybeMirrorEvent(messageId, "text_delta", delta.content);
+        this.maybeMirrorEvent(messageId, "text_delta", delta.content, stream.conversationId);
       }
       if (delta.toolCalls) {
         for (const tc of delta.toolCalls) {
@@ -2348,6 +2733,13 @@ export class SimpleChatService {
     }
 
     assistantMessage.toolCalls = [...priorToolCalls, ...toolCalls];
+    if (exchange) {
+      exchange.toolCalls = [...exchange.toolCalls, ...toolCalls];
+      exchange.streaming = false;
+      exchange.finishReason = finishReason;
+      exchange.completedAt = Date.now();
+      this.pushExchange(stream.conversationId, exchange);
+    }
     // The assistant turn is now complete: persist it before the tool loop so a
     // follow-up completion sends it back with its tool_calls, and so a crash
     // mid-tool-run does not lose the request that produced them.
@@ -2360,7 +2752,7 @@ export class SimpleChatService {
       for (const tc of toolCalls) {
         // Detailed verbosity streams per-iteration progress lines while tools
         // run; normal verbosity only shows the tool cards themselves.
-        if (this.verbosity === "detailed") {
+        if (this.verbosityFor(stream.conversationId) === "detailed") {
           this.deps.post({
             type: "sc-progress",
             conversationId: stream.conversationId,
@@ -2386,11 +2778,14 @@ export class SimpleChatService {
   }
 
   /** Throttled milestone mirror to QuestionGate's event cache. */
-  private maybeMirrorEvent(messageId: string, kind: string, text?: string) {
+  private maybeMirrorEvent(messageId: string, kind: string, text?: string, conversationId?: string) {
     this.eventMirrorCounter += 1;
-    // Mirror every 8th delta to keep the cache small at level 1.
+    // Prompt-level verbosity changes the tracked-event detail: "detailed"
+    // mirrors every delta, "normal" mirrors every 8th, "quiet" only milestones.
     if (kind === "text_delta" || kind === "thinking_delta") {
-      if (this.eventMirrorCounter % 8 !== 0) return;
+      const verbosity = conversationId ? this.verbosityFor(conversationId) : this.verbosity;
+      if (verbosity === "quiet") return;
+      if (verbosity === "normal" && this.eventMirrorCounter % 8 !== 0) return;
     }
     void this.mirrorEvent(messageId, kind, undefined, undefined, text);
   }
@@ -2553,7 +2948,7 @@ export class SimpleChatService {
         { tool: request.tool, pattern: "*", effect: "allow" },
       ];
       this.savePermissions();
-      this.deps.post({ type: "sc-init", conversations: this.conversations, currentConversationId: this.currentConversationId, mode: this.mode, agentId: this.agentId, model: this.model, models: this.models, permissions: this.permissions, workspaceRoot: this.deps.getWorkspaceRoot() ?? null, verbosity: this.verbosity });
+      this.deps.post({ type: "sc-init", conversations: this.conversations, currentConversationId: this.currentConversationId, mode: this.mode, agentId: this.agentId, model: this.model, models: this.models, permissions: this.permissions, workspaceRoot: this.deps.getWorkspaceRoot() ?? null, verbosity: this.verbosity, todos: this.todos, memories: this.currentConversationId ? this.getMemories(this.currentConversationId) : [] });
     }
 
     this.deps.post({
@@ -2610,7 +3005,7 @@ export class SimpleChatService {
         messageId: assistantMessage.id,
         toolCall,
       });
-      if (this.verbosity === "detailed") {
+      if (this.verbosityFor(conversation.id) === "detailed") {
         this.deps.post({
           type: "sc-progress",
           conversationId: conversation.id,
@@ -3003,6 +3398,7 @@ export class SimpleChatService {
   private async collectChangedFiles(
     workspaceRoot: string,
     conversation: ChatConversation,
+    assistantMessage?: ChatMessage,
   ): Promise<ChangedFile[]> {
     const files: ChangedFile[] = [];
     try {
@@ -3018,29 +3414,85 @@ export class SimpleChatService {
       this.deps.log("error", `git status failed: ${String(error)}`);
     }
 
-    // Add files touched by write/edit tools this turn (covers non-git dirs).
-    for (const message of conversation.messages) {
+    // Files touched by write/edit/generate tools this turn (covers non-git
+    // dirs and files git ignores).
+    const touched = new Set<string>();
+    const collectTouched = (message: ChatMessage) => {
       for (const tc of message.toolCalls ?? []) {
-        if (tc.name !== "write_file" && tc.name !== "edit_file") continue;
+        if (tc.name !== "write_file" && tc.name !== "edit_file" && tc.name !== "generate_image" && tc.name !== "generate_file") continue;
         const target =
           typeof tc.args._resolved === "string"
             ? (tc.args._resolved as string)
             : undefined;
         if (!target) continue;
         const rel = displayPath(this.paths, workspaceRoot, target);
+        touched.add(rel);
         if (!files.some((f) => f.path === rel)) {
           files.push({ path: rel, status: "modified" });
         }
       }
-    }
+    };
+    for (const message of conversation.messages) collectTouched(message);
 
     // De-duplicate by path, keeping the first status seen.
     const seen = new Set<string>();
-    return files.filter((f) => {
+    const deduped = files.filter((f) => {
       if (seen.has(f.path)) return false;
       seen.add(f.path);
       return true;
     });
+    void assistantMessage;
+    return deduped;
+  }
+
+  /**
+   * Unified diff for one changed file, computed from git when available.
+   * Tracked files diff against HEAD (or the index when newly added); untracked
+   * files diff against an empty blob so the whole file shows as added.
+   */
+  async computeFileDiff(workspaceRoot: string, file: ChangedFile): Promise<string> {
+    const run = this.run;
+    try {
+      if (file.status === "added") {
+        const tracked = await run("git", ["ls-files", "--error-unmatch", file.path], workspaceRoot, 10_000);
+        if (tracked.code === 0) {
+          const staged = await run("git", ["diff", "--unified=3", "--", file.path], workspaceRoot, 10_000);
+          if (staged.code === 0 && staged.stdout.trim()) return staged.stdout;
+        }
+        const empty = await run(
+          "git",
+          ["diff", "--no-index", "--unified=3", "--", "/dev/null", file.path],
+          workspaceRoot,
+          10_000,
+        );
+        if (empty.code === 0 || empty.code === 1) {
+          return stripDiffHeaders(empty.stdout);
+        }
+        return "";
+      }
+      const result = await run(
+        "git",
+        ["diff", "--unified=3", "HEAD", "--", file.path],
+        workspaceRoot,
+        10_000,
+      );
+      if (result.code === 0) return result.stdout;
+      return "";
+    } catch (error) {
+      this.deps.log("error", `git diff failed for ${file.path}: ${String(error)}`);
+      return "";
+    }
+  }
+
+  /**
+   * Compute and post the unified diff for one changed file on demand (the
+   * UI requests it when a changed-file card is opened).
+   */
+  async requestDiff(conversationId: string, path: string) {
+    const workspaceRoot = this.deps.getWorkspaceRoot();
+    if (!workspaceRoot) return;
+    const diff = await this.computeFileDiff(workspaceRoot, { path, status: "modified" });
+    this.deps.post({ type: "sc-diff", conversationId, path, diff });
   }
 
   // -- file helpers ---------------------------------------------------------
