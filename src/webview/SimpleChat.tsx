@@ -860,6 +860,9 @@ function App() {
                       <Show when={entry.vision}>
                         <span class="simple-model-option__tag">vision</span>
                       </Show>
+                      <Show when={(entry.outputModalities ?? []).includes("image")}>
+                        <span class="simple-model-option__tag">image out</span>
+                      </Show>
                     </button>
                   )}
                 </For>
@@ -967,6 +970,29 @@ function App() {
                               </summary>
                               <div class="reasoning-content">{message.reasoning}</div>
                             </details>
+                          </Show>
+
+                          <Show when={(message.generatedImages?.length ?? 0) > 0}>
+                            <div class="message-images message-images--generated">
+                              <For each={message.generatedImages ?? []}>
+                                {(image) => (
+                                  <button
+                                    type="button"
+                                    class="message-image message-image--generated"
+                                    title={`${image.name}${image.size ? ` — ${(image.size / 1024).toFixed(0)} KB` : ""}`}
+                                    onClick={() => openFile(image.name)}
+                                  >
+                                    <img
+                                      class="message-image__thumb"
+                                      src={image.dataUrl}
+                                      alt={image.name}
+                                      loading="lazy"
+                                    />
+                                    <span class="message-image__caption">{image.name}</span>
+                                  </button>
+                                )}
+                              </For>
+                            </div>
                           </Show>
 
                           <For each={message.toolCalls ?? []}>

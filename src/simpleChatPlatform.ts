@@ -49,6 +49,10 @@ export interface FsHost {
   stat(target: string): Promise<{ isFile: boolean; size: number }>;
   readFile(target: string): Promise<string>;
   writeFile(target: string, content: string): Promise<void>;
+  /** Write raw bytes, creating parent directories as needed. */
+  writeBytes(target: string, bytes: Uint8Array): Promise<void>;
+  /** Read a file as raw bytes (for binary artifacts like generated PNGs). */
+  readBytes(target: string): Promise<Uint8Array>;
   /** Read at most `maxBytes`; reports how many bytes were left behind. */
   readSlice(target: string, maxBytes: number): Promise<{ text: string; truncatedBytes: number }>;
   readdir(target: string): Promise<Array<{ name: string; isDirectory: boolean }>>;
@@ -99,6 +103,8 @@ export interface SimpleChatPlatform {
 export interface FileBridge {
   readFile(target: string): Promise<string>;
   writeFile(target: string, content: string): Promise<void>;
+  writeBytes(target: string, bytes: Uint8Array): Promise<void>;
+  readBytes(target: string): Promise<Uint8Array>;
   readSlice(target: string, maxBytes: number): Promise<{ text: string; truncatedBytes: number }>;
   stat(target: string): Promise<{ isFile: boolean; size: number }>;
   readdir(target: string): Promise<Array<{ name: string; isDirectory: boolean }>>;

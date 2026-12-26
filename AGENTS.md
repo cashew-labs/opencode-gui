@@ -29,12 +29,23 @@ QuestionGate:
 - Router/model discovery via `GET /connections` on the daemon (:8004), falling
   back to `http://127.0.0.1:8000`.
 - An agent loop (max 12 iterations) runs `read_file`, `write_file`,
-  `edit_file`, `list_dir`, `search`, `shell`, and `plan`. Permissions are
-  per-workspace; `write_file`/`edit_file`/`shell` ask, the read-only tools
-  auto-allow. Paths outside the workspace are always denied.
+  `edit_file`, `list_dir`, `search`, `shell`, `plan`, and `generate_image`.
+  Permissions are per-workspace; `write_file`/`edit_file`/`shell`/
+  `generate_image` ask, the read-only tools auto-allow. Paths outside the
+  workspace are always denied.
 - Tool continuations must **not** reuse the prompt's messageId — the router
   dedupes on `x-request-id`, so a repeat is answered from cache and the loop
   never sees the tool results. Continuations use `<messageId>_t<n>`.
+- Image output: the served Qwen4 model answers text only, so pixels come from
+  two real paths. (1) When the model advertises `outputModalities` containing
+  `image`, chat completions send `modalities: ["image","text"]`; the Splash
+  router (`~/splash-router.js`, `SPLASH_IMAGE_INJECT`) injects an SVG
+  instruction, rasterizes the reply locally (`qlmanage`/`sips` on macOS, else
+  `rsvg-convert`/`inkscape`), and appends the PNG as OpenAI-style
+  `message.images`/`delta.images` data-URL blocks. (2) The `generate_image`
+  tool rasterizes the model's SVG into a workspace PNG, mirrors it into the
+  QuestionGate image store (`POST :8004/images`), and attaches it to the
+  assistant message. Both render inline via `message.generatedImages`.
 
 `SimpleChatService` is platform agnostic: all I/O goes through the injected
 `SimpleChatPlatform` (`src/simpleChatPlatform.ts`). The extension host supplies

@@ -136,6 +136,14 @@ export function createFsHost(): FsHost {
       await fs.promises.mkdir(path.dirname(target), { recursive: true });
       await fs.promises.writeFile(target, content, "utf8");
     },
+    async writeBytes(target, bytes) {
+      await fs.promises.mkdir(path.dirname(target), { recursive: true });
+      await fs.promises.writeFile(target, bytes);
+    },
+    async readBytes(target) {
+      const buffer = await fs.promises.readFile(target);
+      return new Uint8Array(buffer);
+    },
     async readSlice(target, maxBytes) {
       const stat = await fs.promises.stat(target);
       const handle = await fs.promises.open(target, "r");
@@ -165,7 +173,9 @@ export function createProcessHost(): ProcessHost {
       execFile(
         cmd,
         args,
-        { cwd, maxBuffer: 10 * 1024 * 1024, timeout: timeoutMs },
+        // 64 MB: binary-producing tools (the SVG rasterizers) can write more
+        // than the old 10 MB cap and would otherwise fail with ENOBUFS.
+        { cwd, maxBuffer: 64 * 1024 * 1024, timeout: timeoutMs },
         (error, stdout, stderr) => {
           const code =
             error && typeof (error as any).code === "number"

@@ -107,6 +107,37 @@ export function toolCallCompletion(call: {
   ];
 }
 
+/**
+ * A completion whose final chunk carries image output: the OpenAI-style
+ * `message.images` block list a router/engine uses when a request asks for
+ * image output.
+ */
+export function imageOutputCompletion(dataUrls: string[], ...textParts: string[]): string[] {
+  const chunks = [
+    sse({ choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }] }),
+  ];
+  for (const part of textParts) {
+    chunks.push(sse({ choices: [{ index: 0, delta: { content: part }, finish_reason: null }] }));
+  }
+  chunks.push(
+    sse({
+      choices: [
+        {
+          index: 0,
+          message: {
+            role: "assistant",
+            content: textParts.join(""),
+            images: dataUrls.map((url) => ({ type: "image_url", image_url: { url } })),
+          },
+          finish_reason: "stop",
+        },
+      ],
+    }),
+  );
+  chunks.push("data: [DONE]\n\n");
+  return chunks;
+}
+
 function readBody(req: http.IncomingMessage): Promise<string> {
   return new Promise((resolve) => {
     let body = "";
@@ -134,6 +165,7 @@ const MODELS_BODY = JSON.stringify({
       vision: true,
       context_length: 500000,
       input_modalities: ["text", "image"],
+      output_modalities: ["text", "image"],
     },
     {
       id: "kelvincht/Qwen4-35B-A3B-Unbound-oQ45-Splash",
@@ -281,6 +313,16 @@ async function startFakeServers(): Promise<FakeServer> {
           await fs.promises.writeFile(payload.target, payload.content, "utf8");
           result = {};
           break;
+        case "fs-write-bytes":
+          await fs.promises.mkdir(path.dirname(payload.target), { recursive: true });
+          await fs.promises.writeFile(payload.target, Buffer.from(payload.base64, "base64"));
+          result = {};
+          break;
+        case "fs-read-bytes": {
+          const buffer = await fs.promises.readFile(payload.target);
+          result = { text: buffer.toString("base64") };
+          break;
+        }
         case "fs-stat": {
           const stat = await fs.promises.stat(payload.target);
           result = { isFile: stat.isFile(), size: stat.size };
@@ -301,7 +343,7 @@ async function startFakeServers(): Promise<FakeServer> {
             execFile(
               payload.cmd,
               payload.args,
-              { cwd: payload.cwd, maxBuffer: 10 * 1024 * 1024, timeout: payload.timeoutMs },
+              { cwd: payload.cwd, maxBuffer: 64 * 1024 * 1024, timeout: payload.timeoutMs },
               (error, stdout, stderr) => {
                 const code =
                   error && typeof (error as any).code === "number"
@@ -317,6 +359,7 @@ async function startFakeServers(): Promise<FakeServer> {
         default:
           result = { ok: false, error: `unknown bridge type ${type}` };
       }
+      requests.push({ url: `bridge:${type}`, body: payload, headers: {} });
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ ok: true, ...result }));
     } catch (error) {
@@ -389,6 +432,8 @@ window.OPENCODE_FS = {
   "fs-read": (payload) => respond("fs-read", payload),
   "fs-read-slice": (payload) => respond("fs-read-slice", payload),
   "fs-write": (payload) => respond("fs-write", payload),
+  "fs-write-bytes": (payload) => respond("fs-write-bytes", payload),
+  "fs-read-bytes": (payload) => respond("fs-read-bytes", payload),
   "fs-stat": (payload) => respond("fs-stat", payload),
   "fs-readdir": (payload) => respond("fs-readdir", payload),
   run: (payload) => respond("run", payload),

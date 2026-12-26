@@ -68,6 +68,8 @@ export interface ChatMessage {
   /** Streaming reasoning text (rendered in a collapsible block). */
   reasoning?: string;
   images?: ChatImage[];
+  /** Images the assistant produced (the generate_image tool), newest last. */
+  generatedImages?: ChatImage[];
   toolCalls?: ToolCallRecord[];
   /** Set when the assistant message failed. */
   error?: string;
@@ -139,7 +141,15 @@ export interface PermissionRequest {
 }
 
 export interface ChatModelsSnapshot {
-  models: Array<{ id: string; vision?: boolean; contextLength?: number }>;
+  models: Array<{
+    id: string;
+    vision?: boolean;
+    contextLength?: number;
+    /** Modalities the model accepts as input, e.g. ["text","image"]. */
+    inputModalities?: string[];
+    /** Modalities the model produces as output, e.g. ["text","image"]. */
+    outputModalities?: string[];
+  }>;
   defaultModel: string | null;
   contextLimit?: number;
   maxOutputTokens?: number;
@@ -193,6 +203,11 @@ export type SimpleChatFsReply =
   | { type: "sc-fs-result"; id: string; ok: true; text?: string; truncatedBytes?: number; isFile?: boolean; size?: number; entries?: Array<{ name: string; isDirectory: boolean }>; code?: number; stderr?: string }
   | { type: "sc-fs-result"; id: string; ok: false; error: string };
 
+/** Webview -> host byte-payload requests (binary artifacts like PNGs). */
+export type SimpleChatFsBytesRequest =
+  | { type: "sc-fs-write-bytes"; id: string; target: string; base64: string }
+  | { type: "sc-fs-read-bytes"; id: string; target: string };
+
 /** Host -> webview messages. */
 export type SimpleChatHostMessage =
   | { type: "sc-init"; conversations: ChatConversation[]; currentConversationId: string | null; mode: ChatMode; agentId: string; model: string | null; models: ChatModelsSnapshot | null; permissions: PermissionRule[]; workspaceRoot: string | null; verbosity?: ChatVerbosity }
@@ -241,6 +256,8 @@ export type SimpleChatWebviewMessage =
   | { type: "sc-fs-read"; id: string; target: string }
   | { type: "sc-fs-read-slice"; id: string; target: string; maxBytes: number }
   | { type: "sc-fs-write"; id: string; target: string; content: string }
+  | { type: "sc-fs-write-bytes"; id: string; target: string; base64: string }
+  | { type: "sc-fs-read-bytes"; id: string; target: string }
   | { type: "sc-fs-stat"; id: string; target: string }
   | { type: "sc-fs-readdir"; id: string; target: string }
   | { type: "sc-run"; id: string; cmd: string; args: string[]; cwd: string; timeoutMs: number };
@@ -287,6 +304,7 @@ export const AGENT_TOOLS = [
   "list_dir",
   "search",
   "shell",
+  "generate_image",
 ] as const;
 
 /** Tools offered in plan mode (read-only plus the plan recorder). */
@@ -301,6 +319,9 @@ export const DEFAULT_PERMISSIONS: PermissionRule[] = [
   { tool: "write_file", pattern: "*", effect: "ask" },
   { tool: "edit_file", pattern: "*", effect: "ask" },
   { tool: "shell", pattern: "*", effect: "ask" },
+  // generate_image writes a PNG into the workspace and renders it inline, so
+  // it follows the write tools and asks before running.
+  { tool: "generate_image", pattern: "*", effect: "ask" },
 ];
 
 const SYSTEM_PROMPT_AGENT = `You are a coding assistant working inside the user's workspace.
@@ -379,6 +400,26 @@ export function parseChatCompletionChunk(payload: string): ChatCompletionChunkDe
     return null;
   }
   return result;
+}
+
+/**
+ * Extract image-output data URLs from one SSE payload. Covers both shapes:
+ * a full message object (`message.images`, used by non-streamed or final
+ * chunks) and a streaming delta (`delta.images`).
+ */
+export function extractChunkImages(payload: string): string[] {
+  const trimmed = payload.trim();
+  if (!trimmed || trimmed === "[DONE]") return [];
+  let parsed: any;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return [];
+  }
+  const choice = parsed?.choices?.[0];
+  const fromMessage = extractMessageImages(choice?.message);
+  if (fromMessage.length > 0) return fromMessage;
+  return extractMessageImages(choice?.delta);
 }
 
 /**
@@ -525,11 +566,87 @@ function stripInternalArgs(args: Record<string, unknown>): Record<string, unknow
   return rest;
 }
 
+/** Keep only string entries of an unknown list; undefined when empty/absent. */
+function stringArray(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const out = value.filter((entry): entry is string => typeof entry === "string");
+  return out.length > 0 ? out : undefined;
+}
+
 function attachmentContent(attachment: ChatImage): Record<string, unknown> {
   if (attachment.text !== undefined) {
     return { type: "text", text: `Attached file: ${attachment.name}\n\n${attachment.text}` };
   }
   return { type: "image_url", image_url: { url: attachment.dataUrl } };
+}
+
+/**
+ * Extract the image blocks of an OpenAI-style assistant message. The engine
+ * answers text, but a completion can still carry `message.images` (an array
+ * of `{ type: "image_url", image_url: { url } }` blocks) when the request
+ * asked for image output; this pulls their data URLs out so the service can
+ * attach them to the assistant message.
+ */
+export function extractMessageImages(message: unknown): string[] {
+  if (!message || typeof message !== "object") return [];
+  const images = (message as { images?: unknown }).images;
+  if (!Array.isArray(images)) return [];
+  const urls: string[] = [];
+  for (const block of images) {
+    const url =
+      block && typeof block === "object"
+        ? (block as { image_url?: { url?: unknown } }).image_url?.url
+        : undefined;
+    if (typeof url === "string" && url.length > 0) urls.push(url);
+  }
+  return urls;
+}
+
+/**
+ * Parse a base64 data URL into a ChatImage. Returns undefined for anything
+ * that is not a `data:<mime>;base64,<payload>` URL.
+ */
+export function chatImageFromDataUrl(
+  dataUrl: string,
+  options: { id: string; name: string },
+): ChatImage | undefined {
+  const match = /^data:([^;,]+);base64,(.*)$/s.exec(dataUrl);
+  if (!match) return undefined;
+  const mime = match[1];
+  if (!mime.startsWith("image/")) return undefined;
+  const payload = match[2];
+  const bytes = decodeBase64Bytes(payload);
+  return {
+    id: options.id,
+    name: options.name,
+    mime,
+    dataUrl,
+    size: bytes.length,
+  };
+}
+
+/**
+ * Decode a base64 string to bytes without reaching for Node's Buffer, so the
+ * service stays usable from the webview bundle.
+ */
+export function decodeBase64Bytes(payload: string): Uint8Array {
+  const clean = payload.replace(/[^A-Za-z0-9+/]/g, "");
+  const binary =
+    typeof atob === "function"
+      ? atob(clean)
+      : Buffer.from(clean, "base64").toString("binary");
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+/** Encode bytes as base64, in the browser or under Node. */
+export function encodeBase64Bytes(bytes: Uint8Array): string {
+  let binary = "";
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return typeof btoa === "function"
+    ? btoa(binary)
+    : Buffer.from(bytes).toString("base64");
 }
 
 function workspaceHash(paths: PathHost, hash: HashHost, directory: string): string {
@@ -1049,6 +1166,8 @@ export class SimpleChatService {
           id: String(m.id),
           vision: m.vision === true,
           contextLength: typeof m.context_length === "number" ? m.context_length : undefined,
+          inputModalities: stringArray(m.input_modalities),
+          outputModalities: stringArray(m.output_modalities) ?? capabilities?.outputModalities,
         })),
         defaultModel:
           (typeof capabilities?.model === "string" && capabilities.model) ||
@@ -1068,7 +1187,7 @@ export class SimpleChatService {
     }
   }
 
-  private async fetchCapabilities(routerUrl: string): Promise<{ model?: string; contextLimit?: number; maxOutputTokens?: number } | undefined> {
+  private async fetchCapabilities(routerUrl: string): Promise<{ model?: string; contextLimit?: number; maxOutputTokens?: number; outputModalities?: string[] } | undefined> {
     const res = await this.gateRequest("GET", "/connections", undefined, undefined, this.gateUrl);
     if (res.ok && res.body?.capabilities) {
       const caps = res.body.capabilities;
@@ -1076,6 +1195,7 @@ export class SimpleChatService {
         model: typeof caps.model === "string" ? caps.model : undefined,
         contextLimit: typeof caps.contextLimit === "number" ? caps.contextLimit : undefined,
         maxOutputTokens: typeof caps.maxOutputTokens === "number" ? caps.maxOutputTokens : undefined,
+        outputModalities: stringArray(caps.outputModalities),
       };
     }
     return undefined;
@@ -1440,6 +1560,16 @@ export class SimpleChatService {
     return Array.isArray(enabled) ? enabled : [];
   }
 
+  /**
+   * True when the served model advertises image output, so chat completions
+   * should request `modalities: ["image","text"]` and the router can answer
+   * with rasterized image blocks.
+   */
+  private modelWantsImageOutput(model: string): boolean {
+    const entry = this.models?.models.find((m) => m.id === model);
+    return (entry?.outputModalities ?? []).includes("image");
+  }
+
   private toolDefinitions(mode: ChatMode, mcpServers: string[] = []) {
     const definitions: Array<{
       type: "function";
@@ -1548,6 +1678,33 @@ export class SimpleChatService {
               },
             },
             required: ["items"],
+          },
+        },
+      },
+      {
+        type: "function",
+        function: {
+          name: "generate_image",
+          description:
+            "Render an actual PNG image in the workspace and show it inline in the chat. " +
+            "The local model cannot emit pixels, so describe the picture as SVG markup: " +
+            "the tool rasterizes it with the local `sips`/`qlmanage` stack and stores the PNG. " +
+            "Use it whenever the user asks to draw, sketch, render, or produce an image.",
+          parameters: {
+            type: "object",
+            properties: {
+              path: {
+                type: "string",
+                description: "Workspace-relative PNG path, e.g. images/sketch.png",
+              },
+              svg: {
+                type: "string",
+                description: "Complete SVG document (<svg …>…</svg>) describing the picture",
+              },
+              width: { type: "number", description: "PNG width in pixels; defaults to 512" },
+              height: { type: "number", description: "PNG height in pixels; defaults to 512" },
+            },
+            required: ["path", "svg"],
           },
         },
       },
@@ -1739,9 +1896,15 @@ export class SimpleChatService {
       tools,
       stream: true,
       message_id: messageId,
+      // Ask for image output: the Splash router injects an SVG instruction
+      // and rasterizes the reply into image blocks when the served model
+      // advertises image output (see fetchModels / outputModalities).
+      ...(this.modelWantsImageOutput(model) ? { modalities: ["image", "text"] } : {}),
     });
 
     const toolCalls: ToolCallRecord[] = [];
+    /** Images carried by this completion's image-output blocks. */
+    const assistantGeneratedImages: ChatImage[] = [];
     /** Accumulated tool-call arguments keyed by stream index. */
     const toolBuffers = new Map<number, { id?: string; name?: string; args: string }>();
     let finishReason: string | undefined;
@@ -1823,6 +1986,24 @@ export class SimpleChatService {
           const delta = parseChatCompletionChunk(payload);
           if (!delta) continue;
           applyDelta(delta);
+          // A completion can carry image output blocks (message.images on a
+          // non-streamed chunk, or delta.images while streaming); attach them
+          // to the assistant message so the webview renders the picture.
+          for (const url of extractChunkImages(payload)) {
+            const image = chatImageFromDataUrl(url, {
+              id: `${assistantMessage.id}_img_${assistantGeneratedImages.length}`,
+              name: `generated-${assistantGeneratedImages.length + 1}.png`,
+            });
+            if (!image) continue;
+            assistantGeneratedImages.push(image);
+            assistantMessage.generatedImages = [...assistantGeneratedImages];
+            this.deps.post({
+              type: "sc-message",
+              conversationId: stream.conversationId,
+              message: { ...assistantMessage, generatedImages: [...assistantGeneratedImages] },
+            });
+            this.maybeMirrorEvent(messageId, "image_delta");
+          }
         }
       },
     );
@@ -1946,6 +2127,8 @@ export class SimpleChatService {
         return `run ${str("command")}`;
       case "plan":
         return "update plan";
+      case "generate_image":
+        return `draw ${str("path")}`;
       default:
         return name;
     }
@@ -1958,6 +2141,7 @@ export class SimpleChatService {
     if (tool === "search") return String(args.pattern ?? "");
     if (tool === "list_dir") return String(args.path ?? ".");
     if (tool === "plan") return "*";
+    if (tool === "generate_image") return String(args.path ?? "");
     return String(args.path ?? "");
   }
 
@@ -2253,6 +2437,8 @@ export class SimpleChatService {
         }
         return `Recorded ${items.length} plan steps.`;
       }
+      case "generate_image":
+        return this.executeGenerateImage(toolCall, workspaceRoot);
       case "mcp_call": {
         const server = String(args.server ?? "");
         const tool = String(args.tool ?? "");
@@ -2269,6 +2455,138 @@ export class SimpleChatService {
       default:
         throw new Error(`Unknown tool: ${toolCall.name}`);
     }
+  }
+
+  /**
+   * Rasterize the tool's SVG into a real PNG inside the workspace and attach
+   * it to the assistant message so the webview renders it inline.
+   *
+   * The served model answers text only, so pixels come from the local
+   * rasterization stack instead of the engine: `qlmanage` on macOS (Quick
+   * Look renders SVG natively), otherwise `rsvg-convert` or `inkscape`. The
+   * PNG is written under the workspace, mirrored into the QuestionGate image
+   * store, and returned as a data URL on the assistant message.
+   */
+  private async executeGenerateImage(
+    toolCall: ToolCallRecord,
+    workspaceRoot: string,
+  ): Promise<string> {
+    const args = toolCall.args;
+    const target =
+      (typeof args._resolved === "string" ? args._resolved : undefined) ??
+      resolveWorkspacePath(this.paths, workspaceRoot, String(args.path ?? ""));
+    if (!target) throw new Error(`Path outside workspace: ${String(args.path)}`);
+    if (!target.toLowerCase().endsWith(".png")) throw new Error("generate_image writes .png files");
+    const svg = String(args.svg ?? "").trim();
+    if (!svg.includes("<svg")) throw new Error("generate_image requires complete SVG markup");
+    const width = Math.max(16, Math.min(4096, Math.round(Number(args.width) || 512)));
+    const height = Math.max(16, Math.min(4096, Math.round(Number(args.height) || 512)));
+
+    const svgPath = target.replace(/\.png$/i, ".svg");
+    await this.fs.writeFile(svgPath, svg);
+
+    const pngBytes = await this.rasterizeSvg(svgPath, width, height);
+    await this.fs.writeBytes(target, pngBytes);
+
+    const dataUrl = `data:image/png;base64,${encodeBase64Bytes(pngBytes)}`;
+    const image: ChatImage = {
+      id: `${toolCall.id}_img`,
+      name: displayPath(this.paths, workspaceRoot, target),
+      mime: "image/png",
+      dataUrl,
+      size: pngBytes.length,
+    };
+
+    // Attach to the assistant message that carries this tool call so the
+    // webview renders the picture under the answer.
+    const conversation = this.conversations.find(
+      (c) => c.messages.some((m) => m.toolCalls?.some((tc) => tc.id === toolCall.id)),
+    );
+    if (conversation) {
+      for (const message of conversation.messages) {
+        if (!message.toolCalls?.some((tc) => tc.id === toolCall.id)) continue;
+        message.generatedImages = [...(message.generatedImages ?? []), image];
+        this.deps.post({
+          type: "sc-message",
+          conversationId: conversation.id,
+          message: { ...message, generatedImages: [...message.generatedImages] },
+        });
+        break;
+      }
+    }
+
+    // Mirror into the QuestionGate image store so the cache and other
+    // windows can resolve the same bytes (best effort; the daemon may be down).
+    void this.gateRequest(
+      "POST",
+      "/images",
+      {
+        id: image.id,
+        name: image.name,
+        mime: image.mime,
+        url: dataUrl,
+        size: image.size,
+        origin: "incoming",
+        messageId: toolCall.id,
+      },
+      5000,
+      this.gateUrl,
+    ).catch(() => undefined);
+
+    return `Drew ${displayPath(this.paths, workspaceRoot, target)} (${pngBytes.length} bytes, ${width}x${height})`;
+  }
+
+  /**
+   * Rasterize an SVG file to PNG bytes with the local toolchain. Tries the
+   * platform's native renderers in order and returns the first PNG that
+   * comes back.
+   */
+  private async rasterizeSvg(svgPath: string, width: number, height: number): Promise<Uint8Array> {
+    const attempts: Array<{ cmd: string; args: string[]; produced: string }> = [];
+    if (this.paths.platform === "darwin") {
+      // Quick Look renders SVG through WebKit and writes <source>.svg.png.
+      attempts.push({
+        cmd: "qlmanage",
+        args: ["-t", "-s", `${width}x${height}`, "-o", this.paths.dirname(svgPath), svgPath],
+        produced: `${svgPath}.png`,
+      });
+      // sips converts SVG through CoreGraphics on recent macOS.
+      attempts.push({
+        cmd: "sips",
+        args: ["-s", "format", "png", svgPath, "--out", `${svgPath}.png`],
+        produced: `${svgPath}.png`,
+      });
+    }
+    attempts.push({
+      cmd: "rsvg-convert",
+      args: ["-w", String(width), "-h", String(height), "-o", `${svgPath}.png`, svgPath],
+      produced: `${svgPath}.png`,
+    });
+    attempts.push({
+      cmd: "inkscape",
+      args: ["--export-type=png", `--export-filename=${svgPath}.png`, "-w", String(width), svgPath],
+      produced: `${svgPath}.png`,
+    });
+
+    let lastError = "no rasterizer attempted";
+    for (const attempt of attempts) {
+      const result = await this.run(attempt.cmd, attempt.args, this.paths.dirname(svgPath), 30_000);
+      if (result.code !== 0) {
+        lastError = `${attempt.cmd}: ${truncateOutput(result.stderr || result.stdout, 400)}`;
+        continue;
+      }
+      try {
+        const stat = await this.fs.stat(attempt.produced);
+        if (stat.isFile && stat.size > 0) {
+          const bytes = await this.fs.readBytes(attempt.produced);
+          if (bytes && bytes.length > 0) return bytes;
+        }
+      } catch {
+        /* renderer exited 0 but wrote nothing usable; try the next one */
+      }
+      lastError = `${attempt.cmd} produced no PNG`;
+    }
+    throw new Error(`No SVG rasterizer available (${lastError})`);
   }
 
   private ripgrepAvailable: boolean | null = null;

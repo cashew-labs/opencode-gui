@@ -269,6 +269,19 @@ export class SimpleChatViewProvider implements vscode.WebviewViewProvider {
           return {};
         });
         break;
+      case "sc-fs-write-bytes":
+        this._postFs(msg.id, async () => {
+          await fs.promises.mkdir(path.dirname(msg.target), { recursive: true });
+          await fs.promises.writeFile(msg.target, Buffer.from(msg.base64, "base64"));
+          return {};
+        });
+        break;
+      case "sc-fs-read-bytes":
+        this._postFs(msg.id, async () => {
+          const buffer = await fs.promises.readFile(msg.target);
+          return { text: buffer.toString("base64") };
+        });
+        break;
       case "sc-fs-stat":
         this._postFs(msg.id, async () => {
           const stat = await fs.promises.stat(msg.target);
@@ -292,7 +305,7 @@ export class SimpleChatViewProvider implements vscode.WebviewViewProvider {
             execFile(
               msg.cmd,
               msg.args,
-              { cwd: msg.cwd, maxBuffer: 10 * 1024 * 1024, timeout: msg.timeoutMs },
+              { cwd: msg.cwd, maxBuffer: 64 * 1024 * 1024, timeout: msg.timeoutMs },
               (error, stdout, stderr) => {
                 const code =
                   error && typeof (error as any).code === "number"

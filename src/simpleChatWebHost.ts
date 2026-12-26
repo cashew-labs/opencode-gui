@@ -108,6 +108,8 @@ export function createWebFsHost(): FsHost {
     stat: () => unavailable("File access"),
     readFile: () => unavailable("File reads"),
     writeFile: () => unavailable("File writes"),
+    writeBytes: () => unavailable("File writes"),
+    readBytes: () => unavailable("File reads"),
     readSlice: () => unavailable("File reads"),
     readdir: () => unavailable("Directory listing"),
   };

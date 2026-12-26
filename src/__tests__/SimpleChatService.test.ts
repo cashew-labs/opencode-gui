@@ -9,6 +9,11 @@ import {
   applyNumstat,
   truncateOutput,
   compressImageDataUrl,
+  extractChunkImages,
+  extractMessageImages,
+  chatImageFromDataUrl,
+  decodeBase64Bytes,
+  encodeBase64Bytes,
   DEFAULT_PERMISSIONS,
   type PermissionRule,
 } from "../SimpleChatService";
@@ -320,5 +325,57 @@ describe("compressImageDataUrl", () => {
   it("returns undefined for malformed or empty data URLs", () => {
     expect(compressImageDataUrl("not a data url")).toBeUndefined();
     expect(compressImageDataUrl("data:text/plain;base64,")).toBeUndefined();
+  });
+});
+
+describe("image output extraction", () => {
+  const pngDataUrl =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+  it("extracts image blocks from a full message object", () => {
+    const message = {
+      role: "assistant",
+      content: "done",
+      images: [{ type: "image_url", image_url: { url: pngDataUrl } }],
+    };
+    expect(extractMessageImages(message)).toEqual([pngDataUrl]);
+  });
+
+  it("returns an empty list when the message carries no images", () => {
+    expect(extractMessageImages({ role: "assistant", content: "text" })).toEqual([]);
+    expect(extractMessageImages(null)).toEqual([]);
+    expect(extractMessageImages({ images: "not an array" })).toEqual([]);
+  });
+
+  it("extractChunkImages reads message.images and delta.images alike", () => {
+    const block = { type: "image_url", image_url: { url: pngDataUrl } };
+    const fromMessage = JSON.stringify({
+      choices: [{ index: 0, message: { role: "assistant", images: [block] }, finish_reason: "stop" }],
+    });
+    const fromDelta = JSON.stringify({
+      choices: [{ index: 0, delta: { images: [block] }, finish_reason: null }],
+    });
+    expect(extractChunkImages(fromMessage)).toEqual([pngDataUrl]);
+    expect(extractChunkImages(fromDelta)).toEqual([pngDataUrl]);
+    expect(extractChunkImages("[DONE]")).toEqual([]);
+    expect(extractChunkImages("{not json")).toEqual([]);
+  });
+
+  it("chatImageFromDataUrl builds a ChatImage with the decoded size", () => {
+    const image = chatImageFromDataUrl(pngDataUrl, { id: "img_1", name: "gen.png" });
+    expect(image).toBeDefined();
+    expect(image?.mime).toBe("image/png");
+    expect(image?.id).toBe("img_1");
+    expect(image?.name).toBe("gen.png");
+    // 1x1 PNG is 70 bytes.
+    expect(image?.size).toBe(70);
+    expect(chatImageFromDataUrl("data:text/plain;base64,aGk=", { id: "x", name: "x" })).toBeUndefined();
+    expect(chatImageFromDataUrl("https://example.com/a.png", { id: "x", name: "x" })).toBeUndefined();
+  });
+
+  it("base64 helpers round-trip bytes", () => {
+    const bytes = new Uint8Array([0, 1, 127, 128, 255, 42]);
+    const encoded = encodeBase64Bytes(bytes);
+    expect(Array.from(decodeBase64Bytes(encoded))).toEqual(Array.from(bytes));
   });
 });

@@ -15,6 +15,8 @@
 import { vscode, hasVscodeApi } from "./utils/vscode";
 import {
   SimpleChatService,
+  encodeBase64Bytes,
+  decodeBase64Bytes,
   type SimpleChatHostMessage,
   type SimpleChatWebviewMessage,
   type SimpleChatFsReply,
@@ -99,6 +101,18 @@ function createBridge(): FileBridge | undefined {
     writeFile: async (target, content) => {
       const reply = await call("sc-fs-write", { target, content });
       if (!reply.ok) throw new Error(reply.error);
+    },
+    writeBytes: async (target, bytes) => {
+      const reply = await call("sc-fs-write-bytes", {
+        target,
+        base64: encodeBase64Bytes(bytes),
+      });
+      if (!reply.ok) throw new Error(reply.error);
+    },
+    readBytes: async (target) => {
+      const reply = await call("sc-fs-read-bytes", { target });
+      if (!reply.ok) throw new Error(reply.error);
+      return decodeBase64Bytes(reply.text ?? "");
     },
     readSlice: async (target, maxBytes) => {
       const reply = await call("sc-fs-read-slice", { target, maxBytes });

@@ -1903,6 +1903,12 @@ body.vscode-high-contrast {
   opacity: 0.9;
 }
 
+/* Generated images (the generate_image tool / image-output completions) get
+   a slightly brighter frame so they read as assistant output. */
+.message-image--generated {
+  border-color: color-mix(in srgb, var(--vscode-button-background, #0e639c) 45%, transparent);
+}
+
 /* Child-session banner: shown when the current session is a child/worker so
    the user sees what it is working on and can jump to the parent. */
 .child-session-banner {

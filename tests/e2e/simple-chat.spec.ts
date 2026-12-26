@@ -5,6 +5,7 @@ import {
   expect,
   textCompletion,
   toolCallCompletion,
+  imageOutputCompletion,
 } from "./simple-fixtures";
 
 /**
@@ -181,6 +182,11 @@ test.describe("SimpleChat tab", () => {
     const options = page.locator(".simple-model-option");
     await expect(options).toHaveCount(2, { timeout: 15000 });
     await expect(options.first()).toContainText("local/qwen-4-35b-a3b-splash");
+    // The fixture model advertises image input and image output, so the
+    // picker shows both capability tags on the first entry only.
+    await expect(options.first()).toContainText("vision");
+    await expect(options.first()).toContainText("image out");
+    await expect(options.nth(1)).not.toContainText("image out");
 
     await options.nth(1).click();
     await expect(page.getByRole("button", { name: "Choose model" })).toContainText(
@@ -206,6 +212,7 @@ test.describe("SimpleChat tab", () => {
     const toolNames = completions[0].tools.map((t: any) => t.function.name).sort();
     expect(toolNames).toEqual([
       "edit_file",
+      "generate_image",
       "list_dir",
       "read_file",
       "search",
@@ -523,5 +530,86 @@ test.describe("SimpleChat lite features", () => {
     await page.getByRole("button", { name: "Prompt verbosity" }).click();
     await page.locator(".simple-model-option", { hasText: "Detailed" }).click();
     await expect(page.locator(".simple-verbosity-picker .simple-model-button")).toContainText("detailed");
+  });
+});
+
+test.describe("SimpleChat image output", () => {
+  // 1x1 red pixel PNG, used as the fake engine's image-output payload.
+  const PNG_DATA_URL =
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+  test("renders an image carried by the completion's image-output blocks", async ({
+    openSimpleChat,
+    fakeServers,
+  }) => {
+    const messageId = "msg_image_out";
+    const page = await openSimpleChat({
+      completionChunks: imageOutputCompletion([PNG_DATA_URL], "Here is your picture."),
+    });
+
+    await send(page, "draw me a picture", messageId);
+
+    const assistantCard = page.locator('[role="article"][aria-label="assistant message"]');
+    await expect(assistantCard).toContainText("Here is your picture.", { timeout: 15000 });
+    // The image block renders inline on the assistant message.
+    const image = assistantCard.locator(".message-image--generated img");
+    await expect(image).toBeVisible();
+    await expect(image).toHaveAttribute("src", PNG_DATA_URL);
+    await expect(assistantCard.locator(".message-image__caption")).toContainText("generated-1.png");
+
+    // The fixture model advertises image output, so the request asks for it.
+    const completions = fakeServers.completions();
+    expect(completions[0].modalities).toEqual(["image", "text"]);
+  });
+
+  test("generate_image tool rasterizes SVG to a real PNG and renders it", async ({
+    openSimpleChat,
+    fakeServers,
+    workspaceRoot,
+  }) => {
+    const messageId = "msg_gen_img";
+    const svg =
+      '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="red"/></svg>';
+    const page = await openSimpleChat({
+      scriptsByMessageId: {
+        [messageId]: [
+          toolCallCompletion({
+            id: "call_draw_1",
+            name: "generate_image",
+            args: { path: "drawings/red.svg.png", svg, width: 64, height: 64 },
+          }),
+        ],
+      },
+      completionChunks: textCompletion("Done drawing."),
+    });
+
+    await send(page, "draw a red square", messageId);
+
+    // generate_image asks for permission like the other write tools.
+    const card = page.locator(".tool-call").first();
+    await expect(card).toContainText("draw drawings/red.svg.png", { timeout: 15000 });
+    await card.getByRole("button", { name: "Allow once" }).click();
+
+    // The tool wrote a real PNG into the workspace (rasterized from the SVG).
+    await expect
+      .poll(() => fs.existsSync(path.join(workspaceRoot, "drawings", "red.svg.png")), {
+        timeout: 20000,
+      })
+      .toBe(true);
+    const png = await fs.promises.readFile(path.join(workspaceRoot, "drawings", "red.svg.png"));
+    // PNG magic bytes: the file is actual pixels, not the SVG source.
+    expect(png.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))).toBe(true);
+
+    // The follow-up completion saw the tool result naming the PNG.
+    const completions = await waitForCompletions(fakeServers, messageId, 2);
+    const toolMessage = completions[1].messages.find((m: any) => m.role === "tool");
+    expect(toolMessage.content).toContain("Drew drawings/red.svg.png");
+
+    // The picture renders inline on the assistant message.
+    const assistantCard = page.locator('[role="article"][aria-label="assistant message"]');
+    await expect(assistantCard.locator(".message-image--generated img")).toBeVisible({
+      timeout: 15000,
+    });
+    await expect(assistantCard).toContainText("Done drawing.");
   });
 });
