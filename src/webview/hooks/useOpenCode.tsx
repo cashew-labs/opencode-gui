@@ -75,7 +75,7 @@ export interface InitData {
   defaultAgent?: string;
 }
 
-function createOpenCode() {
+export function createOpenCode() {
   const [client, setClient] = createSignal<OpencodeClient | null>(null);
   const [isReady, setIsReady] = createSignal(false);
   const [workspaceRoot, setWorkspaceRoot] = createSignal<string | undefined>(undefined);
@@ -209,6 +209,17 @@ function createOpenCode() {
 
     const baseUrl = serverUrl();
     if (!baseUrl) throw new Error("Not connected");
+    if (agent) {
+      const switchResponse = await authedFetch(`${baseUrl}/session/${sessionId}/agent`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ agent }),
+      });
+      if (!switchResponse.ok) {
+        const detail = await switchResponse.text();
+        throw new Error(`Failed to switch agent to ${agent}: HTTP ${switchResponse.status}${detail ? `: ${detail.slice(0, 200)}` : ""}`);
+      }
+    }
     const url = `${baseUrl}/session/${sessionId}/prompt`;
 
     // Split legacy SDK-style extraParts (text/file/agent/subtask) into the
@@ -498,17 +509,18 @@ function createOpenCode() {
       return client()?.session.list(dir ? { directory: dir } : undefined);
     },
     getSession: (id: string) => client()?.session.get({ sessionID: id }),
-    createSession: async () => {
+    createSession: async (agent?: string | null) => {
       const dir = workspaceRoot();
-      // The v2 server rejects a bodyless POST /session with 400 "Expected
-      // object", so post an explicit JSON object body and unwrap the
-      // `{ data, cursor }` envelope the SDK would otherwise provide.
+      // The v2 server takes the workspace location and agent in the body.
       const res = await authedFetch(
-        `${serverUrl() ?? ""}/session${dir ? `?directory=${encodeURIComponent(dir)}` : ""}`,
+        `${serverUrl() ?? ""}/session`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: "{}",
+          body: JSON.stringify({
+            ...(agent ? { agent } : {}),
+            ...(dir ? { location: { directory: dir } } : {}),
+          }),
         },
       );
       const text = await res.text();

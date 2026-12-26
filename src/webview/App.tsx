@@ -1001,11 +1001,12 @@ function App() {
     let sessionId = sync.currentSessionId();
     if (!sessionId) {
       try {
-        const res = await createSession();
+        const res = await createSession(agent);
         const newSession = unwrapSession(res?.data);
         if (!newSession?.id) {
-          logger.error("[App] createSession returned no id", { res: String(res?.data) });
-          sync.setSessionError(sessionKey(), "Failed to create session on the OpenCode server.");
+          const errorMessage = res.error ? getSdkErrorMessage(res.error) : "Server returned no session ID";
+          logger.error("[App] Failed to create session", { error: errorMessage });
+          sync.setSessionError(sessionKey(), `Failed to create session: ${errorMessage}`);
           return;
         }
         sessionId = newSession.id;
@@ -1277,9 +1278,14 @@ function App() {
   const handleNewSession = async () => {
     if (!sync.isReady()) return;
     try {
-      const res = await createSession();
+      const res = await createSession(resolveAgentId(defaultAgent()));
       const newSession = unwrapSession(res?.data);
-      if (!newSession?.id) return;
+      if (!newSession?.id) {
+        const errorMessage = res.error ? getSdkErrorMessage(res.error) : "Server returned no session ID";
+        logger.error("[App] Failed to create session", { error: errorMessage });
+        sync.setSessionError(sessionKey(), `Failed to create session: ${errorMessage}`);
+        return;
+      }
 
       // Clear local UI state
       setMessageQueue([]);
@@ -1291,7 +1297,8 @@ function App() {
       sync.setCurrentSessionId(newSession.id);
       await sync.bootstrap();
     } catch (err) {
-      console.error("[App] Failed to create session:", err);
+      logger.error("[App] Failed to create session:", err);
+      sync.setSessionError(sessionKey(), `Failed to create session: ${(err as Error).message}`);
     }
   };
 

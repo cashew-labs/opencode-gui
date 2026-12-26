@@ -28,7 +28,7 @@ window.addEventListener("message", (event) => {
 
   // Build a synthetic Response object for the SDK
   const responseHeaders = new Headers(headers ?? {});
-  const response = new Response(bodyText, {
+  const response = new Response([204, 205, 304].includes(status) ? null : bodyText, {
     status,
     statusText,
     headers: responseHeaders,
