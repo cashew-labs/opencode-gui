@@ -16,6 +16,7 @@ import {
   createHashHost,
   createPathHost,
 } from "./simpleChatHost";
+import { callMcpTool, listMcpServers, resolveMcpDefinition } from "./simpleChatMcp";
 
 /**
  * Webview host for the lean Copilot-style chat tab (opencode.chatView).
@@ -31,16 +32,32 @@ import {
  */
 export class SimpleChatViewProvider implements vscode.WebviewViewProvider {
   public static readonly viewType = "opencode.chatView";
+  /**
+   * The streamlined activity view: identical UI, but the service runs with
+   * the "lite" timeout profile so QuestionGate calls fail fast and partial
+   * responses surface sooner.
+   */
+  public static readonly liteViewType = "opencode.liteView";
 
   private view?: vscode.WebviewView;
+  /**
+   * The OpenCode-Light viewer panel. One reusable panel per provider: re-open
+   * reveals the existing one instead of stacking tabs, mirroring QuestionGate's
+   * Webviews.openPanel behavior.
+   */
+  private panel?: vscode.WebviewPanel;
+  private panelGone = false;
   private service: SimpleChatService;
 
   constructor(
     private readonly _extensionUri: vscode.Uri,
     private readonly _globalState: vscode.Memento,
+    viewType: string = SimpleChatViewProvider.viewType,
+    private readonly _globalStoragePath?: string,
   ) {
     this.service = new SimpleChatService({
       globalState: this._globalState,
+      timeoutProfile: viewType === SimpleChatViewProvider.liteViewType ? "lite" : "standard",
       getWorkspaceRoot: () =>
         vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
       log: (level, message) => {
@@ -51,6 +68,13 @@ export class SimpleChatViewProvider implements vscode.WebviewViewProvider {
       post: (message) => this._post(message),
       openFile: (target, startLine, endLine) => this._openFile(target, startLine, endLine),
       searchFiles: (query) => this._searchFiles(query),
+      appendLog: (conversationId, line) => this._appendLog(conversationId, line),
+      listMcpServers: async () => listMcpServers(),
+      callMcp: async (server, tool, args) => {
+        const definition = await resolveMcpDefinition(server);
+        if (!definition) throw new Error(`Unknown MCP server: ${server}`);
+        return callMcpTool(definition, tool, args);
+      },
       platform: {
         http: createHttpClient(),
         fs: createFsHost(),
@@ -68,23 +92,7 @@ export class SimpleChatViewProvider implements vscode.WebviewViewProvider {
   ) {
     const logger = getLogger();
     this.view = webviewView;
-
-    webviewView.webview.options = {
-      enableScripts: true,
-      localResourceRoots: [vscode.Uri.joinPath(this._extensionUri, "out")],
-    };
-    webviewView.webview.html = this._getHtmlForWebview(webviewView.webview);
-
-    webviewView.webview.onDidReceiveMessage(async (data: unknown) => {
-      if (typeof data !== "object" || data === null) return;
-      const msg = data as SimpleChatWebviewMessage & Record<string, unknown>;
-      try {
-        await this._handleMessage(msg);
-      } catch (error) {
-        logger.error("[SimpleChat] Message handler failed", { type: msg.type, error });
-        this._post({ type: "sc-error", message: String((error as Error)?.message ?? error) });
-      }
-    });
+    this._wire(webviewView.webview);
 
     // Prime the model list in the background.
     void this.service.refreshModels();
@@ -92,7 +100,74 @@ export class SimpleChatViewProvider implements vscode.WebviewViewProvider {
     logger.info("[SimpleChat] Webview resolved");
   }
 
+  /**
+   * Open (or reveal) the OpenCode-Light viewer panel. The panel shares the
+   * provider's service, so it shows the same live conversation as the sidebar
+   * view. Returns the panel for callers that want to focus it.
+   */
+  openPanel(reveal: boolean): vscode.WebviewPanel | undefined {
+    if (this.panel && !this.panelGone) {
+      if (reveal) this.panel.reveal(undefined, true);
+      return this.panel;
+    }
+    this.panelGone = false;
+    const panel = vscode.window.createWebviewPanel(
+      "opencode.litePanel",
+      "OpenCode-Light",
+      vscode.window.activeTextEditor?.viewColumn ?? vscode.ViewColumn.Beside,
+      { enableScripts: true, retainContextWhenHidden: true },
+    );
+    panel.webview.options = {
+      enableScripts: true,
+      localResourceRoots: [vscode.Uri.joinPath(this._extensionUri, "out")],
+    };
+    panel.webview.html = this._getHtmlForWebview(panel.webview);
+    panel.webview.onDidReceiveMessage(async (data: unknown) => {
+      if (typeof data !== "object" || data === null) return;
+      const msg = data as SimpleChatWebviewMessage & Record<string, unknown>;
+      try {
+        await this._handleMessage(msg);
+      } catch (error) {
+        getLogger().error("[SimpleChat] Panel message handler failed", { type: msg.type, error });
+        this._post({ type: "sc-error", message: String((error as Error)?.message ?? error) });
+      }
+    });
+    panel.onDidDispose(() => {
+      if (this.panel === panel) {
+        this.panel = undefined;
+        this.panelGone = true;
+      }
+    });
+    this.panel = panel;
+    void this.service.refreshModels();
+    if (reveal) panel.reveal(undefined, true);
+    return panel;
+  }
+
+  /** Apply webview options, HTML, and message wiring to a webview surface. */
+  private _wire(webview: vscode.Webview) {
+    webview.options = {
+      enableScripts: true,
+      localResourceRoots: [vscode.Uri.joinPath(this._extensionUri, "out")],
+    };
+    webview.html = this._getHtmlForWebview(webview);
+
+    webview.onDidReceiveMessage(async (data: unknown) => {
+      if (typeof data !== "object" || data === null) return;
+      const msg = data as SimpleChatWebviewMessage & Record<string, unknown>;
+      try {
+        await this._handleMessage(msg);
+      } catch (error) {
+        getLogger().error("[SimpleChat] Message handler failed", { type: msg.type, error });
+        this._post({ type: "sc-error", message: String((error as Error)?.message ?? error) });
+      }
+    });
+  }
+
   private async _handleMessage(msg: SimpleChatWebviewMessage) {
+    // Log every webview message so a silent UI (no response after submit)
+    // can be traced from the extension host log.
+    getLogger().info("[SimpleChat] webview message", { type: msg.type });
     switch (msg.type) {
       case "ready":
         this._post({
@@ -100,13 +175,22 @@ export class SimpleChatViewProvider implements vscode.WebviewViewProvider {
           conversations: this.service.getConversations(),
           currentConversationId: this.service.getCurrentConversationId(),
           mode: this.service.getMode(),
+          agentId: this.service.getAgentId(),
           model: this.service.getModel(),
           models: null,
           permissions: this.service.getPermissions(),
           workspaceRoot: vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? null,
+          verbosity: this.service.getVerbosity(),
         });
         break;
       case "sc-prompt":
+        if (msg.steer) {
+          const steered = this.service.steer(msg.conversationId, msg.messageId, msg.text, msg.images);
+          if (!steered) {
+            await this.service.handlePrompt(msg.conversationId, msg.messageId, msg.text, msg.images);
+          }
+          break;
+        }
         await this.service.handlePrompt(msg.conversationId, msg.messageId, msg.text, msg.images);
         break;
       case "sc-new":
@@ -132,6 +216,30 @@ export class SimpleChatViewProvider implements vscode.WebviewViewProvider {
         break;
       case "sc-mode":
         this.service.setMode(msg.mode as ChatMode);
+        break;
+      case "sc-agent":
+        this.service.setAgent(msg.agentId);
+        break;
+      case "sc-verbosity":
+        this.service.setVerbosity(msg.verbosity);
+        break;
+      case "sc-attachment-action":
+        this.service.attachmentAction(
+          msg.conversationId,
+          msg.messageId,
+          msg.imageId,
+          msg.action,
+        );
+        break;
+      case "sc-gear-set":
+        await this.service.setGear(msg.scope, {
+          logging: msg.logging,
+          mcpServers: msg.mcpServers,
+          agentIds: msg.agentIds,
+        });
+        break;
+      case "sc-gear-open":
+        await this.service.pushGear(msg.scope);
         break;
       case "sc-open-file":
         await this.service.openFile(msg.path, msg.startLine, msg.endLine);
@@ -231,9 +339,20 @@ export class SimpleChatViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
+  /** Append one JSONL line to a conversation's log file. */
+  private async _appendLog(conversationId: string, line: string): Promise<void> {
+    const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const directory = root
+      ? path.join(root, ".opencode-lite", "logs")
+      : path.join(this._globalStoragePath ?? ".", "opencode-lite", "logs");
+    await fs.promises.mkdir(directory, { recursive: true });
+    const safe = conversationId.replace(/[^a-zA-Z0-9_.-]/g, "_");
+    await fs.promises.appendFile(path.join(directory, `${safe}.jsonl`), line, "utf8");
+  }
+
   private _post(message: SimpleChatHostMessage) {
-    if (!this.view) return;
-    this.view.webview.postMessage(message);
+    if (this.view) this.view.webview.postMessage(message);
+    if (this.panel && !this.panelGone) this.panel.webview.postMessage(message);
   }
 
   private async _openFile(target: string, startLine?: number, endLine?: number) {
@@ -292,12 +411,12 @@ export class SimpleChatViewProvider implements vscode.WebviewViewProvider {
       <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}'; connect-src http://127.0.0.1:* ws://127.0.0.1:* http://localhost:* ws://localhost:* ${webview.cspSource};">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src ${webview.cspSource} data:; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}'; connect-src http://127.0.0.1:* ws://127.0.0.1:* http://localhost:* ws://localhost:* ${webview.cspSource};">
         <link href="${styleUri}" rel="stylesheet">
         <title>OpenCode</title>
       </head>
       <body>
-        <div id="root"></div>
+        <div id="root" data-chat="lite"></div>
         <script type="module" nonce="${nonce}" src="${scriptUri}"></script>
       </body>
       </html>`;

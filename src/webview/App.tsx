@@ -283,7 +283,22 @@ function App() {
   // New-session mode always uses the global default; existing sessions can override it.
   const selectedAgent = () => {
     const sessionId = sync.currentSessionId();
-    return sessionId ? sessionAgents().get(sessionId) || defaultAgent() : defaultAgent();
+    if (!sessionId) return defaultAgent();
+    const overridden = sessionAgents().get(sessionId);
+    if (overridden) return overridden;
+    // Fall back to the agent the server actually runs for this session, so
+    // reopening an existing session does not silently send prompts under the
+    // global default (which can name an agent the session was not created
+    // with — the v2 server then fails the run with "Agent not found").
+    const sessionAgent = sync.sessions().find((s) => s.id === sessionId)?.agent;
+    return sessionAgent ?? defaultAgent();
+  };
+  // The v2 server addresses agents by id ("build", "main"); the switcher and
+  // persisted defaults carry display names. Resolve to the id at send time.
+  const resolveAgentId = (agent: string | null): string | null => {
+    if (!agent) return null;
+    const match = agents().find((a) => a.name === agent || a.id === agent);
+    return match?.id ?? agent;
   };
   const setSelectedAgent = (agent: string | null) => {
     if (!agent) return;
@@ -723,9 +738,11 @@ function App() {
     
     const agentList = agents();
     const persistedDefault = init.defaultAgent;
-    if (persistedDefault && agentList.some(a => a.name === persistedDefault)) {
+    if (persistedDefault && agentList.some(a => a.name === persistedDefault || a.id === persistedDefault)) {
       setDefaultAgent(persistedDefault);
     } else if (!defaultAgent() && agentList.length > 0) {
+      // Prefer the display name so the switcher renders it; resolveAgentId
+      // maps it back to the server id at send time.
       setDefaultAgent(agentList[0].name);
     }
   });
@@ -903,14 +920,28 @@ function App() {
   // Handlers
   const handleSubmit = async () => {
     const text = input().trim();
-    logger.info("handleSubmit", { textLen: text.length, isReady: sync.isReady(), hasEditor: !!editorMethods });
-    if (!text || !sync.isReady()) {
+    logger.info("handleSubmit", {
+      textLen: text.length,
+      isReady: sync.isReady(),
+      hasEditor: !!editorMethods,
+      currentSessionId: sync.currentSessionId(),
+      isThinking: isThinking(),
+      disabled: !sync.isReady(),
+    });
+    if (!text) {
+      logger.info("handleSubmit: empty text, ignoring");
+      return;
+    }
+    if (!sync.isReady()) {
+      logger.error("handleSubmit: not ready, cannot send", { hostError: hostError() });
       return;
     }
 
-    const agent = agents().some((a) => a.name === selectedAgent())
-      ? selectedAgent()
-      : null;
+    const agent = resolveAgentId(
+      agents().some((a) => a.name === selectedAgent() || a.id === selectedAgent())
+        ? selectedAgent()
+        : null,
+    );
     const attachmentsKey = sessionKey();
     let attachments = selectionAttachments();
     
@@ -964,13 +995,16 @@ function App() {
         const res = await createSession();
         const newSession = res?.data as Session | undefined;
         if (!newSession?.id) {
-          console.error("[App] Failed to create session");
+          logger.error("[App] createSession returned no id", { res: String(res?.data) });
+          sync.setSessionError(sessionKey(), "Failed to create session on the OpenCode server.");
           return;
         }
         sessionId = newSession.id;
         sync.setCurrentSessionId(sessionId);
+        logger.info("[App] created session", { sessionId });
       } catch (err) {
-        console.error("[App] Failed to create session:", err);
+        logger.error("[App] Failed to create session:", err);
+        sync.setSessionError(sessionKey(), `Failed to create session: ${(err as Error).message}`);
         return;
       }
     }
@@ -1005,6 +1039,7 @@ function App() {
         hasError: !!result?.error, 
         hasData: !!result?.data,
         responseStatus,
+        serverMessageID: result?.serverMessageID,
       });
       
       // Check for SDK error in result (SDK doesn't throw by default)
@@ -1026,6 +1061,22 @@ function App() {
         vscode.postMessage({ type: "message-complete", messageID, status: "failed", detail: errorMessage });
         sync.setSessionError(sessionId, errorMessage);
         return;
+      }
+
+      // The v2 server generates its own msg_ id for the user message and
+      // returns it as data.id. Re-key the in-flight tracking onto the
+      // server id so session.idle / message events for the real message
+      // clear the thinking state and drain the queue.
+      const serverMessageID = result?.serverMessageID;
+      if (serverMessageID && serverMessageID !== messageID) {
+        logger.info("re-keying in-flight message to server messageID", {
+          sessionId,
+          from: messageID,
+          to: serverMessageID,
+        });
+        setInFlightMessage({ messageID: serverMessageID, sessionId });
+        vscode.postMessage({ type: "message-track", messageId: serverMessageID, sessionId });
+        setRetryState(makeRetryState(serverMessageID, sessionId));
       }
       
       if (attachments.length > 0) {
@@ -1102,6 +1153,20 @@ function App() {
         sync.setSessionError(sessionId, errorMessage);
         return;
       }
+
+      // Re-key in-flight tracking onto the server-generated message id so
+      // session.idle for the real message clears thinking and drains queue.
+      const serverMessageID = result?.serverMessageID;
+      if (serverMessageID && serverMessageID !== messageID) {
+        logger.info("queue: re-keying in-flight message to server messageID", {
+          sessionId,
+          from: messageID,
+          to: serverMessageID,
+        });
+        setInFlightMessage({ messageID: serverMessageID, sessionId });
+        vscode.postMessage({ type: "message-track", messageId: serverMessageID, sessionId });
+        setRetryState(makeRetryState(serverMessageID, sessionId));
+      }
     } catch (err) {
       console.error("[App] Queue sendPrompt failed:", err);
       const errorMessage = (err as Error).message;
@@ -1119,9 +1184,11 @@ function App() {
     const text = input().trim();
     if (!text || !sync.isReady()) return;
     
-    const agent = agents().some((a) => a.name === selectedAgent())
-      ? selectedAgent()
-      : null;
+    const agent = resolveAgentId(
+      agents().some((a) => a.name === selectedAgent() || a.id === selectedAgent())
+        ? selectedAgent()
+        : null,
+    );
     const attachmentsKey = sessionKey();
     const attachments = selectionAttachments();
     const images = imageAttachments();
@@ -1223,6 +1290,7 @@ function App() {
     const sessionId = sync.currentSessionId();
     if (!sync.isReady() || !sessionId) return;
     const inflight = inFlightMessage();
+    logger.info("[App] cancelling session run", { sessionId, inflightMessageID: inflight?.messageID });
     try {
       await abortSession(sessionId);
     } finally {
@@ -1258,9 +1326,11 @@ function App() {
     const sessionId = sync.currentSessionId();
     if (!messageId || !sessionId || !newText.trim() || !sync.isReady()) return;
 
-    const agent = agents().some((a) => a.name === selectedAgent())
-      ? selectedAgent()
-      : null;
+    const agent = resolveAgentId(
+      agents().some((a) => a.name === selectedAgent() || a.id === selectedAgent())
+        ? selectedAgent()
+        : null,
+    );
 
     // Generate sortable client-side messageID for the new prompt
     const newMessageID = Id.ascending("message");
@@ -1297,6 +1367,19 @@ function App() {
         sync.setSessionError(sessionId, `Error editing message: ${errorMessage}`);
         return;
       }
+
+      // Re-key in-flight tracking onto the server-generated message id.
+      const serverMessageID = result?.serverMessageID;
+      if (serverMessageID && serverMessageID !== newMessageID) {
+        logger.info("edit: re-keying in-flight message to server messageID", {
+          sessionId,
+          from: newMessageID,
+          to: serverMessageID,
+        });
+        setInFlightMessage({ messageID: serverMessageID, sessionId });
+        vscode.postMessage({ type: "message-track", messageId: serverMessageID, sessionId });
+        setRetryState(makeRetryState(serverMessageID, sessionId));
+      }
     } catch (err) {
       console.error("[App] Failed to edit message:", err);
       const errorMessage = (err as Error).message;
@@ -1324,25 +1407,32 @@ function App() {
 
     const sessionId = permission?.sessionID || sync.currentSessionId();
     if (!sessionId || !sync.isReady()) {
-      console.error("[App] Cannot respond to permission: no session ID");
+      logger.error("[App] Cannot respond to permission: no session ID", { permissionId });
       return;
     }
 
+    logger.info("[App] responding to permission", { permissionId, sessionId, response });
     await respondToPermission(sessionId, permissionId, response);
     // Permission removal is handled by store via SSE events
   };
 
   const handleQuestionRespond = async (requestId: string, answers: string[][]) => {
-    await respondToQuestion(requestId, answers);
+    const sessionId = sync.currentSessionId();
+    logger.info("[App] responding to question", { requestId, sessionId, answers });
+    await respondToQuestion(requestId, answers, sessionId);
     // Question removal is handled by store via SSE events
   };
 
   const handleQuestionCancel = async (requestId: string) => {
-    await rejectQuestion(requestId);
+    const sessionId = sync.currentSessionId();
+    logger.info("[App] cancelling question", { requestId, sessionId });
+    await rejectQuestion(requestId, sessionId);
   };
 
   const handleQuestionQuit = async (requestId: string) => {
-    await rejectQuestion(requestId);
+    const sessionId = sync.currentSessionId();
+    logger.info("[App] quitting question", { requestId, sessionId });
+    await rejectQuestion(requestId, sessionId);
   };
 
   // Forward question state (and the current conversation) to the extension

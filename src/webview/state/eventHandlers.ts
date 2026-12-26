@@ -112,6 +112,20 @@ export function applyEvent(event: Event, ctx: EventHandlerContext): void {
       const sessionId = info.sessionID ?? currentSessionId();
       if (!sessionId) break;
 
+      // The v2 inbox.enqueued normalization carries the user text on the
+      // event; use it so the user message renders immediately.
+      const normalizedText = (event.properties as { text?: unknown }).text;
+      const presetText =
+        typeof normalizedText === "string" ? normalizedText : undefined;
+
+      logger.info("message.updated", {
+        messageID: info.id,
+        role: info.role,
+        sessionID: sessionId,
+        completed: (info as { time?: { completed?: number } }).time?.completed,
+        hasPresetText: presetText !== undefined,
+      });
+
       setStore("sessionError", produce((draft) => {
         delete draft[sessionId];
       }));
@@ -126,12 +140,34 @@ export function applyEvent(event: Event, ctx: EventHandlerContext): void {
       const partsForText = store.part[info.id];
       const nextText = resolveMessageText(partsForText, prev?.text);
 
+      // The v2 server attaches the failure reason to the assistant message
+      // info (error.data.message); carry it onto the stored message so the
+      // failed turn renders its reason instead of vanishing silently.
+      const infoError = (info as { error?: { message?: string; data?: { message?: string } } }).error;
+      const errorMessage =
+        (typeof infoError?.message === "string" && infoError.message) ||
+        (typeof infoError?.data?.message === "string" && infoError.data?.message) ||
+        undefined;
+
       const msg: Message = {
         id: info.id,
         type: info.role,
-        text: nextText,
+        text: presetText !== undefined ? presetText : nextText,
+        ...(errorMessage ? { error: errorMessage } : {}),
         time: info.time,
       };
+
+      // Carry the preset text into the part store too so the message renders
+      // even before any part events arrive.
+      if (presetText !== undefined && presetText.length > 0) {
+        const existingParts = store.part[info.id] ?? [];
+        const hasTextPart = existingParts.some((p) => p.type === "text");
+        if (!hasTextPart) {
+          setStore("part", info.id, [
+            { id: `${info.id}:text`, type: "text", text: presetText } as MessagePart,
+          ]);
+        }
+      }
 
       messageToSession.set(info.id, sessionId);
 
@@ -218,7 +254,10 @@ export function applyEvent(event: Event, ctx: EventHandlerContext): void {
       const dPartID = delta.partID;
       const dField = delta.field;
       const dDelta = delta.delta;
-      if (!dMessageID || !dPartID || !dField || dDelta === undefined) break;
+      if (!dMessageID || !dPartID || !dField || dDelta === undefined) {
+        logger.warn("message.part.delta missing fields", { delta });
+        break;
+      }
 
       const dSessionId = delta.sessionID
         ?? messageToSession.get(dMessageID)
@@ -302,13 +341,19 @@ export function applyEvent(event: Event, ctx: EventHandlerContext): void {
     case "message.part.updated": {
       const { part: sdkPart } = event.properties as { part?: any };
       if (!sdkPart) {
-        console.warn("[EventHandler] No part in message.part.updated event", event);
+        logger.warn("message.part.updated without part", { event });
         break;
       }
       const part = toPart(sdkPart);
       const sessionId = sdkPart.sessionID
         ?? messageToSession.get(sdkPart.messageID)
         ?? currentSessionId();
+      logger.debug("message.part.updated", {
+        messageID: sdkPart.messageID,
+        partID: part.id,
+        partType: (part as { type?: string }).type,
+        sessionId,
+      });
       
       batch(() => {
         if (sessionId) {
@@ -452,6 +497,7 @@ export function applyEvent(event: Event, ctx: EventHandlerContext): void {
       const { sessionID } = event.properties;
       
       if (sessionID) {
+        logger.info("Session idle event received", { sessionID });
         // Fire callbacks first to clear inFlightMessage
         for (const callback of sessionIdleCallbacks) {
           callback(sessionID);
@@ -472,7 +518,7 @@ export function applyEvent(event: Event, ctx: EventHandlerContext): void {
         errorMessage,
         errorData: error?.data,
       });
-      
+
       if (sessionID) {
         // Fire callbacks to clear inFlightMessage so queue can drain after errors
         for (const callback of sessionIdleCallbacks) {
@@ -617,17 +663,48 @@ export function applyEvent(event: Event, ctx: EventHandlerContext): void {
       const { sessionID, status } = event.properties;
       if (sessionID) {
         setStore("sessionStatus", sessionID, status);
+        // The v2 server reports busy/idle through session.status as well;
+        // clear the thinking flag when the session goes idle so a missed
+        // session.idle event cannot leave the spinner stuck.
+        if ((status as { type?: string }).type === "idle") {
+          setStore("thinking", sessionID, false);
+        }
+      }
+      break;
+    }
+
+    // v2 server execution lifecycle: succeeded/failed/interrupted all mean
+    // the run finished, so clear thinking for the session (session.idle is
+    // the primary signal; these are belt-and-braces for missed events).
+    // These types are not in the SDK's Event union, so match on the raw type.
+    default: {
+      const rawType = (event as { type?: string }).type;
+      if (
+        rawType === "session.execution.succeeded" ||
+        rawType === "session.execution.failed" ||
+        rawType === "session.execution.interrupted"
+      ) {
+        const data = (event as { data?: { sessionID?: string; error?: { message?: string; data?: { message?: string } } } }).data;
+        const sessionID = data?.sessionID ?? currentSessionId();
+        if (sessionID) {
+          logger.info("Session execution finished", {
+            type: rawType,
+            sessionID,
+            error: rawType === "session.execution.failed"
+              ? (data?.error?.message ?? data?.error?.data?.message ?? "unknown")
+              : undefined,
+          });
+          for (const callback of sessionIdleCallbacks) {
+            callback(sessionID);
+          }
+          setStore("thinking", sessionID, false);
+        }
       }
       break;
     }
 
     case "server.instance.disposed":
       // Handled by sync.tsx separately
-      break;
-
-    // Ignore events we don't handle
-    default:
-      // TypeScript will warn if we add new event types without handling them
       break;
   }
 }

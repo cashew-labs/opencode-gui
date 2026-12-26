@@ -20,11 +20,92 @@ import type {
 import type { SyncState, SessionStatus } from "./types";
 import { extractTextFromParts } from "./utils";
 import { logger } from "../utils/logger";
+import { unwrapList } from "../../shared/listResponse";
 
-/** API response for session.messages endpoint */
+/** API response for session.messages endpoint (v1 shape) */
 interface MessageWithParts {
   info: SDKMessage;
   parts: SDKPart[];
+}
+
+/**
+ * v2 server message record (GET /session/{id}/message returns
+ * { data: Session.Message.Info[], cursor }). Only the fields the webview
+ * consumes are typed; the discriminator is `type`.
+ */
+export interface V2Message {
+  id: string;
+  type: string;
+  time?: { created: number; completed?: number; firstToken?: number; streamed?: number };
+  text?: string;
+  content?: Array<Record<string, unknown>>;
+  files?: Array<Record<string, unknown>>;
+  tokens?: { input: number; output: number; reasoning: number; cache: { read: number; write: number } };
+  finish?: string;
+  error?: { type?: string; message?: string };
+  outcome?: string;
+}
+
+const V2_MESSAGE_TYPES: ReadonlySet<string> = new Set([
+  "user", "assistant", "idle", "synthetic", "system", "skill", "shell",
+  "agent-switched", "model-switched", "location-switched", "compaction",
+]);
+
+/**
+ * Convert a v2 message record into the wire Message + parts the webview
+ * store expects. Returns null for record kinds the UI does not render
+ * (idle markers, agent/model switches, compaction, ...).
+ */
+export function v2MessageToWire(m: V2Message): {
+  message: Message;
+  parts: MessagePart[];
+} | null {
+  if (m.type !== "user" && m.type !== "assistant") return null;
+  const parts: MessagePart[] = [];
+  let text = "";
+  if (m.type === "user") {
+    text = m.text ?? "";
+    if (text) {
+      parts.push({ id: `${m.id}:text`, type: "text", text } as MessagePart);
+    }
+    for (const file of m.files ?? []) {
+      const uri = typeof file.uri === "string" ? file.uri : undefined;
+      if (!uri) continue;
+      parts.push({
+        id: `${m.id}:file:${parts.length}`,
+        type: "file",
+        url: uri,
+        filename: typeof file.name === "string" ? file.name : undefined,
+        mime: typeof file.mime === "string" ? file.mime : undefined,
+      } as unknown as MessagePart);
+    }
+  } else {
+    for (const item of m.content ?? []) {
+      if (item.type === "text" && typeof item.text === "string") {
+        text += item.text;
+        parts.push({ id: `${m.id}:text:${parts.length}`, type: "text", text: item.text } as MessagePart);
+      } else if (item.type === "reasoning" && typeof item.text === "string") {
+        parts.push({ id: `${m.id}:reasoning:${parts.length}`, type: "reasoning", text: item.text } as MessagePart);
+      } else if (item.type === "tool") {
+        parts.push({
+          id: String(item.id ?? `${m.id}:tool:${parts.length}`),
+          type: "tool",
+          tool: typeof item.name === "string" ? item.name : undefined,
+          callID: typeof item.id === "string" ? item.id : undefined,
+          state: item.state as MessagePart["state"],
+        } as MessagePart);
+      }
+    }
+  }
+  return {
+    message: {
+      id: m.id,
+      type: m.type,
+      text,
+      time: m.time ? { created: m.time.created, completed: m.time.completed } : undefined,
+    } as Message,
+    parts,
+  };
 }
 
 export interface BootstrapContext {
@@ -32,7 +113,7 @@ export interface BootstrapContext {
     app: { agents: () => Promise<{ data?: SDKAgent[] }> };
   session: {
     list: (opts?: { directory?: string }) => Promise<{ data?: SDKSession[] }>;
-    messages: (opts: { sessionID: string }) => Promise<{ data?: MessageWithParts[] }>;
+    messages: (opts: { sessionID: string }) => Promise<{ data?: MessageWithParts[] | { data: MessageWithParts[] } }>;
     get: (opts: { sessionID: string }) => Promise<{ data?: SDKSession }>;
     status?: (opts?: { directory?: string }) => Promise<{ data?: { [key: string]: any } }>;
   };
@@ -58,7 +139,11 @@ export interface BootstrapResult {
 /** Convert SDK Agent to internal Agent type */
 function toAgent(sdkAgent: SDKAgent): Agent {
   return {
+    // The v2 server identifies agents by a lowercase id ("build", "main",
+    // "todoer") while `name` is the display name ("Build"). Session.agent
+    // and the prompt/agent-switch APIs expect the id, so carry both.
     name: sdkAgent.name,
+    id: (sdkAgent as { id?: string }).id,
     description: sdkAgent.description,
     mode: sdkAgent.mode,
     builtIn: (sdkAgent as any).builtIn,
@@ -77,6 +162,10 @@ function toSession(sdkSession: SDKSession): Session {
     title: sdkSession.title,
     projectID: sdkSession.projectID,
     directory,
+    // Carry the server-reported agent id so reopening a session sends prompts
+    // under the agent the session actually runs (the global default can name
+    // an agent the session was not created with).
+    agent: (sdkSession as { agent?: string }).agent,
     parentID: sdkSession.parentID,
     time: sdkSession.time,
     summary: sdkSession.summary
@@ -202,42 +291,68 @@ export async function fetchBootstrapData(ctx: BootstrapContext): Promise<Bootstr
         client.session.get({ sessionID: sessionId }),
       ]);
 
-      // The SDK returns { data: { data: Message[], cursor: {...} } }, not a flat array.
-      const rawMessages = messagesRes?.data?.data ?? [];
-      console.log("[Bootstrap] Fetched messages", { count: rawMessages.length, sessionId });
+      const rawMessages = unwrapList(
+        messagesRes.data as unknown as Record<string, unknown>[] | { data: Record<string, unknown>[] } | undefined,
+      );
+      logger.info("[Bootstrap] Fetched messages", { count: rawMessages.length, sessionId });
 
-      messageList = rawMessages
-        .map((raw) => {
-          const msgInfo = raw.info;
-          const parts = raw.parts;
-          const text = extractTextFromParts(parts.map(toPart));
-          const messageId = msgInfo.id;
-          const role = msgInfo.role;
+      // The v2 server returns flat message records keyed by `type`
+      // (user | assistant | idle | ...); the v1 SDK shape is { info, parts }.
+      const isV2Shape = rawMessages.some(
+        (m) => typeof (m as { type?: unknown }).type === "string" &&
+          V2_MESSAGE_TYPES.has((m as { type: string }).type),
+      );
 
-          // Filter parts for user messages (exclude synthetic/ignored text parts)
-          let normalizedParts = parts;
-          if (role === "user") {
-            normalizedParts = parts.filter((p) => {
-              if (p.type !== "text") return true;
-              return !p.synthetic && !p.ignored;
-            });
+      if (isV2Shape) {
+        const v2Messages = rawMessages as unknown as V2Message[];
+        for (const raw of v2Messages) {
+          const converted = v2MessageToWire(raw);
+          if (!converted) continue;
+          messageList.push(converted.message);
+          if (converted.parts.length > 0) {
+            partMap[converted.message.id] = converted.parts;
           }
+        }
+        logger.info("[Bootstrap] Converted v2 messages", {
+          count: messageList.length,
+          partKeys: Object.keys(partMap).length,
+        });
+      } else {
+        messageList = rawMessages
+          .map((raw) => {
+            const entry = raw as { info?: SDKMessage; parts?: SDKPart[] };
+            if (!entry.info || !Array.isArray(entry.parts)) return null;
+            const msgInfo = entry.info;
+            const parts = entry.parts;
+            const text = extractTextFromParts(parts.map(toPart));
+            const messageId = msgInfo.id;
+            const role = msgInfo.role;
 
-          // Store parts in partMap (single source of truth)
-          if (normalizedParts.length > 0) {
-            partMap[messageId] = normalizedParts
-              .map(toPart)
-              .sort((a, b) => a.id.localeCompare(b.id));
-          }
+            // Filter parts for user messages (exclude synthetic/ignored text parts)
+            let normalizedParts = parts;
+            if (role === "user") {
+              normalizedParts = parts.filter((p) => {
+                if (p.type !== "text") return true;
+                return !p.synthetic && !p.ignored;
+              });
+            }
 
-          return {
-            id: messageId,
-            type: role,
-            text,
-            time: msgInfo.time,
-          } as Message;
-        })
-        .filter((m) => !!m.id);
+            // Store parts in partMap (single source of truth)
+            if (normalizedParts.length > 0) {
+              partMap[messageId] = normalizedParts
+                .map(toPart)
+                .sort((a, b) => a.id.localeCompare(b.id));
+            }
+
+            return {
+              id: messageId,
+              type: role,
+              text,
+              time: msgInfo.time,
+            } as Message;
+          })
+          .filter((m): m is Message => !!m && !!m.id);
+      }
 
       const session = sessionRes?.data;
       
@@ -261,20 +376,28 @@ export async function fetchBootstrapData(ctx: BootstrapContext): Promise<Bootstr
         }
       }
 
-      // Extract context info from the last assistant message
-      const lastAssistant = [...rawMessages]
-        .reverse()
-        .find((raw) => raw.info.role === "assistant");
+      // Extract context info from the last assistant message. Handles both
+      // the v2 flat record (tokens on the message) and the v1 { info } shape.
+      const lastAssistantV2 = isV2Shape
+        ? [...(rawMessages as unknown as V2Message[])].reverse().find((m) => m.type === "assistant")
+        : undefined;
+      const lastAssistantV1 = isV2Shape
+        ? undefined
+        : ([...rawMessages]
+            .reverse()
+            .find((raw) => {
+              const entry = raw as { info?: { role?: string } };
+              return entry.info?.role === "assistant";
+            }) as { info: AssistantMessage } | undefined);
 
-      if (lastAssistant && lastAssistant.info.role === "assistant") {
-        const assistantMsg = lastAssistant.info as AssistantMessage;
-        const tokens = assistantMsg.tokens;
+      const assistantTokens = lastAssistantV2?.tokens ?? lastAssistantV1?.info?.tokens;
+      if (assistantTokens) {
         const usedTokens =
-          tokens.input + 
-          tokens.output + 
-          tokens.reasoning +
-          tokens.cache.read + 
-          tokens.cache.write;
+          assistantTokens.input +
+          assistantTokens.output +
+          assistantTokens.reasoning +
+          assistantTokens.cache.read +
+          assistantTokens.cache.write;
         if (usedTokens > 0) {
           const limit = 200000;
           contextInfo = {
@@ -285,7 +408,7 @@ export async function fetchBootstrapData(ctx: BootstrapContext): Promise<Bootstr
         }
       }
     } catch (err) {
-      console.error("[Sync] Failed to load session messages:", err);
+      logger.error("[Sync] Failed to load session messages:", err);
     }
   }
 

@@ -175,6 +175,9 @@ export function MessageItem(props: MessageItemProps) {
                 {(part) => <MessagePartRenderer part={part} workspaceRoot={props.workspaceRoot} pendingPermissions={props.pendingPermissions} onPermissionResponse={props.onPermissionResponse} pendingQuestions={props.pendingQuestions} onQuestionRespond={props.onQuestionRespond} onQuestionCancel={props.onQuestionCancel} onQuestionQuit={props.onQuestionQuit} isStreaming={props.isStreaming} />}
               </For>
             </Show>
+            <Show when={props.message.error}>
+              <div class="session-error" role="alert">{props.message.error}</div>
+            </Show>
           </Show>
         </div>
       </div>

@@ -22,6 +22,7 @@ import { type SyncState, type SyncStatus, createEmptyState } from "./types";
 import { applyEvent, type EventHandlerContext } from "./eventHandlers";
 import { fetchBootstrapData, commitBootstrapData } from "./bootstrap";
 import { logger } from "../utils/logger";
+import { normalizeRawEvent } from "./utils";
 
 export type { SyncStatus } from "./types";
 
@@ -298,6 +299,14 @@ function createSync() {
 
     // Skip heartbeats - they carry no state and cause unnecessary batching
     if ((event.type as string) === "server.heartbeat") return;
+
+    // The v2 server emits session.* lifecycle events (execution.*, text.*,
+    // tool.*, inbox.*, step.*) that are not in the SDK's Event union; they
+    // arrive as { id, created, type, data } envelopes. Normalize the ones we
+    // consume into the properties shape applyEvent expects.
+    for (const normalized of normalizeRawEvent(event)) {
+      eventQueue.push(normalized);
+    }
 
     // Buffer events during bootstrap, queue for batched processing
     eventQueue.push(event);

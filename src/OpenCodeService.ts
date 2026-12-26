@@ -2,6 +2,7 @@ import { createOpencodeClient, type OpencodeClient } from "@opencode-ai/sdk/v2/c
 import * as vscode from "vscode";
 import { getLogger } from "./extension";
 import type { IncomingMessage } from "./shared/messages";
+import { unwrapList } from "./shared/listResponse";
 import {
   applyServerOverrides,
   getOpenCodeServerUrl,
@@ -204,6 +205,7 @@ export class OpenCodeService {
       throw new Error("OpenCode not initialized");
     }
 
+    const logger = getLogger();
     const t0 = Date.now();
     const result = await this.opencode.client.session.messages({
       sessionID: sessionId,
@@ -211,14 +213,82 @@ export class OpenCodeService {
     const durationMs = Date.now() - t0;
 
     if (result.error) {
-      console.error(`[OpenCodeService] getMessages(${sessionId}) -> error (${durationMs}ms): ${JSON.stringify(result.error)}`);
+      logger.error(`[OpenCodeService] getMessages(${sessionId}) error (${durationMs}ms)`, result.error);
       throw new Error(
         `Failed to get messages: ${JSON.stringify(result.error)}`,
       );
     }
 
-    const rawCount = result.data?.data?.length ?? 0;
-    console.log(`[OpenCodeService] getMessages(${sessionId}) -> ${rawCount} messages (${durationMs}ms)`);
+    // The v2 server (verified against opencode v2.6.7) returns
+    // { data: Session.Message.Info[], cursor } — flat message records with a
+    // `type` discriminator (user | assistant | idle | synthetic | ...), NOT
+    // the v1 { info, parts } entries the old code assumed. Reading
+    // entry.info.role on the v2 shape threw "Cannot read properties of
+    // undefined (reading 'role')" and killed the whole init handshake.
+    const rawMessages = unwrapList<Record<string, unknown>>(result.data);
+    const rawCount = rawMessages.length;
+    logger.info(`[OpenCodeService] getMessages(${sessionId}) -> ${rawCount} messages (${durationMs}ms)`);
+
+    const V2_MESSAGE_TYPES: ReadonlySet<string> = new Set([
+      "user", "assistant", "idle", "synthetic", "system", "skill", "shell",
+      "agent-switched", "model-switched", "location-switched", "compaction",
+    ]);
+    const isV2Shape = rawMessages.some(
+      (m) => typeof m?.type === "string" && V2_MESSAGE_TYPES.has(m.type as string),
+    );
+
+    if (isV2Shape) {
+      return rawMessages
+        .filter(
+          (m): m is Record<string, unknown> =>
+            typeof m?.id === "string" &&
+            (m.type === "user" || m.type === "assistant"),
+        )
+        .map((m) => {
+          const isUser = m.type === "user";
+          const text = typeof m.text === "string" ? (m.text as string) : "";
+          const parts: WirePart[] = [];
+          if (text) {
+            parts.push({ id: `${m.id}:text`, type: "text", text });
+          }
+          if (!isUser && Array.isArray(m.content)) {
+            for (const item of m.content as Array<Record<string, unknown>>) {
+              if (item.type === "text" && typeof item.text === "string") {
+                parts.push({ id: `${m.id}:text:${parts.length}`, type: "text", text: item.text as string });
+              } else if (item.type === "reasoning" && typeof item.text === "string") {
+                parts.push({ id: `${m.id}:reasoning:${parts.length}`, type: "reasoning", text: item.text as string });
+              } else if (item.type === "tool") {
+                parts.push({
+                  id: String(item.id ?? `${m.id}:tool:${parts.length}`),
+                  type: "tool",
+                  tool: typeof item.name === "string" ? (item.name as string) : undefined,
+                  callID: typeof item.id === "string" ? (item.id as string) : undefined,
+                  state: item.state as WirePart["state"],
+                });
+              }
+            }
+          }
+          if (isUser && Array.isArray(m.files)) {
+            for (const file of m.files as Array<Record<string, unknown>>) {
+              const uri = typeof file.uri === "string" ? (file.uri as string) : undefined;
+              if (!uri) continue;
+              parts.push({
+                id: `${m.id}:file:${parts.length}`,
+                type: "file",
+                url: uri,
+                filename: typeof file.name === "string" ? (file.name as string) : undefined,
+                mime: typeof file.mime === "string" ? (file.mime as string) : undefined,
+              });
+            }
+          }
+          return {
+            id: String(m.id),
+            role: isUser ? ("user" as const) : ("assistant" as const),
+            text,
+            parts,
+          };
+        });
+    }
 
     // The webview part schema only covers a subset of SDK part types;
     // drop the rest (agent, subtask, retry, compaction, ...).
@@ -245,9 +315,35 @@ export class OpenCodeService {
       ignored?: boolean;
     };
 
-    // The SDK returns { info, parts } entries; flatten to the wire format the
-    // webview expects (id, role, text, parts).
-    return (result.data || []).map((entry) => {
+    // Legacy v1 shape: { info, parts } entries.
+    type LegacyEntry = {
+      info: { id: string; role: string };
+      parts: Array<{
+        id: string;
+        type: string;
+        text?: string;
+        tool?: string;
+        callID?: string;
+        state?: import("./shared/messages").ToolState;
+        url?: string;
+        filename?: string;
+        mime?: string;
+        snapshot?: string;
+        synthetic?: boolean;
+        ignored?: boolean;
+      }>;
+    };
+    return rawMessages
+      .filter((entry): entry is LegacyEntry => {
+        const candidate = entry as { info?: unknown; parts?: unknown };
+        return (
+          !!entry &&
+          typeof entry === "object" &&
+          !!candidate.info &&
+          Array.isArray(candidate.parts)
+        );
+      })
+      .map((entry) => {
       const isUser = entry.info.role === "user";
       const parts: WirePart[] = [];
       let text = "";
@@ -284,7 +380,7 @@ export class OpenCodeService {
       }
       return {
         id: entry.info.id,
-        role: entry.info.role,
+        role: entry.info.role === "user" ? ("user" as const) : ("assistant" as const),
         text,
         parts,
       };

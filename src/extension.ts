@@ -3,6 +3,7 @@ import * as path from "path";
 import * as fs from "fs";
 import * as crypto from "crypto";
 import { OpenCodeService } from "./OpenCodeService";
+import { OpenCodeViewProvider } from "./OpenCodeViewProvider";
 import { SimpleChatViewProvider } from "./SimpleChatViewProvider";
 import { QuestionViewProvider } from "./QuestionViewProvider";
 import type { HostMessage } from "./shared/messages";
@@ -64,20 +65,39 @@ export async function activate(context: vscode.ExtensionContext) {
     logger.error("Failed to initialize OpenCode service", error);
   }
 
-  // The chat tab is the lean Copilot-style UI: conversations, tools, and
-  // permissions handled by SimpleChatService, routed through QuestionGate.
-  // The heavier agent webview (OpenCodeViewProvider) is no longer registered;
-  // it remains in the tree for reference and for the stashed agent work.
-  const provider = new SimpleChatViewProvider(
+  // The primary chat tab uses the OpenCode SDK for true back-and-forth
+  // sessions. QuestionGate is the sidecar retry/messageId tracker; it does
+  // not replace the OpenCode session or response protocol.
+  const provider = new OpenCodeViewProvider(
     context.extensionUri,
+    openCodeService,
     context.globalState,
+    context.globalStorageUri.fsPath,
   );
 
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(
-      SimpleChatViewProvider.viewType,
+      OpenCodeViewProvider.viewType,
       provider
     )
+  );
+
+  // OpenCode-lite: the streamlined activity. Same SolidJS chat UI as the
+  // chat tab, but the service runs with the lite timeout profile so
+  // QuestionGate track/complete/event calls fail fast and partial responses
+  // surface sooner.
+  const liteProvider = new SimpleChatViewProvider(
+    context.extensionUri,
+    context.globalState,
+    SimpleChatViewProvider.liteViewType,
+    context.globalStorageUri.fsPath,
+  );
+  context.subscriptions.push(
+    vscode.window.registerWebviewViewProvider(
+      SimpleChatViewProvider.liteViewType,
+      liteProvider
+    ),
+    vscode.commands.registerCommand("opencode.openLiteWindow", () => liteProvider.openPanel(true)),
   );
 
   // Questions sidebar view — dropdown of pending questions across
@@ -88,6 +108,7 @@ export async function activate(context: vscode.ExtensionContext) {
     vscode.window.registerWebviewViewProvider(QuestionViewProvider.viewType, questionProvider),
     questionProvider
   );
+  provider.setQuestionSink(questionProvider);
 
   const addSelectionDisposable = vscode.commands.registerCommand(
     "opencode.addSelectionToPrompt",

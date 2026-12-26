@@ -1,6 +1,6 @@
 
 import type { Element, Nodes } from "hast";
-import type { JSX } from "solid-js";
+import { createMemo, type JSX } from "solid-js";
 import remarkParse from "remark-parse";
 import remarkGfm from "remark-gfm";
 import type { Options as RemarkRehypeOptions } from "remark-rehype";
@@ -134,10 +134,13 @@ const createProcessor = (options: Readonly<MarkdownOptions>) => {
 };
 
 export function Markdown(options: Readonly<MarkdownOptions>): JSX.Element {
-  const processor = getCachedProcessor(options);
-  const content = options.children || "";
-  const tree = processor.runSync(processor.parse(content), content) as HastNode;
-  return hastToSolid(tree, { components: options.components });
+  const rendered = createMemo(() => {
+    const processor = getCachedProcessor(options);
+    const content = options.children || "";
+    const tree = processor.runSync(processor.parse(content), content) as HastNode;
+    return hastToSolid(tree, { components: options.components });
+  });
+  return <>{rendered()}</>;
 }
 
 // Convenience function for rendering markdown string directly

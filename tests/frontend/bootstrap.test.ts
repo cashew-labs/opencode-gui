@@ -77,6 +77,74 @@ class MockPermissionApi implements PermissionApi {
 }
 
 describe("Frontend Bootstrap", () => {
+  it("restores the text and parts returned by the SDK for a conversation", async () => {
+    const session = new MockSessionApi();
+    const ctx: BootstrapContext = {
+      client: {
+        app: new MockAppApi(),
+        session: {
+          list: (opts) => session.list(opts),
+          get: (opts) => session.get(opts),
+          messages: async () => ({
+            data: [
+              {
+                info: { id: "message-1", role: "user", time: { created: 1 } } as SDKMessage,
+                parts: [
+                  { id: "part-1", type: "text", text: "Actual conversation text" } as SDKPart,
+                ],
+              },
+            ],
+          }),
+        },
+        permission: new MockPermissionApi(),
+      },
+      sessionId: "session-1",
+      workspaceRoot: "/test",
+    };
+
+    const result = await fetchBootstrapData(ctx);
+    expect(result.messageList).toEqual([
+      expect.objectContaining({ id: "message-1", text: "Actual conversation text" }),
+    ]);
+    expect(result.partMap["message-1"]).toEqual([
+      expect.objectContaining({ id: "part-1", text: "Actual conversation text" }),
+    ]);
+  });
+
+  it("restores conversation text from a paginated server response", async () => {
+    const session = new MockSessionApi();
+    const ctx: BootstrapContext = {
+      client: {
+        app: new MockAppApi(),
+        session: {
+          list: (opts) => session.list(opts),
+          get: (opts) => session.get(opts),
+          messages: async () => ({
+            data: {
+              data: [{
+                info: {
+                  id: "message-2",
+                  role: "assistant",
+                  time: { created: 1 },
+                  tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+                } as SDKMessage,
+                parts: [{ id: "part-2", type: "text", text: "Paginated response" } as SDKPart],
+              }],
+            },
+          }),
+        },
+        permission: new MockPermissionApi(),
+      },
+      sessionId: "session-1",
+      workspaceRoot: "/test",
+    };
+
+    const result = await fetchBootstrapData(ctx);
+    expect(result.messageList).toEqual([
+      expect.objectContaining({ id: "message-2", text: "Paginated response" }),
+    ]);
+  });
+
   it("should fetch agents and sessions", async () => {
     const harness = new GatekeeperHarness()
       .add("appApi", () => new MockAppApi())

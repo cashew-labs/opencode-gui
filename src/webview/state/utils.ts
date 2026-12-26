@@ -1,4 +1,132 @@
 import type { MessagePart } from "../types";
+import type { Event } from "../types";
+
+/**
+ * Normalize a raw v2-server SSE envelope ({ id, created, type, data }) into
+ * the SDK Event shapes applyEvent consumes. The v2 server emits session.*
+ * lifecycle events (execution.*, text.*, tool.*, inbox.*, step.*) that are
+ * not in the SDK's Event union. Returns the events to queue for the raw
+ * envelope itself (which applyEvent also inspects for execution lifecycle),
+ * or an empty array when the envelope is not one we recognize.
+ */
+export function normalizeRawEvent(event: Event): Event[] {
+  const out: Event[] = [];
+  const raw = event as unknown as Record<string, unknown>;
+  const rawType = raw.type as string | undefined;
+  const rawData = raw.data as Record<string, unknown> | undefined;
+  if (!rawType || !rawData || (raw as { properties?: unknown }).properties) return out;
+
+  if (rawType === "session.idle" || rawType === "session.execution.succeeded" ||
+      rawType === "session.execution.interrupted") {
+    out.push({ type: rawType, properties: rawData } as unknown as Event);
+  } else if (rawType === "session.execution.failed") {
+    // The v2 server carries the failure reason on the execution.failed
+    // envelope (data.error.message); without this normalization the
+    // webview only saw "run finished" and the user was left with a
+    // silent non-response. Normalize into session.error so the message
+    // renders and the in-flight messageId completes as failed. The raw
+    // envelope is still queued by the caller, whose default case logs the
+    // finished execution and clears the thinking flag.
+    const err = rawData.error as { message?: string; data?: { message?: string } } | undefined;
+    const message =
+      (typeof err?.message === "string" && err.message) ||
+      (typeof err?.data?.message === "string" && err.data?.message) ||
+      "Session execution failed";
+    out.push({
+      type: "session.error",
+      properties: { sessionID: rawData.sessionID, error: { name: "UnknownError", data: { message } } },
+    } as unknown as Event);
+  } else if (rawType === "session.text.delta" || rawType === "session.reasoning.delta") {
+    out.push({
+      type: "message.part.delta",
+      properties: {
+        sessionID: rawData.sessionID,
+        messageID: rawData.assistantMessageID,
+        partID: `text:${rawData.ordinal}`,
+        field: "text",
+        delta: rawData.delta,
+      },
+    } as unknown as Event);
+  } else if (rawType === "session.text.ended" || rawType === "session.reasoning.ended") {
+    out.push({
+      type: "message.part.updated",
+      properties: {
+        part: {
+          id: `${rawType === "session.text.ended" ? "text" : "reasoning"}:${rawData.ordinal}`,
+          sessionID: rawData.sessionID,
+          messageID: rawData.assistantMessageID,
+          type: rawType === "session.text.ended" ? "text" : "reasoning",
+          text: rawData.text,
+        },
+      },
+    } as unknown as Event);
+  } else if (rawType === "session.tool.input.started" || rawType === "session.tool.called") {
+    out.push({
+      type: "message.part.updated",
+      properties: {
+        part: {
+          id: rawData.id,
+          sessionID: rawData.sessionID,
+          messageID: rawData.assistantMessageID,
+          type: "tool",
+          tool: rawData.name,
+          callID: rawData.id,
+          state: { status: "running", input: rawData.input ?? {} },
+        },
+      },
+    } as unknown as Event);
+  } else if (rawType === "session.tool.success") {
+    const content = Array.isArray(rawData.content) ? rawData.content : [];
+    const textOut = content
+      .map((c) => (c && typeof c === "object" && (c as { text?: unknown }).text ? String((c as { text: string }).text) : ""))
+      .join("");
+    out.push({
+      type: "message.part.updated",
+      properties: {
+        part: {
+          id: rawData.id,
+          sessionID: rawData.sessionID,
+          messageID: rawData.assistantMessageID,
+          type: "tool",
+          callID: rawData.id,
+          state: { status: "completed", input: {}, output: textOut, metadata: rawData.metadata },
+        },
+      },
+    } as unknown as Event);
+  } else if (rawType === "session.tool.failed") {
+    const err = rawData.error as { message?: string } | undefined;
+    out.push({
+      type: "message.part.updated",
+      properties: {
+        part: {
+          id: rawData.id,
+          sessionID: rawData.sessionID,
+          messageID: rawData.assistantMessageID,
+          type: "tool",
+          callID: rawData.id,
+          state: { status: "error", input: {}, error: err?.message ?? "tool failed" },
+        },
+      },
+    } as unknown as Event);
+  } else if (rawType === "session.inbox.enqueued") {
+    const item = rawData.item as { type?: string; payload?: { text?: string } } | undefined;
+    if (item?.type === "user" && typeof item.payload?.text === "string") {
+      out.push({
+        type: "message.updated",
+        properties: {
+          info: {
+            id: rawData.inboxID,
+            sessionID: rawData.sessionID,
+            role: "user",
+            time: { created: Date.now() },
+          },
+          text: item.payload.text,
+        },
+      } as unknown as Event);
+    }
+  }
+  return out;
+}
 
 /**
  * Binary search for sorted arrays (used for sessions which have sortable IDs).

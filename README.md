@@ -4,6 +4,12 @@
 
 A VSCode sidebar extension for OpenCode - the AI coding agent. Simple chat interface to interact with OpenCode directly from your sidebar.
 
+## OpenCode-Light
+
+Select OpenCode-lite in the Activity Bar, or run `OpenCode-Lite: Open viewer window` from the Command Palette. In the development host, build the extension and reload the window first.
+
+OpenCode-Light tracks chat requests through QuestionGate and sends them to the configured router. It accepts images and UTF-8 text files up to 200 KB. PDF and other binary document attachments are not supported.
+
 ![OpenCode VSCode Extension Preview](media/preview.png)
 
 > **Note**: This is an independent community project and is not officially affiliated with or maintained by the OpenCode team.

@@ -100,6 +100,19 @@ export function TiptapEditor(props: TiptapEditorProps) {
           return true; // Handled
         }
 
+        // Plain Enter submits when the editor holds text (the user-reported
+        // gesture: type text, press Enter). Shift+Enter still inserts a
+        // newline; Enter on an empty editor does nothing so the form's
+        // implicit submit is not triggered spuriously.
+        if (event.key === "Enter" && !event.shiftKey && !event.metaKey && !event.ctrlKey) {
+          const text = view.state.doc.textBetween(0, view.state.doc.content.size, "\n").trim();
+          if (text.length > 0) {
+            event.preventDefault();
+            props.onSubmit();
+            return true; // Handled
+          }
+        }
+
         return false; // Not handled, let Tiptap continue
       },
       handleClick: (_view, _pos, event) => {

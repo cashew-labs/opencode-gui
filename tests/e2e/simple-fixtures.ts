@@ -430,7 +430,7 @@ ${preload}
     <style>${css}</style>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root" data-chat="lite"></div>
     <script type="module">
 ${js}
     </script>

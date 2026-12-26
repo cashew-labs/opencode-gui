@@ -195,13 +195,22 @@ export function send(message: SimpleChatWebviewMessage) {
           conversations: svc.getConversations(),
           currentConversationId: svc.getCurrentConversationId(),
           mode: svc.getMode(),
+          agentId: svc.getAgentId(),
           model: svc.getModel(),
           models: null,
           permissions: svc.getPermissions(),
           workspaceRoot: readStandaloneConfig().workspaceRoot ?? null,
+          verbosity: svc.getVerbosity(),
         });
         break;
       case "sc-prompt":
+        if (message.steer) {
+          const steered = svc.steer(message.conversationId, message.messageId, message.text, message.images);
+          if (!steered) {
+            await svc.handlePrompt(message.conversationId, message.messageId, message.text, message.images);
+          }
+          break;
+        }
         await svc.handlePrompt(message.conversationId, message.messageId, message.text, message.images);
         break;
       case "sc-new":
@@ -227,6 +236,30 @@ export function send(message: SimpleChatWebviewMessage) {
         break;
       case "sc-mode":
         svc.setMode(message.mode);
+        break;
+      case "sc-agent":
+        svc.setAgent(message.agentId);
+        break;
+      case "sc-verbosity":
+        svc.setVerbosity(message.verbosity);
+        break;
+      case "sc-attachment-action":
+        svc.attachmentAction(
+          message.conversationId,
+          message.messageId,
+          message.imageId,
+          message.action,
+        );
+        break;
+      case "sc-gear-set":
+        await svc.setGear(message.scope, {
+          logging: message.logging,
+          mcpServers: message.mcpServers,
+          agentIds: message.agentIds,
+        });
+        break;
+      case "sc-gear-open":
+        await svc.pushGear(message.scope);
         break;
       case "sc-open-file":
         await svc.openFile(message.path, message.startLine, message.endLine);

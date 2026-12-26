@@ -34,6 +34,9 @@ export const MessageSchema = z.object({
   id: z.string(),
   type: z.enum(["user", "assistant"]),
   text: z.string().optional(),
+  // Failure reason for a run that ended without an answer (for example
+  // "Agent not found"); rendered inline on the message when present.
+  error: z.string().optional(),
   time: z.object({
     created: z.number(),
     completed: z.number().optional(),
@@ -44,6 +47,10 @@ export type Message = z.infer<typeof MessageSchema>;
 
 export const AgentSchema = z.object({
   name: z.string(),
+  // The v2 server identifies agents by a lowercase id ("build", "main");
+  // `name` is the display name. Session.agent and agent-switch/prompt APIs
+  // expect the id, so the webview carries both.
+  id: z.string().optional(),
   description: z.string().optional(),
   mode: z.enum(["subagent", "primary", "all"]),
   builtIn: z.boolean().optional(),
@@ -69,6 +76,10 @@ export const SessionSchema = z.object({
   id: z.string(),
   title: z.string(),
   projectID: z.string(),
+  // The v2 server reports the agent id the session runs under ("main",
+  // "todoer", or a stale display name); the webview uses it so reopening a
+  // session sends prompts under the session's real agent.
+  agent: z.string().optional(),
   // The v2 server nests the working directory under `location.directory`;
   // older shapes put it at the top level. Accept both.
   directory: z.string().optional(),

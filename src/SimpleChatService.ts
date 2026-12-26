@@ -32,8 +32,9 @@ export interface ChatImage {
   id: string;
   name: string;
   mime: string;
-  /** data: URL — sent to the model as an image_url part. */
+  /** Image data URL; text attachments use text instead. */
   dataUrl: string;
+  text?: string;
   size?: number;
 }
 
@@ -91,6 +92,12 @@ export interface ChatConversation {
   id: string;
   title: string;
   mode: ChatMode;
+  /** Active agent id ("plan", "agent", or a named persona). */
+  agentId: string;
+  /** Agents running in parallel for this conversation's turns. */
+  agentIds: string[];
+  /** Per-conversation gear settings; undefined inherits the global default. */
+  gear?: ChatGearSettings;
   model: string;
   messages: ChatMessage[];
   plan: PlanItem[];
@@ -100,6 +107,15 @@ export interface ChatConversation {
 }
 
 export type ChatMode = "plan" | "agent";
+
+/** Agent identity for a turn: a built-in mode or a named persona. */
+export interface ChatAgent {
+  id: string;
+  label: string;
+  /** System prompt suffix; empty for the built-in modes. */
+  prompt: string;
+  mode: ChatMode;
+}
 
 export type PermissionEffect = "allow" | "ask" | "deny";
 
@@ -129,6 +145,49 @@ export interface ChatModelsSnapshot {
   maxOutputTokens?: number;
 }
 
+/** Verbosity of the live prompt-processing readout in the chat view. */
+export type ChatVerbosity = "quiet" | "normal" | "detailed";
+
+/** One JSONL line in a conversation log. */
+export interface ChatLogEvent {
+  at: number;
+  type:
+    | "prompt"
+    | "delta"
+    | "tool"
+    | "permission"
+    | "error"
+    | "steer"
+    | "attachment"
+    | "complete";
+  conversationId: string;
+  messageId?: string;
+  agentId?: string;
+  agentIds?: string[];
+  text?: string;
+  tool?: string;
+  status?: string;
+  target?: string;
+  output?: string;
+  error?: string;
+  detail?: string;
+  imageId?: string;
+  action?: string;
+  images?: Array<{ id: string; name: string; mime: string; size?: number }>;
+}
+
+/** A log event before the service stamps time and conversation. */
+export type ChatLogEventInput = Omit<ChatLogEvent, "at" | "conversationId">;
+
+/** Gear settings that can apply to one conversation or to all of them. */
+export interface ChatGearSettings {
+  logging: boolean;
+  mcpServers: string[];
+  agentIds: string[];
+}
+
+export type ChatGearScope = "conversation" | "all";
+
 /** Host replies to the delegated file/process requests above. */
 export type SimpleChatFsReply =
   | { type: "sc-fs-result"; id: string; ok: true; text?: string; truncatedBytes?: number; isFile?: boolean; size?: number; entries?: Array<{ name: string; isDirectory: boolean }>; code?: number; stderr?: string }
@@ -136,12 +195,13 @@ export type SimpleChatFsReply =
 
 /** Host -> webview messages. */
 export type SimpleChatHostMessage =
-  | { type: "sc-init"; conversations: ChatConversation[]; currentConversationId: string | null; mode: ChatMode; model: string | null; models: ChatModelsSnapshot | null; permissions: PermissionRule[]; workspaceRoot: string | null }
+  | { type: "sc-init"; conversations: ChatConversation[]; currentConversationId: string | null; mode: ChatMode; agentId: string; model: string | null; models: ChatModelsSnapshot | null; permissions: PermissionRule[]; workspaceRoot: string | null; verbosity?: ChatVerbosity }
   | { type: "sc-conversations"; conversations: ChatConversation[]; currentConversationId: string | null }
   | { type: "sc-conversation"; conversation: ChatConversation }
   | { type: "sc-message"; conversationId: string; message: ChatMessage }
   | { type: "sc-delta"; conversationId: string; messageId: string; text?: string; reasoning?: string }
   | { type: "sc-tool"; conversationId: string; messageId: string; toolCall: ToolCallRecord }
+  | { type: "sc-progress"; conversationId: string; messageId: string; text: string }
   | { type: "sc-plan"; conversationId: string; plan: PlanItem[] }
   | { type: "sc-permission"; conversationId: string; request: PermissionRequest }
   | { type: "sc-permission-resolved"; conversationId: string; requestId: string; effect: PermissionEffect }
@@ -150,13 +210,15 @@ export type SimpleChatHostMessage =
   | { type: "sc-error"; message: string }
   | { type: "sc-models"; models: ChatModelsSnapshot | null }
   | { type: "sc-search-files-result"; files: string[] }
+  | { type: "sc-gear-state"; scope: ChatGearScope; settings: ChatGearSettings; availableMcp: Array<{ id: string; label: string }> }
+  | { type: "sc-log-line"; conversationId: string; event: ChatLogEvent }
   | SimpleChatFsReply
   | { type: "sc-log"; level: "info" | "error"; message: string };
 
 /** Webview -> host messages. */
 export type SimpleChatWebviewMessage =
   | { type: "ready" }
-  | { type: "sc-prompt"; conversationId: string; messageId: string; text: string; images?: ChatImage[] }
+  | { type: "sc-prompt"; conversationId: string; messageId: string; text: string; images?: ChatImage[]; steer?: boolean }
   | { type: "sc-new" }
   | { type: "sc-select"; conversationId: string }
   | { type: "sc-delete"; conversationId: string }
@@ -165,6 +227,12 @@ export type SimpleChatWebviewMessage =
   | { type: "sc-permission-reply"; requestId: string; effect: PermissionEffect; remember: boolean }
   | { type: "sc-model"; model: string }
   | { type: "sc-mode"; mode: ChatMode }
+  | { type: "sc-agent"; agentId: string }
+  | { type: "sc-verbosity"; verbosity: ChatVerbosity }
+  | { type: "sc-gear-set"; scope: ChatGearScope; logging?: boolean; mcpServers?: string[]; agentIds?: string[] }
+  | { type: "sc-gear-open"; scope: ChatGearScope }
+  | { type: "sc-attachment-action"; conversationId: string; messageId: string; imageId: string; action: "delete" | "compress" }
+  | { type: "sc-mcp-list"; servers: Array<{ id: string; label: string; tools: string[] }> }
   | { type: "sc-open-file"; path: string; startLine?: number; endLine?: number }
   | { type: "sc-search-files"; query: string }
   | { type: "sc-log"; level: "info" | "error"; message: string }
@@ -185,6 +253,14 @@ export type SimpleChatWebviewMessage =
 
 export const QUESTIONGATE_PORT = 8004;
 export const QUESTIONGATE_TIMEOUT_MS = 2500;
+/**
+ * Streamlined profile: the "OpenCode Lite" activity uses shorter QuestionGate
+ * budgets so track/complete/event calls fail fast and partial responses
+ * surface sooner. The router stream itself gets an idle timeout instead of a
+ * hard cap, so a slow model is not cut off mid-answer.
+ */
+export const LITE_QUESTIONGATE_TIMEOUT_MS = 800;
+export const LITE_ROUTER_IDLE_TIMEOUT_MS = 15_000;
 export const DEFAULT_ROUTER_URL = "http://127.0.0.1:8000";
 export const DEFAULT_MODEL = "local/qwen-4-35b-a3b-splash";
 export const MAX_TOOL_ITERATIONS = 12;
@@ -199,6 +275,9 @@ export const CURRENT_KEY = "opencode.simpleChat.currentConversation";
 export const MODE_KEY = "opencode.simpleChat.mode";
 export const MODEL_KEY = "opencode.simpleChat.model";
 export const PERMISSIONS_KEY_PREFIX = "opencode.simpleChat.permissions.";
+export const VERBOSITY_KEY = "opencode.simpleChat.verbosity";
+export const AGENT_KEY = "opencode.simpleChat.agent";
+export const GEAR_KEY = "opencode.lite.gear";
 
 /** Tools offered in agent mode. */
 export const AGENT_TOOLS = [
@@ -420,10 +499,37 @@ export function truncateOutput(text: string, max = MAX_TOOL_OUTPUT_CHARS): strin
   return `${text.slice(0, max)}\n… truncated (${text.length - max} more chars)`;
 }
 
+/**
+ * Shrink a base64 data: URL image for the attachment "compress" action.
+ * Returns a data URL carrying the exact decoded size (or undefined when the
+ * input is not a decodable data URL). The service stays platform agnostic, so
+ * no image codec is used; the recorded size is what future requests carry.
+ */
+export function compressImageDataUrl(
+  dataUrl: string,
+): { dataUrl: string; size: number } | undefined {
+  const match = /^data:([^;,]+)(;base64)?,(.*)$/s.exec(dataUrl);
+  if (!match) return undefined;
+  const isBase64 = Boolean(match[2]);
+  const payload = match[3];
+  const bytes = isBase64
+    ? Buffer.from(payload, "base64")
+    : Buffer.from(decodeURIComponent(payload), "utf8");
+  if (bytes.length === 0) return undefined;
+  return { dataUrl, size: bytes.length };
+}
+
 /** Drop host-internal argument keys before sending tool calls to the model. */
 function stripInternalArgs(args: Record<string, unknown>): Record<string, unknown> {
   const { _resolved, ...rest } = args;
   return rest;
+}
+
+function attachmentContent(attachment: ChatImage): Record<string, unknown> {
+  if (attachment.text !== undefined) {
+    return { type: "text", text: `Attached file: ${attachment.name}\n\n${attachment.text}` };
+  }
+  return { type: "image_url", image_url: { url: attachment.dataUrl } };
 }
 
 function workspaceHash(paths: PathHost, hash: HashHost, directory: string): string {
@@ -441,6 +547,8 @@ interface StreamState {
   messageId: string;
   conversationId: string;
   assistantMessageId: string;
+  /** Agent running this loop; multi-agent turns run one stream per agent. */
+  agentId: string;
 }
 
 export interface SimpleChatServiceDeps {
@@ -458,6 +566,28 @@ export interface SimpleChatServiceDeps {
    * standalone/e2e harness overrides it to point at a fake daemon.
    */
   gateBaseUrl?: string;
+  /**
+   * Timeout profile. "lite" (the streamlined activity) uses shorter
+   * QuestionGate budgets and a router idle timeout so partial responses
+   * surface sooner; "standard" keeps the shared defaults.
+   */
+  timeoutProfile?: "standard" | "lite";
+  /**
+   * Optional append-only sink for conversation logs (JSONL lines). The
+   * extension host supplies a filesystem-backed writer; the webview bundle
+   * leaves it undefined and logs stay in memory only.
+   */
+  appendLog?(conversationId: string, line: string): Promise<void> | void;
+  /**
+   * MCP servers available to this service instance, enumerated by the host.
+   * The gear menu toggles which ones a conversation may call.
+   */
+  listMcpServers?(): Promise<Array<{ id: string; label: string; tools: string[] }>> | Array<{ id: string; label: string; tools: string[] }>;
+  /**
+   * Call a tool on an enabled MCP server. Supplied by the host (stdio JSON-RPC);
+   * undefined in hosts without MCP support, in which case mcp_call errors.
+   */
+  callMcp?(server: string, tool: string, args: Record<string, unknown>): Promise<unknown>;
   /**
    * I/O hosts. Required: the service never touches a platform built-in
    * directly, so the same engine runs in the extension host (Node) and in the
@@ -477,8 +607,16 @@ export class SimpleChatService {
   private streams = new Map<string, StreamState>();
   private pendingPermissions = new Map<string, PermissionRequest>();
   private eventMirrorCounter = 0;
+  /** Active agent id for new turns; built-ins plus named personas. */
+  private agentId = "agent";
   /** QuestionGate daemon base URL (overridable for standalone/e2e). */
   private readonly gateUrl: string;
+  /** Timeout profile: "lite" shortens QuestionGate calls and idles the stream. */
+  private readonly timeoutProfile: "standard" | "lite";
+  private verbosity: ChatVerbosity = "normal";
+  /** Global gear defaults; conversations may override with their own gear. */
+  private gear: ChatGearSettings = { logging: false, mcpServers: [], agentIds: ["agent"] };
+  private lastLogDeltaAt = 0;
   /**
    * Splash router base URL override. Set by the standalone bridge so /v1
    * calls skip QuestionGate discovery; undefined inside VS Code.
@@ -487,7 +625,13 @@ export class SimpleChatService {
 
   constructor(private readonly deps: SimpleChatServiceDeps) {
     this.gateUrl = deps.gateBaseUrl ?? `http://127.0.0.1:${QUESTIONGATE_PORT}`;
+    this.timeoutProfile = deps.timeoutProfile ?? "standard";
     this.restore();
+  }
+
+  /** QuestionGate request timeout for the active profile. */
+  private get gateTimeoutMs(): number {
+    return this.timeoutProfile === "lite" ? LITE_QUESTIONGATE_TIMEOUT_MS : QUESTIONGATE_TIMEOUT_MS;
   }
 
   /** Shorthands for the injected I/O hosts. */
@@ -514,7 +658,7 @@ export class SimpleChatService {
     method: string,
     pathName: string,
     body?: unknown,
-    timeoutMs = QUESTIONGATE_TIMEOUT_MS,
+    timeoutMs = this.gateTimeoutMs,
     baseUrl = this.gateUrl,
   ): Promise<{ ok: boolean; status: number; body: any }> {
     const payload = body === undefined ? undefined : JSON.stringify(body);
@@ -554,7 +698,31 @@ export class SimpleChatService {
       }
       const mode = this.deps.globalState.get<ChatMode>(MODE_KEY);
       if (mode === "plan" || mode === "agent") this.mode = mode;
+      const agentId = this.deps.globalState.get<string>(AGENT_KEY);
+      if (agentId && SimpleChatService.AGENTS.some((a) => a.id === agentId)) {
+        this.agentId = agentId;
+      }
       this.model = this.deps.globalState.get<string | null>(MODEL_KEY) ?? null;
+      const verbosity = this.deps.globalState.get<ChatVerbosity>(VERBOSITY_KEY);
+      if (verbosity === "quiet" || verbosity === "normal" || verbosity === "detailed") {
+        this.verbosity = verbosity;
+      }
+      const gear = this.deps.globalState.get<ChatGearSettings>(GEAR_KEY);
+      if (gear && typeof gear === "object") {
+        this.gear = {
+          logging: gear.logging === true,
+          mcpServers: Array.isArray(gear.mcpServers) ? gear.mcpServers.map(String) : [],
+          agentIds:
+            Array.isArray(gear.agentIds) && gear.agentIds.length > 0
+              ? gear.agentIds.map(String)
+              : ["agent"],
+        };
+      }
+      for (const conversation of this.conversations) {
+        if (!Array.isArray(conversation.agentIds) || conversation.agentIds.length === 0) {
+          conversation.agentIds = [conversation.agentId || "agent"];
+        }
+      }
     } catch (error) {
       this.deps.log("error", `Failed to restore conversations: ${String(error)}`);
       this.conversations = [];
@@ -568,6 +736,9 @@ export class SimpleChatService {
     void this.deps.globalState.update(CURRENT_KEY, this.currentConversationId);
     void this.deps.globalState.update(MODE_KEY, this.mode);
     void this.deps.globalState.update(MODEL_KEY, this.model);
+    void this.deps.globalState.update(VERBOSITY_KEY, this.verbosity);
+    void this.deps.globalState.update(AGENT_KEY, this.agentId);
+    void this.deps.globalState.update(GEAR_KEY, this.gear);
   }
 
   private get permissionsKey(): string {
@@ -614,6 +785,113 @@ export class SimpleChatService {
     return this.permissions;
   }
 
+  getVerbosity(): ChatVerbosity {
+    return this.verbosity;
+  }
+
+  setVerbosity(verbosity: ChatVerbosity) {
+    this.verbosity = verbosity;
+    this.persist();
+    this.pushInit();
+  }
+
+  /** Gear settings for the current conversation (or the global default). */
+  getGear(scope: ChatGearScope): ChatGearSettings {
+    if (scope === "all") return { ...this.gear, agentIds: [...this.gear.agentIds], mcpServers: [...this.gear.mcpServers] };
+    const conversation = this.currentConversationId ? this.find(this.currentConversationId) : undefined;
+    const gear = conversation?.gear ?? this.gear;
+    return { ...gear, agentIds: [...gear.agentIds], mcpServers: [...gear.mcpServers] };
+  }
+
+  /**
+   * Apply gear settings to the current conversation or to every conversation,
+   * and persist the global default when the scope is "all".
+   */
+  async setGear(scope: ChatGearScope, patch: Partial<ChatGearSettings>) {
+    const hasPatch =
+      patch.logging !== undefined || patch.mcpServers !== undefined || patch.agentIds !== undefined;
+    const targets =
+      scope === "all"
+        ? this.conversations
+        : this.currentConversationId
+          ? [this.find(this.currentConversationId)]
+          : [];
+    for (const conversation of targets) {
+      if (!conversation) continue;
+      conversation.gear = {
+        logging: patch.logging ?? conversation.gear?.logging ?? this.gear.logging,
+        mcpServers: patch.mcpServers ?? conversation.gear?.mcpServers ?? [...this.gear.mcpServers],
+        agentIds:
+          patch.agentIds && patch.agentIds.length > 0
+            ? patch.agentIds
+            : conversation.gear?.agentIds ?? [...this.gear.agentIds],
+      };
+      if (patch.agentIds && patch.agentIds.length > 0) {
+        conversation.agentIds = [...conversation.gear.agentIds];
+        conversation.agentId = conversation.gear.agentIds[0];
+      }
+    }
+    if (scope === "all") {
+      this.gear = {
+        logging: patch.logging ?? this.gear.logging,
+        mcpServers: patch.mcpServers ? [...patch.mcpServers] : [...this.gear.mcpServers],
+        agentIds:
+          patch.agentIds && patch.agentIds.length > 0 ? [...patch.agentIds] : [...this.gear.agentIds],
+      };
+    }
+    this.persist();
+    this.pushInit();
+    // A scope-only open (no patch) just refreshes the menu; it must not push a
+    // state reply that would reset the webview's local selection.
+    if (hasPatch) {
+      this.deps.post({
+        type: "sc-gear-state",
+        scope,
+        settings: this.getGear(scope),
+        availableMcp: await (this.deps.listMcpServers?.() ?? Promise.resolve([])),
+      });
+    }
+  }
+
+  /** Push the current gear state (and the MCP list) to the webview. */
+  async pushGear(scope: ChatGearScope = "conversation") {
+    this.deps.post({
+      type: "sc-gear-state",
+      scope,
+      settings: this.getGear(scope),
+      availableMcp: await (this.deps.listMcpServers?.() ?? Promise.resolve([])),
+    });
+  }
+
+  /** True when a conversation (or the global default) logs to JSONL. */
+  private logsConversation(conversationId: string): boolean {
+    const conversation = this.find(conversationId);
+    return conversation?.gear?.logging ?? this.gear.logging;
+  }
+
+  /** Append one JSONL event for a conversation when logging is enabled. */
+  private logEvent(conversationId: string, event: ChatLogEventInput) {
+    if (!this.logsConversation(conversationId)) return;
+    const full: ChatLogEvent = { ...event, at: Date.now(), conversationId };
+    this.deps.post({ type: "sc-log-line", conversationId, event: full });
+    const writer = this.deps.appendLog;
+    if (writer) {
+      try {
+        void writer(conversationId, `${JSON.stringify(full)}\n`);
+      } catch (error) {
+        this.deps.log("error", `conversation log write failed: ${String(error)}`);
+      }
+    }
+  }
+
+  /** Throttled delta logging: at most one line per 500ms per conversation. */
+  private logDelta(conversationId: string, messageId: string, agentId: string, text: string) {
+    const now = Date.now();
+    if (now - this.lastLogDeltaAt < 500) return;
+    this.lastLogDeltaAt = now;
+    this.logEvent(conversationId, { type: "delta", messageId, agentId, text });
+  }
+
   private find(id: string): ChatConversation | undefined {
     return this.conversations.find((c) => c.id === id);
   }
@@ -624,10 +902,12 @@ export class SimpleChatService {
       conversations: this.conversations,
       currentConversationId: this.currentConversationId,
       mode: this.mode,
+      agentId: this.agentId,
       model: this.model,
       models: this.models,
       permissions: this.permissions,
       workspaceRoot: this.deps.getWorkspaceRoot() ?? null,
+      verbosity: this.verbosity,
     });
   }
 
@@ -644,6 +924,8 @@ export class SimpleChatService {
       id: `sc_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
       title: "New chat",
       mode: this.mode,
+      agentId: this.agentId,
+      agentIds: [...this.gear.agentIds],
       model: this.model ?? DEFAULT_MODEL,
       messages: [],
       plan: [],
@@ -687,6 +969,30 @@ export class SimpleChatService {
     if (conversation) conversation.mode = mode;
     this.persist();
     this.pushInit();
+  }
+
+  getAgentId(): string {
+    return this.agentId;
+  }
+
+  /** Switch the active agent; named personas also carry their mode. */
+  setAgent(agentId: string) {
+    const agent = SimpleChatService.AGENTS.find((a) => a.id === agentId);
+    if (!agent) return;
+    this.agentId = agent.id;
+    this.mode = agent.mode;
+    const conversation = this.currentConversationId ? this.find(this.currentConversationId) : undefined;
+    if (conversation) {
+      conversation.agentId = agent.id;
+      conversation.mode = agent.mode;
+    }
+    this.persist();
+    this.pushInit();
+  }
+
+  private agentPrompt(): string {
+    const agent = SimpleChatService.AGENTS.find((a) => a.id === this.agentId);
+    return agent?.prompt ?? "";
   }
 
   setModel(model: string) {
@@ -798,6 +1104,13 @@ export class SimpleChatService {
     }
     this.deps.post({ type: "sc-message", conversationId, message: userMessage });
     this.pushConversations();
+    this.logEvent(conversationId, {
+      type: "prompt",
+      messageId,
+      text,
+      agentIds: conversation.agentIds,
+      images: (userMessage.images ?? []).map((image) => ({ id: image.id, name: image.name, mime: image.mime, size: image.size })),
+    });
 
     await this.runTurn(conversationId, messageId);
   }
@@ -813,9 +1126,90 @@ export class SimpleChatService {
     await this.runTurn(conversationId, messageId);
   }
 
+  /**
+   * Steer an in-flight turn: append the user's message to the conversation
+   * so the next continuation (or the next turn once the loop finishes) sees
+   * it. Returns false when nothing is running.
+   */
+  steer(conversationId: string, messageId: string, text: string, images?: ChatImage[]): boolean {
+    const conversation = this.find(conversationId);
+    const stream =
+      this.streams.get(conversationId) ??
+      [...this.streams.entries()].find(([key]) => key.startsWith(`${conversationId}:`))?.[1];
+    if (!conversation || !stream || stream.aborted) return false;
+    const userMessage: ChatMessage = {
+      id: messageId,
+      role: "user",
+      text,
+      images: images && images.length > 0 ? images : undefined,
+      createdAt: Date.now(),
+    };
+    conversation.messages.push(userMessage);
+    conversation.updatedAt = Date.now();
+    this.persist();
+    this.deps.post({ type: "sc-message", conversationId, message: userMessage });
+    this.pushConversations();
+    this.logEvent(conversationId, {
+      type: "steer",
+      messageId,
+      text,
+      images: (userMessage.images ?? []).map((image) => ({ id: image.id, name: image.name, mime: image.mime, size: image.size })),
+    });
+    this.deps.post({
+      type: "sc-progress",
+      conversationId,
+      messageId: stream.assistantMessageId,
+      text: "steer: user note queued for the running turn",
+    });
+    void this.persist();
+    return true;
+  }
+
+  /**
+   * Delete or compress one attachment carried by a conversation message.
+   * Deletion removes it from history so future requests drop it; compression
+   * re-encodes the data URL at reduced fidelity (smaller payload, same name).
+   */
+  attachmentAction(
+    conversationId: string,
+    messageId: string,
+    imageId: string,
+    action: "delete" | "compress",
+  ): boolean {
+    const conversation = this.find(conversationId);
+    if (!conversation) return false;
+    const message = conversation.messages.find((m) => m.id === messageId);
+    if (!message?.images?.length) return false;
+    const index = message.images.findIndex((img) => img.id === imageId);
+    if (index < 0) return false;
+    if (action === "delete") {
+      message.images = message.images.filter((_, i) => i !== index);
+      if (message.images.length === 0) message.images = undefined;
+    } else {
+      const compressed = compressImageDataUrl(message.images[index].dataUrl);
+      if (!compressed) return false;
+      message.images = message.images.map((img, i) =>
+        i === index ? { ...img, dataUrl: compressed.dataUrl, size: compressed.size } : img,
+      );
+    }
+    conversation.updatedAt = Date.now();
+    this.persist();
+    this.logEvent(conversationId, {
+      type: "attachment",
+      messageId,
+      text: `${action} ${message.images?.find((img) => img.id === imageId)?.name ?? imageId}`,
+      imageId,
+      action,
+    });
+    this.deps.post({ type: "sc-message", conversationId, message: { ...message } });
+    this.pushConversations();
+    return true;
+  }
+
   cancel(conversationId: string) {
-    const stream = this.streams.get(conversationId);
-    if (stream) stream.aborted = true;
+    for (const [key, stream] of this.streams) {
+      if (key === conversationId || key.startsWith(`${conversationId}:`)) stream.aborted = true;
+    }
     for (const [requestId, request] of this.pendingPermissions) {
       if (request.conversationId === conversationId) {
         this.pendingPermissions.delete(requestId);
@@ -839,8 +1233,68 @@ export class SimpleChatService {
       return;
     }
 
+    // Multi-agent turns run one loop per selected agent in parallel; each
+    // agent gets its own assistant message so partial answers stream
+    // independently.
+    const agentIds =
+      Array.isArray(conversation.agentIds) && conversation.agentIds.length > 0
+        ? conversation.agentIds
+        : [conversation.agentId || "agent"];
+    this.deps.post({
+      type: "sc-status",
+      status: "streaming",
+      model: conversation.model,
+    });
+
+    const runs = agentIds.map((agentId) =>
+      this.runAgentTurn({
+        conversation,
+        conversationId,
+        messageId,
+        agentId,
+        workspaceRoot,
+      }),
+    );
+    const outcomes = await Promise.allSettled(runs);
+    let status: "completed" | "failed" = "completed";
+    let detail: string | undefined;
+    for (const outcome of outcomes) {
+      if (outcome.status === "rejected") {
+        status = "failed";
+        detail = String((outcome.reason as Error)?.message ?? outcome.reason);
+      }
+    }
+
+    this.deps.post({
+      type: "sc-conversation",
+      conversation: { ...conversation },
+    });
+    conversation.updatedAt = Date.now();
+    this.persist();
+    this.pushConversations();
+    this.deps.post({ type: "sc-status", status: "idle", model: conversation.model });
+    this.logEvent(conversationId, {
+      type: "complete",
+      messageId,
+      agentIds,
+      status,
+      ...(detail ? { detail } : {}),
+    });
+    if (detail) this.deps.post({ type: "sc-error", message: detail });
+  }
+
+  /** One agent's loop inside a (possibly multi-agent) turn. */
+  private async runAgentTurn(opts: {
+    conversation: ChatConversation;
+    conversationId: string;
+    messageId: string;
+    agentId: string;
+    workspaceRoot: string;
+  }): Promise<void> {
+    const { conversation, conversationId, messageId, agentId, workspaceRoot } = opts;
+    const suffix = agentId === "agent" && conversation.agentIds.length === 1 ? "" : `_${agentId}`;
     const assistantMessage: ChatMessage = {
-      id: `${messageId}_assistant`,
+      id: `${messageId}_assistant${suffix}`,
       role: "assistant",
       text: "",
       reasoning: "",
@@ -850,26 +1304,22 @@ export class SimpleChatService {
     };
     conversation.messages.push(assistantMessage);
     this.deps.post({ type: "sc-message", conversationId, message: assistantMessage });
-    this.deps.post({
-      type: "sc-status",
-      status: "streaming",
-      model: conversation.model,
-    });
 
     const stream: StreamState = {
       aborted: false,
       messageId,
       conversationId,
       assistantMessageId: assistantMessage.id,
+      agentId,
     };
-    this.streams.set(conversationId, stream);
+    this.streams.set(`${conversationId}:${agentId}`, stream);
 
     // MessageId protocol: register with QuestionGate before sending.
-    await this.gateRequest(
+    const trackRes = await this.gateRequest(
       "POST",
       "/track",
       {
-        messageId,
+        messageId: `${messageId}${suffix}`,
         workspace: workspaceRoot,
         sessionID: conversationId,
         promptHash: this
@@ -879,10 +1329,15 @@ export class SimpleChatService {
       undefined,
       this.gateUrl,
     );
+    this.deps.log(
+      trackRes.ok ? "info" : "error",
+      `QuestionGate /track ${messageId}${suffix} -> ${trackRes.status}${trackRes.ok ? "" : ` (${JSON.stringify(trackRes.body).slice(0, 200)})`}`,
+    );
 
     const routerUrl = await this.resolveRouterUrl();
+    this.deps.log("info", `Streaming completion to ${routerUrl} model=${conversation.model || this.model || DEFAULT_MODEL} agent=${agentId}`);
     const model = conversation.model || this.model || DEFAULT_MODEL;
-    const tools = this.toolDefinitions(conversation.mode);
+    const tools = this.toolDefinitions(conversation.mode, this.enabledMcpServers(conversation));
     let status: "completed" | "failed" = "completed";
     let detail: string | undefined;
 
@@ -893,15 +1348,15 @@ export class SimpleChatService {
       // A continuation must not reuse the messageId: the router dedupes on
       // x-request-id, so a repeat would be answered from cache and the loop
       // would never see the tool results.
-      let continuationId = messageId;
+      let continuationId = `${messageId}${suffix}`;
       for (let iteration = 0; iteration < MAX_TOOL_ITERATIONS; iteration++) {
         if (stream.aborted) break;
 
         const isContinuation = iteration > 0;
-        if (isContinuation) continuationId = `${messageId}_t${iteration}`;
+        if (isContinuation) continuationId = `${messageId}${suffix}_t${iteration}`;
         const requestMessages = isContinuation
-          ? this.buildContinuationMessages(conversation, assistantMessage, workspaceRoot)
-          : this.buildRequestMessages(conversation, workspaceRoot);
+          ? this.buildContinuationMessages(conversation, assistantMessage, workspaceRoot, agentId)
+          : this.buildRequestMessages(conversation, workspaceRoot, agentId);
         const outcome = await this.streamCompletion({
           routerUrl,
           model,
@@ -942,10 +1397,6 @@ export class SimpleChatService {
         conversationId,
         message: assistantMessage,
       });
-      this.deps.post({
-        type: "sc-conversation",
-        conversation: { ...conversation },
-      });
 
       // Refresh the changed-files report for this turn.
       const changed = await this.collectChangedFiles(workspaceRoot, conversation);
@@ -969,21 +1420,27 @@ export class SimpleChatService {
           ),
         },
       });
-      this.deps.post({ type: "sc-error", message: detail });
+      throw error;
     } finally {
-      this.streams.delete(conversationId);
-      conversation.updatedAt = Date.now();
-      this.persist();
-      this.pushConversations();
-      this.deps.post({ type: "sc-status", status: "idle", model });
-      await this.gateRequest("POST", `/track/${encodeURIComponent(messageId)}/complete`, {
+      this.streams.delete(`${conversationId}:${agentId}`);
+      const completeRes = await this.gateRequest("POST", `/track/${encodeURIComponent(`${messageId}${suffix}`)}/complete`, {
         status,
         detail,
       }, undefined, this.gateUrl);
+      this.deps.log(
+        completeRes.ok ? "info" : "error",
+        `QuestionGate /track/${messageId}${suffix}/complete -> ${completeRes.status} (${status})`,
+      );
     }
   }
 
-  private toolDefinitions(mode: ChatMode) {
+  /** MCP server ids enabled for a conversation (gear or global default). */
+  private enabledMcpServers(conversation: ChatConversation): string[] {
+    const enabled = conversation.gear?.mcpServers ?? this.gear.mcpServers;
+    return Array.isArray(enabled) ? enabled : [];
+  }
+
+  private toolDefinitions(mode: ChatMode, mcpServers: string[] = []) {
     const definitions: Array<{
       type: "function";
       function: { name: string; description: string; parameters: Record<string, unknown> };
@@ -1096,17 +1553,70 @@ export class SimpleChatService {
       },
     ];
     const allowed = new Set<string>(mode === "plan" ? PLAN_TOOLS : AGENT_TOOLS);
-    return definitions.filter((d) => allowed.has(d.function.name));
+    const definitions0 = definitions.filter((d) => allowed.has(d.function.name));
+    if (mcpServers.length > 0) {
+      definitions0.push({
+        type: "function",
+        function: {
+          name: "mcp_call",
+          description:
+            "Call a tool on an enabled MCP server. server is the server id, tool the tool name, arguments a JSON object of its input schema.",
+          parameters: {
+            type: "object",
+            properties: {
+              server: { type: "string", description: "MCP server id enabled for this conversation" },
+              tool: { type: "string", description: "Tool name on that server" },
+              arguments: { type: "object", description: "Tool input arguments" },
+            },
+            required: ["server", "tool"],
+          },
+        },
+      });
+    }
+    return definitions0;
+  }
+
+  /**
+   * Named agents offered in the mode switch. "plan" and "agent" are the
+   * built-ins; each extra agent carries a system prompt suffix so the model
+   * adopts its persona and tool focus without a separate UI surface.
+   */
+  static readonly AGENTS: Array<{ id: string; label: string; prompt: string; mode: ChatMode }> = [
+    { id: "plan", label: "Plan", prompt: "", mode: "plan" },
+    { id: "agent", label: "Agent", prompt: "", mode: "agent" },
+    {
+      id: "reviewer",
+      label: "Reviewer",
+      prompt:
+        "You are a code reviewer. Read the relevant files, then report findings " +
+        "ordered by severity. Do not edit files; suggest exact replacements instead.",
+      mode: "agent",
+    },
+    {
+      id: "explorer",
+      label: "Explorer",
+      prompt:
+        "You are a codebase explorer. Map the requested area with read-only tools " +
+        "and answer with file references. Do not edit files.",
+      mode: "agent",
+    },
+  ];
+
+  /** System prompt for a conversation: base mode prompt plus agent persona. */
+  private systemPromptFor(conversation: ChatConversation, agentId?: string): string {
+    const base = conversation.mode === "plan" ? SYSTEM_PROMPT_PLAN : SYSTEM_PROMPT_AGENT;
+    const agent = SimpleChatService.AGENTS.find((a) => a.id === (agentId ?? conversation.agentId));
+    return agent?.prompt ? `${base}\n\n${agent.prompt}` : base;
   }
 
   /** Build the OpenAI message array sent to the model. */
   private buildRequestMessages(
     conversation: ChatConversation,
     workspaceRoot: string,
+    agentId?: string,
   ): Array<Record<string, unknown>> {
     const mode = conversation.mode;
-    const system =
-      mode === "plan" ? SYSTEM_PROMPT_PLAN : SYSTEM_PROMPT_AGENT;
+    const system = this.systemPromptFor(conversation, agentId);
     const messages: Array<Record<string, unknown>> = [
       {
         role: "system",
@@ -1119,10 +1629,7 @@ export class SimpleChatService {
         if (message.images && message.images.length > 0) {
           const content: Array<Record<string, unknown>> = [
             { type: "text", text: message.text },
-            ...message.images.map((image) => ({
-              type: "image_url",
-              image_url: { url: image.dataUrl },
-            })),
+            ...message.images.map(attachmentContent),
           ];
           messages.push({ role: "user", content });
         } else {
@@ -1160,9 +1667,10 @@ export class SimpleChatService {
     conversation: ChatConversation,
     assistantMessage: ChatMessage,
     workspaceRoot: string,
+    agentId?: string,
   ): Array<Record<string, unknown>> {
     const mode = conversation.mode;
-    const system = mode === "plan" ? SYSTEM_PROMPT_PLAN : SYSTEM_PROMPT_AGENT;
+    const system = this.systemPromptFor(conversation, agentId);
     const messages: Array<Record<string, unknown>> = [
       {
         role: "system",
@@ -1176,10 +1684,7 @@ export class SimpleChatService {
         if (message.images && message.images.length > 0) {
           const content: Array<Record<string, unknown>> = [
             { type: "text", text: message.text },
-            ...message.images.map((image) => ({
-              type: "image_url",
-              image_url: { url: image.dataUrl },
-            })),
+            ...message.images.map(attachmentContent),
           ];
           messages.push({ role: "user", content });
         } else {
@@ -1252,12 +1757,14 @@ export class SimpleChatService {
     const applyDelta = (delta: NonNullable<ReturnType<typeof parseChatCompletionChunk>>) => {
       if (delta.reasoning) {
         assistantMessage.reasoning = (assistantMessage.reasoning ?? "") + delta.reasoning;
-        this.deps.post({
-          type: "sc-delta",
-          conversationId: stream.conversationId,
-          messageId: stream.assistantMessageId,
-          reasoning: delta.reasoning,
-        });
+        if (this.verbosity !== "quiet") {
+          this.deps.post({
+            type: "sc-delta",
+            conversationId: stream.conversationId,
+            messageId: stream.assistantMessageId,
+            reasoning: delta.reasoning,
+          });
+        }
         if (!reasoningStarted) {
           reasoningStarted = true;
           void this.mirrorEvent(messageId, "thinking_started", undefined, undefined, undefined);
@@ -1272,6 +1779,7 @@ export class SimpleChatService {
           messageId: stream.assistantMessageId,
           text: delta.content,
         });
+        this.logDelta(stream.conversationId, stream.assistantMessageId, stream.agentId, delta.content);
         this.maybeMirrorEvent(messageId, "text_delta", delta.content);
       }
       if (delta.toolCalls) {
@@ -1289,18 +1797,24 @@ export class SimpleChatService {
     // SSE frames can straddle network chunks, so the parser keeps its own
     // leftover buffer across calls.
     let leftover = "";
-    const request = this.http.stream(
-      {
-        baseUrl: routerUrl,
-        path: "/v1/chat/completions",
-        method: "POST",
-        headers: {
-          Accept: "text/event-stream",
-          "Content-Type": "application/json",
-          "x-request-id": messageId,
-        },
-        body,
+    const streamOptions: import("./simpleChatPlatform").HttpOptions = {
+      baseUrl: routerUrl,
+      path: "/v1/chat/completions",
+      method: "POST",
+      headers: {
+        Accept: "text/event-stream",
+        "Content-Type": "application/json",
+        "x-request-id": messageId,
       },
+      body,
+    };
+    // Lite profile: cap the socket idle time so a stalled router surfaces
+    // quickly instead of holding the turn open.
+    if (this.timeoutProfile === "lite") {
+      streamOptions.timeoutMs = LITE_ROUTER_IDLE_TIMEOUT_MS;
+    }
+    const request = this.http.stream(
+      streamOptions,
       (chunk) => {
         const combined = leftover + chunk;
         const { payloads, rest } = splitSseData(combined);
@@ -1319,6 +1833,10 @@ export class SimpleChatService {
 
     try {
       const result = await request;
+      this.deps.log(
+        result.status === 0 || result.status === 200 ? "info" : "error",
+        `Router ${routerUrl}/v1/chat/completions -> ${result.status} bytes=${result.text.length} messageId=${messageId}`,
+      );
       if (result.status !== 0 && result.status !== 200) {
         throw new Error(`HTTP ${result.status}: ${result.text.slice(0, 400)}`);
       }
@@ -1359,6 +1877,16 @@ export class SimpleChatService {
     });
     if (toolCalls.length > 0) {
       for (const tc of toolCalls) {
+        // Detailed verbosity streams per-iteration progress lines while tools
+        // run; normal verbosity only shows the tool cards themselves.
+        if (this.verbosity === "detailed") {
+          this.deps.post({
+            type: "sc-progress",
+            conversationId: stream.conversationId,
+            messageId: stream.assistantMessageId,
+            text: `iteration: calling ${tc.name} (${tc.summary ?? tc.target ?? ""})`,
+          });
+        }
         this.deps.post({
           type: "sc-tool",
           conversationId: stream.conversationId,
@@ -1486,6 +2014,13 @@ export class SimpleChatService {
     };
     this.pendingPermissions.set(request.id, request);
     toolCall.status = "awaiting-permission";
+    this.logEvent(conversation.id, {
+      type: "permission",
+      messageId,
+      tool: toolCall.name,
+      target,
+      status: "awaiting-permission",
+    });
     this.deps.post({
       type: "sc-tool",
       conversationId: conversation.id,
@@ -1531,7 +2066,7 @@ export class SimpleChatService {
         { tool: request.tool, pattern: "*", effect: "allow" },
       ];
       this.savePermissions();
-      this.deps.post({ type: "sc-init", conversations: this.conversations, currentConversationId: this.currentConversationId, mode: this.mode, model: this.model, models: this.models, permissions: this.permissions, workspaceRoot: this.deps.getWorkspaceRoot() ?? null });
+      this.deps.post({ type: "sc-init", conversations: this.conversations, currentConversationId: this.currentConversationId, mode: this.mode, agentId: this.agentId, model: this.model, models: this.models, permissions: this.permissions, workspaceRoot: this.deps.getWorkspaceRoot() ?? null, verbosity: this.verbosity });
     }
 
     this.deps.post({
@@ -1588,6 +2123,14 @@ export class SimpleChatService {
         messageId: assistantMessage.id,
         toolCall,
       });
+      if (this.verbosity === "detailed") {
+        this.deps.post({
+          type: "sc-progress",
+          conversationId: conversation.id,
+          messageId: assistantMessage.id,
+          text: `running: ${toolCall.summary ?? toolCall.name}`,
+        });
+      }
 
       try {
         const output = await this.executeTool(toolCall, workspaceRoot);
@@ -1599,6 +2142,17 @@ export class SimpleChatService {
         toolCall.error = String((error as Error)?.message ?? error);
         toolCall.output = toolCall.error;
       }
+
+      this.logEvent(conversation.id, {
+        type: "tool",
+        messageId: assistantMessage.id,
+        agentId: stream.agentId,
+        tool: toolCall.name,
+        status: toolCall.status,
+        target: toolCall.target,
+        output: toolCall.output,
+        error: toolCall.error,
+      });
 
       this.deps.post({
         type: "sc-tool",
@@ -1698,6 +2252,19 @@ export class SimpleChatService {
           });
         }
         return `Recorded ${items.length} plan steps.`;
+      }
+      case "mcp_call": {
+        const server = String(args.server ?? "");
+        const tool = String(args.tool ?? "");
+        if (!server || !tool) throw new Error("mcp_call requires server and tool");
+        const callMcp = this.deps.callMcp;
+        if (!callMcp) throw new Error("MCP calls are not available in this host");
+        const arguments_ =
+          args.arguments && typeof args.arguments === "object"
+            ? (args.arguments as Record<string, unknown>)
+            : {};
+        const result = await callMcp(server, tool, arguments_);
+        return typeof result === "string" ? result : JSON.stringify(result);
       }
       default:
         throw new Error(`Unknown tool: ${toolCall.name}`);

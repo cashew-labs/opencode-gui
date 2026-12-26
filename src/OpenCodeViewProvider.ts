@@ -104,11 +104,13 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
         // Handle log messages from webview
         if (msg.type === "log") {
           const logger = getLogger();
-          const level = msg.level as "debug" | "info" | "error";
+          const level = msg.level as "debug" | "info" | "warn" | "error";
           const message = msg.message as string;
           const logData = msg.data;
           if (level === "error") {
             logger.error(`[Webview] ${message}`, logData);
+          } else if (level === "warn") {
+            logger.warn(`[Webview] ${message}`, logData);
           } else if (level === "info") {
             logger.info(`[Webview] ${message}`, logData);
           } else {
@@ -455,6 +457,22 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
       serviceUrl: this._openCodeService.getServerUrl(),
       workspaceRoot: this._openCodeService.getWorkspaceRoot(),
     });
+    // If the service is not ready yet (e.g. the server is still starting or
+    // the first initialize() failed), retry initialization before giving up
+    // so a slow/crashed first start does not leave the chat tab dead.
+    if (!this._openCodeService.isReady()) {
+      logger.info("[ViewProvider] service not ready; attempting initialize() from _handleReady");
+      try {
+        await this._openCodeService.initialize(
+          this._openCodeService.getWorkspaceRoot() ??
+            vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
+        );
+      } catch (error) {
+        logger.error("[ViewProvider] lazy initialize failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
     try {
       const currentSessionId =
         this._openCodeService.getCurrentSessionId() ??
@@ -477,7 +495,7 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
         }
       }
 
-      const initMsg = {
+      const initMsg: Extract<HostMessage, { type: "init" }> = {
         type: "init",
         ready: this._openCodeService.isReady(),
         workspaceRoot: this._openCodeService.getWorkspaceRoot(),
@@ -580,6 +598,8 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
     // Close existing connection with this id
     this._handleSSEClose(id);
 
+    let eventCount = 0;
+
     // Create logger adapter for SseClient
     const sseLogger: SseLogger = {
       info: (msg, ...args) => logger.info(msg, ...args),
@@ -600,6 +620,15 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
 
     const client = new SseClient(url, {
       onEvent: (event: SseEvent) => {
+        eventCount++;
+        if (eventCount <= 5 || eventCount % 50 === 0) {
+          logger.info("[ViewProvider] SSE event forwarded", {
+            id,
+            eventCount,
+            eventType: event.event,
+            dataLen: event.data.length,
+          });
+        }
         this._sendMessage({
           type: "sseEvent",
           id,
@@ -662,6 +691,7 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
     logger.info(
       "[ViewProvider] SSE subscription started with resilient client:",
       id,
+      { url },
     );
   }
 
@@ -738,6 +768,14 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
     const controller = new AbortController();
     this._proxyFetchControllers.set(id, controller);
 
+    const startedAt = Date.now();
+    logger.info("[ViewProvider] proxyFetch started", {
+      id,
+      method: init?.method ?? "GET",
+      url,
+      bodyLen: init?.body?.length ?? 0,
+    });
+
     try {
       const requestHeaders: Record<string, string> = {
         ...(init?.headers ?? {}),
@@ -763,6 +801,15 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
       const headers: Record<string, string> = {};
       res.headers.forEach((value, key) => {
         headers[key] = value;
+      });
+
+      logger.info("[ViewProvider] proxyFetch completed", {
+        id,
+        method: init?.method ?? "GET",
+        url,
+        status: res.status,
+        durationMs: Date.now() - startedAt,
+        bodyLen: bodyText.length,
       });
 
       this._sendMessage({

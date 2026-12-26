@@ -10,14 +10,14 @@ interface AgentSwitcherProps {
 export function AgentSwitcher(props: AgentSwitcherProps) {
   const currentAgent = () => {
     const name = props.selectedAgent;
-    return props.agents.find(a => a.name === name);
+    return props.agents.find(a => a.name === name || a.id === name);
   };
   
   const cycleAgent = () => {
     const agentList = props.agents;
     if (agentList.length === 0) return;
     
-    const currentIndex = agentList.findIndex(a => a.name === props.selectedAgent);
+    const currentIndex = agentList.findIndex(a => a.name === props.selectedAgent || a.id === props.selectedAgent);
     const nextIndex = (currentIndex + 1) % agentList.length;
     props.onAgentChange(agentList[nextIndex].name);
   };

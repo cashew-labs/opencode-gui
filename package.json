@@ -2,7 +2,7 @@
   "name": "opencode-vscode",
   "displayName": "OpenCode GUI",
   "description": "OpenCode AI coding agent for VSCode GUI extension",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "publisher": "TanishqKancharla",
   "icon": "media/logo.png",
   "repository": {
@@ -69,6 +69,11 @@
           "id": "opencode",
           "title": "OpenCode",
           "icon": "media/icon.svg"
+        },
+        {
+          "id": "opencodeLite",
+          "title": "OpenCode-lite",
+          "icon": "media/icon.svg"
         }
       ]
     },
@@ -89,12 +94,24 @@
           "id": "opencode.todoerView",
           "name": "Todoer"
         }
+      ],
+      "opencodeLite": [
+        {
+          "type": "webview",
+          "id": "opencode.liteView",
+          "name": "OpenCode-lite"
+        }
       ]
     },
     "commands": [
       {
         "command": "opencode.addSelectionToPrompt",
         "title": "Add Selection to Prompt",
+        "category": "OpenCode"
+      },
+      {
+        "command": "opencode.openLiteWindow",
+        "title": "OpenCode-Lite: Open viewer window",
         "category": "OpenCode"
       },
       {
@@ -129,6 +146,13 @@
           "command": "opencode.addSelectionToPrompt",
           "when": "editorTextFocus",
           "group": "navigation@9"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "opencode.openLiteWindow",
+          "when": "view == opencode.liteView",
+          "group": "navigation"
         }
       ]
     }

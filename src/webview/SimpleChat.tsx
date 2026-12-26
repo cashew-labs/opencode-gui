@@ -13,6 +13,8 @@ import type {
   PermissionRequest as HostPermissionRequest,
   ChatImage as HostChatImage,
   ChatModelsSnapshot as HostModelsSnapshot,
+  ChatVerbosity,
+  ChatGearScope,
   SimpleChatHostMessage,
 } from "../SimpleChatService";
 import "./App.css";
@@ -36,6 +38,20 @@ type PermissionRule = HostPermissionRule;
 type PermissionRequest = HostPermissionRequest;
 type ModelsSnapshot = HostModelsSnapshot;
 type HostMessage = SimpleChatHostMessage;
+
+/** Agents offered by the mode switch (mirrors SimpleChatService.AGENTS). */
+const AGENTS: Array<{ id: string; label: string; mode: "plan" | "agent" }> = [
+  { id: "plan", label: "Plan", mode: "plan" },
+  { id: "agent", label: "Agent", mode: "agent" },
+  { id: "reviewer", label: "Reviewer", mode: "agent" },
+  { id: "explorer", label: "Explorer", mode: "agent" },
+];
+
+const VERBOSITIES: Array<{ id: ChatVerbosity; label: string; title: string }> = [
+  { id: "quiet", label: "Quiet", title: "Hide thinking and progress lines" },
+  { id: "normal", label: "Normal", title: "Show thinking; tool cards only" },
+  { id: "detailed", label: "Detailed", title: "Show thinking plus per-step progress lines" },
+];
 
 function formatRelativeTime(timestamp: number): string {
   const diff = Date.now() - timestamp;
@@ -62,17 +78,34 @@ interface ChatState {
   ) => void;
   setCurrentConversationId: (id: string | null) => void;
   setMode: (mode: "plan" | "agent") => void;
+  setAgentId: (id: string) => void;
+  setSelectedAgentIds: (ids: string[]) => void;
   setModel: (model: string | null) => void;
   setModels: (models: ModelsSnapshot | null) => void;
   setPermissions: (rules: PermissionRule[]) => void;
   setWorkspaceRoot: (root: string | null) => void;
   setStatus: (status: "idle" | "streaming" | "waiting-permission") => void;
   setHostError: (message: string | null) => void;
+  setVerbosity: (verbosity: ChatVerbosity) => void;
+  setGearScope: (scope: ChatGearScope) => void;
+  setGearLogging: (logging: boolean) => void;
+  setGearMcp: (servers: string[]) => void;
+  setAvailableMcp: (servers: Array<{ id: string; label: string }>) => void;
+  gearOpen: () => boolean;
+  setProgress: (update: (prev: ProgressLine[]) => ProgressLine[]) => void;
   setResolvedPermissions: (
     update: (prev: Map<string, "allow" | "ask" | "deny">) => Map<string, "allow" | "ask" | "deny">,
   ) => void;
   currentConversationId: () => string | null;
   status: () => "idle" | "streaming" | "waiting-permission";
+}
+
+export interface ProgressLine {
+  id: number;
+  conversationId: string;
+  messageId: string;
+  text: string;
+  at: number;
 }
 
 function applyHostMessage(msg: HostMessage, state: ChatState) {
@@ -81,10 +114,15 @@ function applyHostMessage(msg: HostMessage, state: ChatState) {
       state.setConversations(() => msg.conversations);
       state.setCurrentConversationId(msg.currentConversationId);
       state.setMode(msg.mode);
+      state.setAgentId(msg.agentId);
+      state.setSelectedAgentIds(
+        msg.conversations.find((c) => c.id === msg.currentConversationId)?.agentIds ?? ["agent"],
+      );
       state.setModel(msg.model);
       if (msg.models) state.setModels(msg.models);
       state.setPermissions(msg.permissions);
       state.setWorkspaceRoot(msg.workspaceRoot);
+      if (msg.verbosity) state.setVerbosity(msg.verbosity);
       break;
     case "sc-conversations":
       state.setConversations(() => msg.conversations);
@@ -152,6 +190,18 @@ function applyHostMessage(msg: HostMessage, state: ChatState) {
         prev.map((c) => (c.id === msg.conversationId ? { ...c, plan: msg.plan } : c)),
       );
       break;
+    case "sc-progress":
+      state.setProgress((prev) => [
+        ...prev.slice(-49),
+        {
+          id: ++progressCounter,
+          conversationId: msg.conversationId,
+          messageId: msg.messageId,
+          text: msg.text,
+          at: Date.now(),
+        },
+      ]);
+      break;
     case "sc-permission":
       // Permissions render inline on the tool card; nothing extra to store.
       break;
@@ -173,6 +223,17 @@ function applyHostMessage(msg: HostMessage, state: ChatState) {
     case "sc-status":
       state.setStatus(msg.status);
       if (msg.model) state.setModel(msg.model);
+      break;
+    case "sc-gear-state":
+      state.setGearScope(msg.scope);
+      state.setGearLogging(msg.settings.logging);
+      state.setGearMcp(msg.settings.mcpServers);
+      // Only adopt the agent list when the gear is actually open; a background
+      // refresh must not clobber the user's in-flight multi-select.
+      if (state.gearOpen()) state.setSelectedAgentIds(msg.settings.agentIds);
+      state.setAvailableMcp(msg.availableMcp);
+      break;
+    case "sc-log-line":
       break;
     case "sc-error":
       state.setHostError(msg.message);
@@ -197,7 +258,10 @@ function nextId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${idCounter.toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
 }
 
+let progressCounter = 0;
+
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const MAX_TEXT_FILE_BYTES = 200_000;
 
 function readFileAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -212,6 +276,9 @@ function App() {
   const [conversations, setConversations] = createSignal<ChatConversation[]>([]);
   const [currentConversationId, setCurrentConversationId] = createSignal<string | null>(null);
   const [mode, setMode] = createSignal<"plan" | "agent">("agent");
+  const [agentId, setAgentId] = createSignal<string>("agent");
+  /** Agents running in parallel for the current conversation's turns. */
+  const [selectedAgentIds, setSelectedAgentIds] = createSignal<string[]>(["agent"]);
   const [model, setModel] = createSignal<string | null>(null);
   const [models, setModels] = createSignal<ModelsSnapshot | null>(null);
   const [permissions, setPermissions] = createSignal<PermissionRule[]>([]);
@@ -220,6 +287,15 @@ function App() {
   const [images, setImages] = createSignal<ChatImage[]>([]);
   const [status, setStatus] = createSignal<"idle" | "streaming" | "waiting-permission">("idle");
   const [hostError, setHostError] = createSignal<string | null>(null);
+  const [verbosity, setVerbosity] = createSignal<ChatVerbosity>("normal");
+  const [verbosityMenuOpen, setVerbosityMenuOpen] = createSignal(false);
+  const [gearOpen, setGearOpen] = createSignal(false);
+  const [gearScope, setGearScope] = createSignal<ChatGearScope>("conversation");
+  const [gearLogging, setGearLogging] = createSignal(false);
+  const [gearMcp, setGearMcp] = createSignal<string[]>([]);
+  const [availableMcp, setAvailableMcp] = createSignal<Array<{ id: string; label: string }>>([]);
+  const [attachmentsOpen, setAttachmentsOpen] = createSignal(false);
+  const [progress, setProgress] = createSignal<ProgressLine[]>([]);
   const [dropdownOpen, setDropdownOpen] = createSignal(false);
   const [modelMenuOpen, setModelMenuOpen] = createSignal(false);
   const [listening, setListening] = createSignal(false);
@@ -239,6 +315,17 @@ function App() {
   const changedFiles = createMemo(() => currentConversation()?.changedFiles ?? []);
   const hasMessages = createMemo(() => messages().length > 0);
   const isStreaming = createMemo(() => status() !== "idle");
+  const conversationProgress = createMemo(() =>
+    progress().filter((line) => line.conversationId === currentConversationId()),
+  );
+  /** Attachments carried by this conversation, oldest first. */
+  const attachments = createMemo(() => {
+    const list: Array<{ message: ChatMessage; image: ChatImage }> = [];
+    for (const message of messages()) {
+      for (const image of message.images ?? []) list.push({ message, image });
+    }
+    return list;
+  });
   const workspaceName = createMemo(() => {
     const root = workspaceRoot();
     if (!root) return "no workspace";
@@ -270,12 +357,21 @@ function App() {
       setConversations,
       setCurrentConversationId,
       setMode,
+      setAgentId,
+      setSelectedAgentIds,
       setModel,
       setModels,
       setPermissions,
       setWorkspaceRoot,
       setStatus,
       setHostError,
+      setVerbosity,
+      setGearScope,
+      setGearLogging,
+      setGearMcp,
+      setAvailableMcp,
+      gearOpen,
+      setProgress,
       setResolvedPermissions,
       currentConversationId,
       status,
@@ -306,22 +402,34 @@ function App() {
   const addFiles = async (files: FileList | File[]) => {
     const list = Array.from(files);
     for (const file of list) {
-      if (file.size > MAX_IMAGE_BYTES) {
-        setHostError(`${file.name} is larger than ${MAX_IMAGE_BYTES / 1024 / 1024}MB`);
+      const isImage = file.type.startsWith("image/");
+      const limit = isImage ? MAX_IMAGE_BYTES : MAX_TEXT_FILE_BYTES;
+      if (file.size > limit) {
+        setHostError(`${file.name} exceeds the ${isImage ? "8MB image" : "200KB text file"} limit.`);
         continue;
       }
-      const isImage = file.type.startsWith("image/");
-      const dataUrl = await readFileAsDataUrl(file);
-      setImages((prev) => [
-        ...prev,
-        {
-          id: nextId("img"),
-          name: file.name,
-          mime: isImage ? file.type : "application/octet-stream",
-          dataUrl,
-          size: file.size,
-        },
-      ]);
+      try {
+        if (!isImage && (file.type === "application/pdf" || /\.pdf$/i.test(file.name))) {
+          throw new Error("PDF attachments are not supported by this chat yet.");
+        }
+        const dataUrl = isImage ? await readFileAsDataUrl(file) : "";
+        const text = isImage ? undefined : new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer());
+        if (text?.includes("\0")) throw new Error("Binary files, including PDFs, are not supported.");
+        setImages((prev) => [
+          ...prev,
+          {
+            id: nextId("img"),
+            name: file.name,
+            mime: file.type || "text/plain",
+            dataUrl,
+            text,
+            size: file.size,
+          },
+        ]);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        setHostError(`Could not attach ${file.name}: ${detail}`);
+      }
     }
   };
 
@@ -396,7 +504,29 @@ function App() {
   const submit = () => {
     const text = input().trim();
     const attached = images();
-    if ((!text && attached.length === 0) || isStreaming()) return;
+    if (!text && attached.length === 0) return;
+    // The prompt box stays alive while a turn runs: submitting mid-stream
+    // steers the in-flight turn instead of being rejected.
+    if (isStreaming()) {
+      const conversationId = currentConversationId();
+      if (!conversationId) return;
+      const pinned = (window as { __nextMessageId?: string }).__nextMessageId;
+      const messageId = pinned || nextId("msg");
+      if (pinned) (window as { __nextMessageId?: string }).__nextMessageId = undefined;
+      send({
+        type: "sc-prompt",
+        conversationId,
+        messageId,
+        text,
+        images: attached.length > 0 ? attached : undefined,
+        steer: true,
+      });
+      setInput("");
+      editorMethods?.clear();
+      setImages([]);
+      stopSpeech();
+      return;
+    }
     // The host creates the conversation when conversationId is empty, so the
     // user's message is always the first thing on screen.
     const conversationId = currentConversationId() ?? "";
@@ -459,6 +589,16 @@ function App() {
 
   const openFile = (target: string) => {
     send({ type: "sc-open-file", path: target });
+  };
+
+  const toggleAgent = (id: string) => {
+    const next = selectedAgentIds().includes(id)
+      ? selectedAgentIds().filter((value) => value !== id)
+      : [...selectedAgentIds(), id];
+    // At least one agent must stay selected.
+    const safe = next.length > 0 ? next : [id];
+    setSelectedAgentIds(safe);
+    send({ type: "sc-gear-set", scope: "conversation", agentIds: safe });
   };
 
   const currentTitle = createMemo(() => currentConversation()?.title ?? "New chat");
@@ -540,28 +680,151 @@ function App() {
           </Show>
         </div>
 
-        <div class="simple-mode-switch" role="group" aria-label="Mode">
-          <button
-            type="button"
-            class={`simple-mode-button ${mode() === "plan" ? "active" : ""}`}
-            onClick={() => {
-              setMode("plan");
-              send({ type: "sc-mode", mode: "plan" });
-            }}
-          >
-            Plan
-          </button>
-          <button
-            type="button"
-            class={`simple-mode-button ${mode() === "agent" ? "active" : ""}`}
-            onClick={() => {
-              setMode("agent");
-              send({ type: "sc-mode", mode: "agent" });
-            }}
-          >
-            Agent
-          </button>
+        <div class="simple-mode-switch" role="group" aria-label="Agents">
+          <For each={AGENTS}>
+            {(agent) => (
+              <button
+                type="button"
+                class={`simple-mode-button ${selectedAgentIds().includes(agent.id) ? "active" : ""}`}
+                aria-pressed={selectedAgentIds().includes(agent.id)}
+                title={`Run ${agent.label} in parallel with the other selected agents`}
+                onClick={() => toggleAgent(agent.id)}
+              >
+                {agent.label}
+              </button>
+            )}
+          </For>
         </div>
+
+        <div class="simple-verbosity-picker">
+          <button
+            type="button"
+            class="simple-model-button"
+            onClick={() => setVerbosityMenuOpen((v) => !v)}
+            aria-label="Prompt verbosity"
+            aria-expanded={verbosityMenuOpen()}
+            title="Verbosity of the live prompt-processing readout"
+          >
+            {verbosity()}
+          </button>
+          <Show when={verbosityMenuOpen()}>
+            <div class="simple-model-menu">
+              <For each={VERBOSITIES}>
+                {(entry) => (
+                  <button
+                    type="button"
+                    class={`simple-model-option ${entry.id === verbosity() ? "active" : ""}`}
+                    title={entry.title}
+                    onClick={() => {
+                      setVerbosity(entry.id);
+                      setVerbosityMenuOpen(false);
+                      send({ type: "sc-verbosity", verbosity: entry.id });
+                    }}
+                  >
+                    <span class="simple-model-option__name">{entry.label}</span>
+                  </button>
+                )}
+              </For>
+            </div>
+          </Show>
+        </div>
+
+        <div class="simple-gear-picker">
+          <button
+            type="button"
+            class="simple-model-button"
+            onClick={() => {
+              const next = !gearOpen();
+              setGearOpen(next);
+              if (next) send({ type: "sc-gear-open", scope: gearScope() });
+            }}
+            aria-label="Conversation settings"
+            aria-expanded={gearOpen()}
+            title="Logging, MCP servers, and agents for this conversation or all"
+          >
+            ⚙
+          </button>
+          <Show when={gearOpen()}>
+            <div class="simple-gear-menu">
+              <div class="simple-gear-row" role="group" aria-label="Gear scope">
+                <button
+                  type="button"
+                  class={`simple-mode-button ${gearScope() === "conversation" ? "active" : ""}`}
+                  onClick={() => setGearScope("conversation")}
+                >
+                  This chat
+                </button>
+                <button
+                  type="button"
+                  class={`simple-mode-button ${gearScope() === "all" ? "active" : ""}`}
+                  onClick={() => setGearScope("all")}
+                >
+                  All chats
+                </button>
+              </div>
+              <label class="simple-gear-row">
+                <input
+                  type="checkbox"
+                  checked={gearLogging()}
+                  onChange={(e) => {
+                    const logging = e.currentTarget.checked;
+                    setGearLogging(logging);
+                    send({ type: "sc-gear-set", scope: gearScope(), logging });
+                  }}
+                />
+                <span>Log conversation (JSONL)</span>
+              </label>
+              <div class="simple-gear-section">MCP servers</div>
+              <Show
+                when={availableMcp().length > 0}
+                fallback={<div class="simple-gear-empty">No MCP servers contributed.</div>}
+              >
+                <For each={availableMcp()}>
+                  {(server) => (
+                    <label class="simple-gear-row">
+                      <input
+                        type="checkbox"
+                        checked={gearMcp().includes(server.id)}
+                        onChange={(e) => {
+                          const checked = e.currentTarget.checked;
+                          const next = checked
+                            ? [...gearMcp(), server.id]
+                            : gearMcp().filter((id) => id !== server.id);
+                          setGearMcp(next);
+                          send({ type: "sc-gear-set", scope: gearScope(), mcpServers: next });
+                        }}
+                      />
+                      <span>{server.label}</span>
+                    </label>
+                  )}
+                </For>
+              </Show>
+              <div class="simple-gear-section">Agents</div>
+              <For each={AGENTS}>
+                {(agent) => (
+                  <label class="simple-gear-row">
+                    <input
+                      type="checkbox"
+                      checked={selectedAgentIds().includes(agent.id)}
+                      onChange={() => toggleAgent(agent.id)}
+                    />
+                    <span>{agent.label}</span>
+                  </label>
+                )}
+              </For>
+            </div>
+          </Show>
+        </div>
+
+        <button
+          type="button"
+          class={`simple-attachments-button ${attachmentsOpen() ? "active" : ""}`}
+          onClick={() => setAttachmentsOpen((v) => !v)}
+          aria-label="Conversation attachments"
+          title="Attachments carried by this conversation"
+        >
+          📎{attachments().length > 0 ? attachments().length : ""}
+        </button>
 
         <div class="simple-model-picker">
           <button
@@ -677,12 +940,14 @@ function App() {
                                     title={image.name}
                                     onClick={() => openFile(image.name)}
                                   >
-                                    <img
-                                      class="message-image__thumb"
-                                      src={image.dataUrl}
-                                      alt={image.name}
-                                      loading="lazy"
-                                    />
+                                    <Show when={image.text === undefined} fallback={<span>File</span>}>
+                                      <img
+                                        class="message-image__thumb"
+                                        src={image.dataUrl}
+                                        alt={image.name}
+                                        loading="lazy"
+                                      />
+                                    </Show>
                                     <span class="message-image__caption">{image.name}</span>
                                   </button>
                                 )}
@@ -755,6 +1020,18 @@ function App() {
               )}
             </For>
 
+            <Show when={conversationProgress().length > 0 && verbosity() === "detailed"}>
+              <div class="simple-progress" role="log" aria-label="Prompt processing">
+                <For each={conversationProgress()}>
+                  {(line) => (
+                    <div class="simple-progress__line">
+                      <span class="simple-progress__text">{line.text}</span>
+                    </div>
+                  )}
+                </For>
+              </div>
+            </Show>
+
             <Show when={plan().length > 0}>
               <div class="simple-plan" role="group" aria-label="Plan">
                 <div class="simple-plan__title">Plan</div>
@@ -801,13 +1078,85 @@ function App() {
       </div>
 
       <div class="input-divider" />
+      <Show when={attachmentsOpen()}>
+        <div class="simple-attachments" role="group" aria-label="Conversation attachments">
+          <div class="simple-attachments__title">
+            Attachments ({attachments().length})
+            <button
+              type="button"
+              class="simple-attachments__close"
+              onClick={() => setAttachmentsOpen(false)}
+              aria-label="Close attachments"
+            >
+              ×
+            </button>
+          </div>
+          <Show
+            when={attachments().length > 0}
+            fallback={<div class="simple-attachments__empty">No attachments in this conversation yet.</div>}
+          >
+            <For each={attachments()}>
+              {({ message, image }) => (
+                <div class="simple-attachments__item" title={image.name}>
+                  <Show when={image.text === undefined} fallback={<span>File</span>}>
+                    <img class="simple-attachments__thumb" src={image.dataUrl} alt={image.name} />
+                  </Show>
+                  <div class="simple-attachments__meta">
+                    <span class="simple-attachments__name">{image.name}</span>
+                    <span class="simple-attachments__detail">
+                      {Math.round((image.size ?? 0) / 1024)}KB ·{" "}
+                      {formatRelativeTime(message.createdAt)}
+                    </span>
+                  </div>
+                  <Show when={image.text === undefined}>
+                    <button
+                      type="button"
+                      class="simple-attachments__action"
+                      title="Compress this attachment"
+                      onClick={() =>
+                        send({
+                          type: "sc-attachment-action",
+                          conversationId: currentConversationId() ?? "",
+                          messageId: message.id,
+                          imageId: image.id,
+                          action: "compress",
+                        })
+                      }
+                    >
+                      Compress
+                    </button>
+                  </Show>
+                  <button
+                    type="button"
+                    class="simple-attachments__action simple-attachments__action--delete"
+                    title="Delete this attachment from the conversation"
+                    onClick={() =>
+                      send({
+                        type: "sc-attachment-action",
+                        conversationId: currentConversationId() ?? "",
+                        messageId: message.id,
+                        imageId: image.id,
+                        action: "delete",
+                      })
+                    }
+                  >
+                    Delete
+                  </button>
+                </div>
+              )}
+            </For>
+          </Show>
+        </div>
+      </Show>
       <div class="input-bar-wrapper">
         <Show when={images().length > 0}>
           <div class="input-images">
             <For each={images()}>
               {(image) => (
                 <div class="input-image" title={image.name}>
-                  <img class="input-image__thumb" src={image.dataUrl} alt={image.name} />
+                  <Show when={image.text === undefined} fallback={<span>File</span>}>
+                    <img class="input-image__thumb" src={image.dataUrl} alt={image.name} />
+                  </Show>
                   <span class="input-image__name">{image.name}</span>
                   <button
                     type="button"
@@ -854,10 +1203,10 @@ function App() {
             value={input()}
             onInput={setInput}
             onSubmit={submit}
-            disabled={isStreaming()}
+            disabled={false}
             placeholder={
               isStreaming()
-                ? "Waiting for response…"
+                ? "Steer — type while the response runs…"
                 : "Ask, or drop / paste files and images…"
             }
             searchFiles={searchFiles}
@@ -883,7 +1232,6 @@ function App() {
               type="button"
               class="shortcut-button shortcut-button--image"
               onClick={() => fileInputRef?.click()}
-              disabled={isStreaming()}
               aria-label="Attach file or image"
               title="Attach a file or image"
             >
@@ -919,14 +1267,15 @@ function App() {
                 </svg>
               </button>
             </Show>
-            <Show when={!isStreaming()}>
+            <Show when={!isStreaming() || input().trim().length > 0 || images().length > 0}>
               <button
                 type="submit"
                 class="shortcut-button shortcut-button--secondary"
                 disabled={!input().trim() && images().length === 0}
-                aria-label="Submit"
+                aria-label={isStreaming() ? "Steer" : "Submit"}
+                title={isStreaming() ? "Send into the running turn" : "Submit"}
               >
-                <span>⌘⏎</span>
+                <span>{isStreaming() ? "→" : "⌘⏎"}</span>
               </button>
             </Show>
           </div>
@@ -951,6 +1300,9 @@ function App() {
           </Show>
           <Show when={status() === "streaming"}>
             <span class="simple-chip">streaming…</span>
+          </Show>
+          <Show when={status() === "streaming" && input().trim().length > 0}>
+            <span class="simple-chip simple-chip--warn">steer ready</span>
           </Show>
         </div>
       </div>

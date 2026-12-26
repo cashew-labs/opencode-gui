@@ -174,6 +174,8 @@ test.describe("SimpleChat tab", () => {
     fakeServers,
   }) => {
     const page = await openSimpleChat({ completionChunks: textCompletion("ok") });
+    // Agent selections are per conversation; start from a real conversation.
+    await page.getByRole("button", { name: "New chat" }).click();
 
     await page.getByRole("button", { name: "Choose model" }).click();
     const options = page.locator(".simple-model-option");
@@ -181,24 +183,35 @@ test.describe("SimpleChat tab", () => {
     await expect(options.first()).toContainText("local/qwen-4-35b-a3b-splash");
 
     await options.nth(1).click();
-    await expect(page.locator(".simple-model-button")).toContainText(
+    await expect(page.getByRole("button", { name: "Choose model" })).toContainText(
       "Qwen4-35B-A3B-Unbound-oQ45-Splash",
     );
 
+    // The mode switch is now the agent multi-select; clicking Plan adds it
+    // alongside the already-selected Agent.
     await page.getByRole("button", { name: "Plan" }).click();
     await expect(page.getByRole("button", { name: "Plan" })).toHaveClass(/active/);
+    await expect(page.getByRole("button", { name: "Agent" })).toHaveClass(/active/);
 
     await send(page, "plan this out");
-    await expect(page.locator('[role="article"][aria-label="assistant message"]')).toContainText(
+    await expect(page.locator('[role="article"][aria-label="assistant message"]').last()).toContainText(
       "ok",
       { timeout: 15000 },
     );
 
     const completions = fakeServers.completions();
     expect(completions[0].model).toBe("kelvincht/Qwen4-35B-A3B-Unbound-oQ45-Splash");
-    // Plan mode offers only the read-only tools plus plan.
+    // The agent multi-select keeps Agent selected alongside Plan, so the turn
+    // runs both loops; the agent loop offers the full tool set.
     const toolNames = completions[0].tools.map((t: any) => t.function.name).sort();
-    expect(toolNames).toEqual(["list_dir", "plan", "read_file", "search"]);
+    expect(toolNames).toEqual([
+      "edit_file",
+      "list_dir",
+      "read_file",
+      "search",
+      "shell",
+      "write_file",
+    ]);
   });
 
   test("keeps conversations separate and switchable", async ({ openSimpleChat }) => {
@@ -312,6 +325,54 @@ test.describe("SimpleChat tab", () => {
     ).toBeVisible();
   });
 
+  test("sends a text file as text on the initial request and tool continuation", async ({
+    openSimpleChat,
+    fakeServers,
+  }) => {
+    const messageId = "msg_file_test";
+    const page = await openSimpleChat({
+      scriptsByMessageId: {
+        [messageId]: [
+          toolCallCompletion({ id: "call_list", name: "list_dir", args: { path: "." } }),
+        ],
+      },
+      completionChunks: textCompletion("Read the file."),
+    });
+
+    await page.setInputFiles('input[type="file"]', {
+      name: "notes.txt",
+      mimeType: "text/plain",
+      buffer: Buffer.from("The actual file contents."),
+    });
+    await expect(page.locator(".input-image__name")).toHaveText("notes.txt");
+    await send(page, "Review this", messageId);
+    await expect(page.locator('[aria-label="assistant message"]')).toContainText("Read the file.");
+
+    const requests = await waitForCompletions(fakeServers, messageId, 2);
+    for (const request of requests) {
+      const user = request.messages.find((message: { role: string }) => message.role === "user");
+      expect(user.content).toContainEqual({
+        type: "text",
+        text: "Attached file: notes.txt\n\nThe actual file contents.",
+      });
+      expect(user.content.some((part: { type: string }) => part.type === "image_url")).toBe(false);
+    }
+    await expect(page.locator('[aria-label="user message"]')).toContainText("notes.txt");
+  });
+
+  test("reports unsupported PDF attachments instead of sending them as images", async ({
+    openSimpleChat,
+  }) => {
+    const page = await openSimpleChat();
+    await page.setInputFiles('input[type="file"]', {
+      name: "report.pdf",
+      mimeType: "application/pdf",
+      buffer: Buffer.from("%PDF-1.4"),
+    });
+    await expect(page.locator(".error-banner__message")).toContainText("PDF attachments are not supported");
+    await expect(page.locator(".input-image")).toHaveCount(0);
+  });
+
   test("shows the changed-files group after an agent write", async ({
     openSimpleChat,
     fakeServers,
@@ -365,5 +426,102 @@ test.describe("SimpleChat tab", () => {
     await expect(
       page.locator('[role="article"][aria-label="assistant message"]'),
     ).toContainText("recovered", { timeout: 15000 });
+  });
+});
+test.describe("SimpleChat lite features", () => {
+  test("keeps the prompt box alive and steers an in-flight turn", async ({
+    openSimpleChat,
+    fakeServers,
+  }) => {
+    const page = await openSimpleChat({
+      completionChunks: textCompletion("first", " second"),
+    });
+    // Agent selections are per conversation, so start from a real conversation.
+    await page.getByRole("button", { name: "New chat" }).click();
+
+    await send(page, "start the long task", "msg_steer_1");
+    await expect(page.locator('[role="article"][aria-label="assistant message"]')).toBeVisible();
+
+    // The editor stays editable while streaming; typing shows the steer chip.
+    const input = messageInput(page);
+    await expect(input).toBeEditable();
+    await input.fill("and also check notes.txt");
+    await expect(page.locator(".simple-chip--warn", { hasText: "steer ready" })).toBeVisible();
+
+    // Submitting mid-stream sends the steer message into the conversation
+    // without starting a second turn.
+    await page.getByRole("button", { name: "Steer" }).click();
+    await expect(page.locator('[role="article"][aria-label="user message"]')).toHaveCount(2);
+
+    // The steer note rides along with the turn's next completion (or the
+    // next turn once the loop finishes); it must not spawn its own request.
+    await expect
+      .poll(() =>
+        fakeServers
+          .completions()
+          .filter((c) => typeof c.message_id === "string" && c.message_id.startsWith("msg_steer_1")).length,
+      )
+      .toBeLessThanOrEqual(2);
+    await expect(page.locator('[role="article"][aria-label="assistant message"]').last()).toContainText("second");
+  });
+
+  test("lists conversation attachments and deletes one", async ({
+    openSimpleChat,
+    fakeServers,
+  }) => {
+    const page = await openSimpleChat({
+      completionChunks: textCompletion("done"),
+    });
+    await page.getByRole("button", { name: "New chat" }).click();
+
+    // Attach a fake image through the hidden file input.
+    const png = Buffer.from(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+      "base64",
+    );
+    await page.locator('input[type="file"]').setInputFiles({
+      name: "shot.png",
+      mimeType: "image/png",
+      buffer: png,
+    });
+    await expect(page.locator(".input-image__name")).toContainText("shot.png");
+    await send(page, "look at this", "msg_attach_1");
+    await expect(page.locator('[role="article"][aria-label="assistant message"]')).toContainText("done");
+
+    // The attachments panel lists the carried image with its actions.
+    await page.getByRole("button", { name: "Conversation attachments" }).click();
+    const item = page.locator(".simple-attachments__item");
+    await expect(item).toHaveCount(1);
+    await expect(item.locator(".simple-attachments__name")).toContainText("shot.png");
+
+    await item.getByRole("button", { name: "Delete" }).click();
+    await expect(page.locator(".simple-attachments__item")).toHaveCount(0);
+    await expect(page.locator(".simple-attachments__empty")).toBeVisible();
+
+    // The deleted attachment no longer travels with the next request.
+    await send(page, "again", "msg_attach_2");
+    await expect
+      .poll(() => fakeServers.completions().filter((c) => c.message_id === "msg_attach_2").length)
+      .toBeGreaterThan(0);
+    const request = fakeServers
+      .completions()
+      .find((c) => c.message_id === "msg_attach_2");
+    const userMessage = (request.messages as any[]).find((m) => m.role === "user");
+    const content = Array.isArray(userMessage?.content) ? userMessage.content : [];
+    expect(content.some((part: any) => part.type === "image_url")).toBe(false);
+  });
+
+  test("switches agents and verbosity from the top bar", async ({ openSimpleChat }) => {
+    const page = await openSimpleChat({ completionChunks: textCompletion("ok") });
+    await page.getByRole("button", { name: "New chat" }).click();
+
+    // Agents are multi-select: clicking Reviewer adds it alongside Agent.
+    await page.getByRole("button", { name: "Reviewer" }).click();
+    await expect(page.getByRole("button", { name: "Reviewer" })).toHaveClass(/active/);
+    await expect(page.getByRole("button", { name: "Agent" })).toHaveClass(/active/);
+
+    await page.getByRole("button", { name: "Prompt verbosity" }).click();
+    await page.locator(".simple-model-option", { hasText: "Detailed" }).click();
+    await expect(page.locator(".simple-verbosity-picker .simple-model-button")).toContainText("detailed");
   });
 });

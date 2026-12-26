@@ -18,6 +18,15 @@ import { proxyFetch } from "../utils/proxyFetch";
 import { proxyEventSource } from "../utils/proxyEventSource";
 import { logger } from "../utils/logger";
 
+// Parse a proxied response body as JSON, falling back to the raw text.
+function safeJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
 // Re-export types for convenience
 export type { Event, Agent, Session, SDKMessage, Part };
 export type PromptPartInput = TextPartInput | FilePartInput | AgentPartInput | SubtaskPartInput;
@@ -136,8 +145,16 @@ function createOpenCode() {
     });
   });
 
-  // High-level helper to send a prompt
-  // Accepts optional messageID for idempotent sends
+  // High-level helper to send a prompt.
+  //
+  // The v2 server (opencode serve, verified against v2.6.7) exposes
+  // POST /session/{sessionID}/prompt with the body
+  //   { id?, text, files?, agents?, skills?, metadata?, delivery?, resume? }
+  // and additionalProperties: false — the old body ({ parts, messageID }) was
+  // rejected/silently dropped, which is why the user message never appeared.
+  // The server-generated message id (Session.Message.ID, ^msg_) is returned
+  // as data.id and surfaced to the caller so the in-flight tracking can key
+  // on the id the SSE stream actually uses.
   async function sendPrompt(
     sessionId: string,
     text: string,
@@ -155,21 +172,55 @@ function createOpenCode() {
       vscode.postMessage({ type: "message-track", messageId: messageID, sessionId });
     }
 
-    // The SDK's session.prompt() maps to POST /session/{id}/message, but the
-    // current server only exposes POST /session/{id}/prompt. Call the correct
-    // endpoint directly via proxyFetch instead of going through the SDK.
     const baseUrl = serverUrl();
     if (!baseUrl) throw new Error("Not connected");
     const url = `${baseUrl}/session/${sessionId}/prompt`;
-    const body: Record<string, unknown> = {
-      text,
-      parts: [{ type: "text", text }, ...extraParts],
-    };
-    if (agent) body.agent = agent;
-    if (messageID) body.messageID = messageID;
+
+    // Split legacy SDK-style extraParts (text/file/agent/subtask) into the
+    // v2 wire fields: `files` carries file attachments, `agents` carries
+    // agent mentions; plain text parts are appended to the prompt text.
+    const files: Record<string, unknown>[] = [];
+    const agents: Record<string, unknown>[] = [];
+    const extraText: string[] = [];
+    for (const part of extraParts) {
+      const p = part as Record<string, unknown>;
+      if (p.type === "file") {
+        files.push({
+          uri: String(p.url ?? ""),
+          ...(p.mime ? { mime: String(p.mime) } : {}),
+          ...(p.filename ? { name: String(p.filename) } : {}),
+          source: { type: "uri", uri: String(p.url ?? "") },
+        });
+      } else if (p.type === "text") {
+        const t = String(p.text ?? "");
+        if (t) extraText.push(t);
+      } else if (p.type === "agent") {
+        const name = String(p.name ?? "");
+        if (name) agents.push({ name });
+      } else if (p.type === "subtask") {
+        const name = String(p.agent ?? "");
+        if (name) agents.push({ name });
+      }
+    }
+
+    const body: Record<string, unknown> = { text };
+    if (extraText.length > 0) body.text = `${text}\n${extraText.join("\n")}`;
+    if (files.length > 0) body.files = files;
+    if (agents.length > 0) body.agents = agents;
+    // `id` makes the send idempotent: re-sending the same id returns the
+    // original item instead of queueing a duplicate (server dedup contract).
+    if (messageID) body.id = messageID;
 
     const t0 = Date.now();
-    logger.info("[sendPrompt] POST", { url, sessionId, messageID, agent, textLen: text.length, partsCount: body.parts ? (body.parts as unknown[]).length : 0 });
+    logger.info("[sendPrompt] POST", {
+      url,
+      sessionId,
+      messageID,
+      agent,
+      textLen: body.text ? String(body.text).length : 0,
+      filesCount: files.length,
+      agentsCount: agents.length,
+    });
     const res = await proxyFetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -181,13 +232,33 @@ function createOpenCode() {
     let parsed: unknown = null;
     try { parsed = JSON.parse(text2); } catch { parsed = text2; }
 
-    logger.info("[sendPrompt] response", { status: res.status, durationMs, bodyLen: text2.length });
+    const serverMessageID =
+      parsed && typeof parsed === "object"
+        ? (parsed as {
+            id?: unknown;
+            data?: { id?: unknown } | { data?: { id?: unknown } };
+          }).id ??
+          (parsed as { data?: { data?: { id?: unknown } } }).data?.data?.id ??
+          (parsed as { data?: { id?: unknown } }).data?.id
+        : undefined;
+
+    logger.info("[sendPrompt] response", {
+      status: res.status,
+      durationMs,
+      bodyLen: text2.length,
+      serverMessageID: typeof serverMessageID === "string" ? serverMessageID : undefined,
+    });
 
     if (!res.ok) {
       logger.error("[sendPrompt] error", { status: res.status, durationMs, body: text2.slice(0, 500) });
       return { error: { message: `HTTP ${res.status}: ${text2.slice(0, 200)}` }, data: null, response: res };
     }
-    return { data: parsed, error: undefined, response: res };
+    return {
+      data: parsed,
+      error: undefined,
+      response: res,
+      serverMessageID: typeof serverMessageID === "string" ? serverMessageID : undefined,
+    };
   }
 
   // Subscribe to events for the workspace through the extension proxy
@@ -235,51 +306,146 @@ function createOpenCode() {
     const c = client();
     if (!c) throw new Error("Not connected");
 
-    const dir = workspaceRoot();
-    return c.permission.reply({
-      reply: response,
-      requestID: permissionId,
-      ...(dir ? { directory: dir } : {}),
+    // v2 server: POST /session/{sessionID}/permission/{requestID}/reply with
+    // body { decision }. The SDK's permission.reply() targets the v1
+    // /permission/{requestID}/reply route which the v2 server does not serve.
+    const baseUrl = serverUrl();
+    if (!baseUrl) throw new Error("Not connected");
+    const url = `${baseUrl}/session/${sessionId}/permission/${encodeURIComponent(permissionId)}/reply`;
+    logger.info("[respondToPermission] POST", { url, sessionId, permissionId, response });
+    const res = await proxyFetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ decision: response }),
     });
+    const text = await res.text();
+    logger.info("[respondToPermission] response", { status: res.status, bodyLen: text.length });
+    if (!res.ok) {
+      logger.error("[respondToPermission] error", { status: res.status, body: text.slice(0, 300) });
+    }
+    return { data: safeJson(text), error: res.ok ? undefined : { message: `HTTP ${res.status}` }, response: res };
   }
 
-  // Respond to a question request (provide answers)
+  // Respond to a question request (provide answers).
+  // v2 server models questions as forms: POST
+  // /session/{sessionID}/form/{formID}/reply with body { answer: {...} }.
+  // answers[i] is the list of selected labels for question i; the first
+  // field's key receives them.
   async function respondToQuestion(
     requestID: string,
-    answers: string[][]
+    answers: string[][],
+    sessionId?: string | null
   ) {
     const c = client();
     if (!c) throw new Error("Not connected");
 
-    const dir = workspaceRoot();
-    return c.question.reply({
-      requestID,
-      answers,
-      ...(dir ? { directory: dir } : {}),
+    const baseUrl = serverUrl();
+    if (!baseUrl) throw new Error("Not connected");
+
+    // Resolve the session for the form: prefer the explicit session, else the
+    // current session.
+    const sessionID = sessionId ?? undefined;
+    if (!sessionID) {
+      throw new Error("Cannot respond to question: no session id");
+    }
+
+    const url = `${baseUrl}/session/${sessionID}/form/${encodeURIComponent(requestID)}/reply`;
+    // Build the answer map: field keys are unknown here, so send each
+    // answered question's selections under its index-derived key. The server
+    // expects { answer: { [fieldKey]: value } }; QuestionPrompt sends one
+    // entry per question, so map positionally onto the form's field keys by
+    // fetching the form first.
+    const formRes = await proxyFetch(
+      `${baseUrl}/session/${sessionID}/form/${encodeURIComponent(requestID)}`,
+      { method: "GET" }
+    );
+    const formText = await formRes.text();
+    let fieldKeys: string[] = [];
+    if (formRes.ok) {
+      try {
+        const parsed = JSON.parse(formText) as { data?: { fields?: Array<{ key?: string }> } };
+        fieldKeys = (parsed.data?.fields ?? []).map((f) => String(f.key ?? ""));
+      } catch {
+        // fall through with empty keys
+      }
+    }
+    const answer: Record<string, unknown> = {};
+    answers.forEach((selections, i) => {
+      const key = fieldKeys[i] ?? `q${i}`;
+      answer[key] = selections.length === 1 ? selections[0] : selections;
     });
+
+    logger.info("[respondToQuestion] POST", { url, requestID, sessionID, fieldKeys });
+    const res = await proxyFetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ answer }),
+    });
+    const text = await res.text();
+    logger.info("[respondToQuestion] response", { status: res.status, bodyLen: text.length });
+    if (!res.ok) {
+      logger.error("[respondToQuestion] error", { status: res.status, body: text.slice(0, 300) });
+    }
+    return { data: safeJson(text), error: res.ok ? undefined : { message: `HTTP ${res.status}` }, response: res };
   }
 
-  // Reject a question request
-  async function rejectQuestion(requestID: string) {
-    const c = client();
-    if (!c) throw new Error("Not connected");
+  // Reject a question request (cancel the form).
+  async function rejectQuestion(requestID: string, sessionId?: string | null) {
+    const sessionID = sessionId ?? undefined;
+    if (!sessionID) throw new Error("Cannot reject question: no session id");
 
-    const dir = workspaceRoot();
-    return c.question.reject({
-      requestID,
-      ...(dir ? { directory: dir } : {}),
-    });
+    const baseUrl = serverUrl();
+    if (!baseUrl) throw new Error("Not connected");
+    const url = `${baseUrl}/session/${sessionID}/form/${encodeURIComponent(requestID)}`;
+    logger.info("[rejectQuestion] DELETE", { url, requestID, sessionID });
+    const res = await proxyFetch(url, { method: "DELETE" });
+    const text = await res.text();
+    logger.info("[rejectQuestion] response", { status: res.status, bodyLen: text.length });
+    if (!res.ok) {
+      logger.error("[rejectQuestion] error", { status: res.status, body: text.slice(0, 300) });
+    }
+    return { data: safeJson(text), error: res.ok ? undefined : { message: `HTTP ${res.status}` }, response: res };
   }
 
-  // Revert to a previous message
+  // Revert to a previous message. The v2 server reverts by staging a revert
+  // point (POST /session/{id}/revert/stage) — the SDK's session.revert()
+  // targets the v1 DELETE-style route the v2 server does not serve.
   async function revertToMessage(sessionId: string, messageId: string) {
     const c = client();
     if (!c) throw new Error("Not connected");
 
-    return c.session.revert({
-      sessionID: sessionId,
-      messageID: messageId,
+    const baseUrl = serverUrl();
+    if (!baseUrl) throw new Error("Not connected");
+    const url = `${baseUrl}/session/${sessionId}/revert/stage`;
+    logger.info("[revertToMessage] POST", { url, sessionId, messageId });
+    const res = await proxyFetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ messageID: messageId }),
     });
+    const text = await res.text();
+    logger.info("[revertToMessage] response", { status: res.status, bodyLen: text.length });
+    if (!res.ok) {
+      logger.error("[revertToMessage] error", { status: res.status, body: text.slice(0, 300) });
+    }
+    return { data: safeJson(text), error: res.ok ? undefined : { message: `HTTP ${res.status}` }, response: res };
+  }
+
+  // Abort an active session. The v2 server exposes
+  // POST /session/{sessionID}/interrupt (the SDK's session.abort() targets
+  // the v1 /abort route the v2 server does not serve).
+  async function abortSession(sessionId: string) {
+    const baseUrl = serverUrl();
+    if (!baseUrl) throw new Error("Not connected");
+    const url = `${baseUrl}/session/${sessionId}/interrupt`;
+    logger.info("[abortSession] POST", { url, sessionId });
+    const res = await proxyFetch(url, { method: "POST" });
+    const text = await res.text();
+    logger.info("[abortSession] response", { status: res.status, bodyLen: text.length });
+    if (!res.ok) {
+      logger.error("[abortSession] error", { status: res.status, body: text.slice(0, 300) });
+    }
+    return { data: safeJson(text), error: res.ok ? undefined : { message: `HTTP ${res.status}` }, response: res };
   }
 
   return {
@@ -306,7 +472,7 @@ function createOpenCode() {
       const dir = workspaceRoot();
       return client()?.config.get(dir ? { directory: dir } : undefined);
     },
-    abortSession: (id: string) => client()?.session.abort({ sessionID: id }),
+    abortSession,
     // High-level helpers
     sendPrompt,
     subscribeToEvents,

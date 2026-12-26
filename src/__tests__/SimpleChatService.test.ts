@@ -8,6 +8,7 @@ import {
   parseGitStatus,
   applyNumstat,
   truncateOutput,
+  compressImageDataUrl,
   DEFAULT_PERMISSIONS,
   type PermissionRule,
 } from "../SimpleChatService";
@@ -299,5 +300,25 @@ describe("truncateOutput", () => {
     expect(result.startsWith("a".repeat(10))).toBe(true);
     expect(result).toContain("truncated");
     expect(result).toContain("40 more chars");
+  });
+});
+describe("compressImageDataUrl", () => {
+  it("reports the exact decoded size for a base64 data URL", () => {
+    const bytes = Buffer.from("hello world");
+    const result = compressImageDataUrl(`data:text/plain;base64,${bytes.toString("base64")}`);
+    expect(result).toEqual({
+      dataUrl: `data:text/plain;base64,${bytes.toString("base64")}`,
+      size: bytes.length,
+    });
+  });
+
+  it("decodes URI-encoded payloads", () => {
+    const result = compressImageDataUrl("data:text/plain,abc%20def");
+    expect(result?.size).toBe(7);
+  });
+
+  it("returns undefined for malformed or empty data URLs", () => {
+    expect(compressImageDataUrl("not a data url")).toBeUndefined();
+    expect(compressImageDataUrl("data:text/plain;base64,")).toBeUndefined();
   });
 });
