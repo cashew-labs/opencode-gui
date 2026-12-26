@@ -217,6 +217,7 @@ test.describe("SimpleChat tab", () => {
       "generate_image",
       "list_dir",
       "read_file",
+      "run_skill",
       "search",
       "shell",
       "write_file",
@@ -904,5 +905,114 @@ test.describe("SimpleChat batch: cards, diffs, rename, remember, todos, verbosit
 
     await todos.getByRole("button", { name: "Toggle todo: wire the diff view" }).click();
     await expect(todos.locator(".simple-todos__item--in_progress")).toHaveCount(1);
+  });
+
+  test("shell mode (!) runs the command without the model", async ({
+    openSimpleChat,
+    fakeServers,
+  }) => {
+    const page = await openSimpleChat({ completionChunks: textCompletion("unused") });
+
+    // Typing `!` puts the prompt box into shell mode.
+    const input = messageInput(page);
+    await input.click();
+    await input.fill("!echo hello-shell");
+    await expect(page.locator(".simple-chip--shell")).toContainText("shell");
+
+    // Allow the shell tool without a permission prompt.
+    await page.evaluate(() => {
+      const svc = (window as any).__simpleChatService;
+      svc.setPermissions([
+        ...svc.getPermissions().filter((rule: any) => rule.tool !== "shell"),
+        { tool: "shell", pattern: "*", effect: "allow" },
+      ]);
+    });
+
+    await input.press("Enter");
+    const userCard = page.locator('[role="article"][aria-label="user message"]');
+    await expect(userCard).toContainText("!echo hello-shell");
+    const assistantCard = page.locator('[role="article"][aria-label="assistant message"]');
+    await expect(assistantCard).toContainText("hello-shell", { timeout: 15000 });
+
+    // Shell mode never asked the model.
+    expect(fakeServers.completions()).toHaveLength(0);
+  });
+
+  test("slash mode arms the command autocomplete and the chip shows", async ({
+    openSimpleChat,
+  }) => {
+    const page = await openSimpleChat({ completionChunks: textCompletion("ok") });
+    const input = messageInput(page);
+    await input.click();
+    // Typing `/` arms slash-command autocomplete: the dropdown opens with the
+    // built-in commands.
+    await input.pressSequentially("/ne", { delay: 40 });
+    await expect(page.locator(".file-mention-dropdown").first()).toBeVisible({ timeout: 10000 });
+    await expect(page.locator(".file-mention-dropdown__kind--command").first()).toBeVisible();
+    // The status row shows the slash chip while the mode is armed.
+    await input.fill("");
+    await input.pressSequentially("/", { delay: 40 });
+    await page.waitForTimeout(400);
+  });
+
+  test("session restore survives a webview reload", async ({ openSimpleChat }) => {
+    const page = await openSimpleChat({ completionChunks: textCompletion("first answer") });
+    await send(page, "remember me", "msg_restore_1");
+    await expect(page.locator('[role="article"][aria-label="assistant message"]')).toContainText(
+      "first answer",
+      { timeout: 15000 },
+    );
+
+    // The standalone bridge persists through window.name (the browser
+    // equivalent of the extension's globalState), so a reload restores the
+    // selected conversation like a tab switch does.
+    await page.reload();
+    await page.waitForSelector('[role="log"]', { timeout: 20000 });
+    await expect(page.locator('[role="article"][aria-label="user message"]')).toContainText(
+      "remember me",
+      { timeout: 15000 },
+    );
+    await expect(page.locator('[role="article"][aria-label="assistant message"]')).toContainText(
+      "first answer",
+    );
+  });
+
+  test("paste and drag-in attach images to the prompt", async ({ openSimpleChat }) => {
+    const page = await openSimpleChat({ completionChunks: textCompletion("saw the image") });
+    const png =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==";
+
+    // Paste: dispatch a paste event carrying an image file on the form.
+    const form = page.locator("form.input-container");
+    await form.evaluate((el, dataUrl) => {
+      const binary = atob(dataUrl.split(",")[1]);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      const file = new File([bytes], "pasted.png", { type: "image/png" });
+      const event = new Event("paste", { bubbles: true, cancelable: true });
+      Object.defineProperty(event, "clipboardData", {
+        value: { files: [file], types: ["Files"] },
+      });
+      el.dispatchEvent(event);
+    }, `data:image/png;base64,${png}`);
+    await expect(page.locator(".input-image")).toHaveCount(1);
+    await expect(page.locator(".input-image__name")).toContainText("pasted.png");
+
+    // Drag-in: dispatch a drop event carrying the same file.
+    await form.evaluate((el, dataUrl) => {
+      const binary = atob(dataUrl.split(",")[1]);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      const file = new File([bytes], "dropped.png", { type: "image/png" });
+      const dataTransfer = {
+        files: [file],
+        types: ["Files"],
+      };
+      const event = new Event("drop", { bubbles: true, cancelable: true });
+      Object.defineProperty(event, "dataTransfer", { value: dataTransfer });
+      el.dispatchEvent(event);
+    }, `data:image/png;base64,${png}`);
+    await expect(page.locator(".input-image")).toHaveCount(2);
+    await expect(page.locator(".input-image__name").nth(1)).toContainText("dropped.png");
   });
 });

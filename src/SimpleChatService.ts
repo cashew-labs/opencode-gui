@@ -166,6 +166,13 @@ export interface ChatConversation {
 
 export type ChatMode = "plan" | "agent";
 
+/**
+ * Prompt-box input modes. "chat" is the default; "slash" arms the
+ * slash-command autocomplete and "shell" turns the next submit into a direct
+ * shell command (the `!` / exclamation mode).
+ */
+export type ChatInputMode = "chat" | "slash" | "shell";
+
 /** Agent identity for a turn: a built-in mode or a named persona. */
 export interface ChatAgent {
   id: string;
@@ -234,6 +241,8 @@ export interface ChatLogEvent {
   tool?: string;
   status?: string;
   target?: string;
+  /** Full tool-call input arguments (OTel capture; stripped of host keys). */
+  input?: Record<string, unknown>;
   output?: string;
   error?: string;
   detail?: string;
@@ -244,6 +253,30 @@ export interface ChatLogEvent {
 
 /** A log event before the service stamps time and conversation. */
 export type ChatLogEventInput = Omit<ChatLogEvent, "at" | "conversationId">;
+
+/**
+ * One @-mention candidate in the prompt box: a skill, a slash command, or a
+ * sub-agent. `kind` drives the icon/label in the autocomplete dropdown.
+ */
+export interface MentionEntry {
+  kind: "skill" | "command" | "agent";
+  /** Identifier used on the wire, e.g. the skill name or `/command`. */
+  id: string;
+  label: string;
+  detail?: string;
+}
+
+/** Built-in slash commands offered by the prompt-box autocomplete. */
+export const SLASH_COMMANDS: MentionEntry[] = [
+  { kind: "command", id: "/new", label: "/new", detail: "Start a new conversation" },
+  { kind: "command", id: "/clear", label: "/clear", detail: "Clear the prompt box" },
+  { kind: "command", id: "/retry", label: "/retry", detail: "Retry the last prompt" },
+  { kind: "command", id: "/mode", label: "/mode", detail: "Switch plan/agent mode" },
+  { kind: "command", id: "/agent", label: "/agent", detail: "Switch the active agent" },
+  { kind: "command", id: "/verbosity", label: "/verbosity", detail: "Set quiet/normal/detailed verbosity" },
+  { kind: "command", id: "/remember", label: "/remember", detail: "Store a memory note" },
+  { kind: "command", id: "/shell", label: "/shell", detail: "Run the rest of the line as a shell command" },
+];
 
 /** Gear settings that can apply to one conversation or to all of them. */
 export interface ChatGearSettings {
@@ -285,6 +318,7 @@ export type SimpleChatHostMessage =
   | { type: "sc-error"; message: string }
   | { type: "sc-models"; models: ChatModelsSnapshot | null }
   | { type: "sc-search-files-result"; files: string[] }
+  | { type: "sc-mentions"; skills: MentionEntry[]; commands: MentionEntry[]; subAgents: MentionEntry[] }
   | { type: "sc-gear-state"; scope: ChatGearScope; settings: ChatGearSettings; availableMcp: Array<{ id: string; label: string }> }
   | { type: "sc-log-line"; conversationId: string; event: ChatLogEvent }
   | SimpleChatFsReply
@@ -293,7 +327,7 @@ export type SimpleChatHostMessage =
 /** Webview -> host messages. */
 export type SimpleChatWebviewMessage =
   | { type: "ready" }
-  | { type: "sc-prompt"; conversationId: string; messageId: string; text: string; images?: ChatImage[]; steer?: boolean; verbosity?: ChatVerbosity }
+  | { type: "sc-prompt"; conversationId: string; messageId: string; text: string; images?: ChatImage[]; steer?: boolean; verbosity?: ChatVerbosity; inputMode?: ChatInputMode }
   | { type: "sc-new" }
   | { type: "sc-select"; conversationId: string }
   | { type: "sc-delete"; conversationId: string }
@@ -315,6 +349,7 @@ export type SimpleChatWebviewMessage =
   | { type: "sc-mcp-list"; servers: Array<{ id: string; label: string; tools: string[] }> }
   | { type: "sc-open-file"; path: string; startLine?: number; endLine?: number }
   | { type: "sc-search-files"; query: string }
+  | { type: "sc-mention-search"; query: string }
   | { type: "sc-log"; level: "info" | "error"; message: string }
   // File/process delegation, used when the webview cannot touch the disk or
   // spawn processes itself (standalone mode, or a future sandboxed webview).
@@ -361,6 +396,8 @@ export const VERBOSITY_KEY = "opencode.simpleChat.verbosity";
 export const AGENT_KEY = "opencode.simpleChat.agent";
 export const GEAR_KEY = "opencode.lite.gear";
 export const MEMORIES_KEY = "opencode.lite.memories";
+/** Per-workspace map of view type -> last selected conversation id. */
+export const LAST_ACTIVE_KEY = "opencode.simpleChat.lastActiveByView";
 
 /** Tools offered in agent mode. */
 export const AGENT_TOOLS = [
@@ -372,6 +409,7 @@ export const AGENT_TOOLS = [
   "shell",
   "generate_image",
   "generate_file",
+  "run_skill",
 ] as const;
 
 /** Tools offered in plan mode (read-only plus the plan recorder). */
@@ -391,6 +429,8 @@ export const DEFAULT_PERMISSIONS: PermissionRule[] = [
   { tool: "generate_image", pattern: "*", effect: "ask" },
   // generate_file writes arbitrary file types (PDF, ZIP, text, …) locally.
   { tool: "generate_file", pattern: "*", effect: "ask" },
+  // run_skill only reads the skill manifest, like the read-only tools.
+  { tool: "run_skill", pattern: "*", effect: "allow" },
 ];
 
 const SYSTEM_PROMPT_AGENT = `You are a coding assistant working inside the user's workspace.
@@ -1105,6 +1145,19 @@ export interface SimpleChatServiceDeps {
    * webview bundle (browser fetch).
    */
   platform: SimpleChatPlatform;
+  /**
+   * View-type discriminator for per-view session restore. The chat tab and
+   * the OpenCode-Light surfaces keep separate "last selected conversation"
+   * pointers so switching tabs restores each view's own session.
+   */
+  viewType?: string;
+  /**
+   * Optional sink for OTel-style telemetry events (one JSON object per call).
+   * The extension host mirrors the conversation JSONL log here so external
+   * watchers (oc-sentinel) can audit tool-call internals and per-token
+   * monologue without scraping the log file.
+   */
+  telemetry?(event: Record<string, unknown>): void;
 }
 
 export class SimpleChatService {
@@ -1135,6 +1188,17 @@ export class SimpleChatService {
   private gear: ChatGearSettings = { logging: false, mcpServers: [], agentIds: ["agent"] };
   private lastLogDeltaAt = 0;
   /**
+   * View-type discriminator used for per-view session restore (see
+   * {@link SimpleChatServiceDeps.viewType}).
+   */
+  private readonly viewType: string;
+  /** @-mention candidates (skills, slash commands, sub-agents), cached. */
+  private mentionCache: { skills: MentionEntry[]; commands: MentionEntry[]; subAgents: MentionEntry[] } = {
+    skills: [],
+    commands: SLASH_COMMANDS,
+    subAgents: [],
+  };
+  /**
    * Splash router base URL override. Set by the standalone bridge so /v1
    * calls skip QuestionGate discovery; undefined inside VS Code.
    */
@@ -1143,6 +1207,7 @@ export class SimpleChatService {
   constructor(private readonly deps: SimpleChatServiceDeps) {
     this.gateUrl = deps.gateBaseUrl ?? `http://127.0.0.1:${QUESTIONGATE_PORT}`;
     this.timeoutProfile = deps.timeoutProfile ?? "standard";
+    this.viewType = deps.viewType ?? "opencode.chatView";
     this.restore();
   }
 
@@ -1205,8 +1270,18 @@ export class SimpleChatService {
     try {
       const stored = this.deps.globalState.get<ChatConversation[]>(CONVERSATIONS_KEY);
       if (Array.isArray(stored)) this.conversations = stored;
-      this.currentConversationId =
-        this.deps.globalState.get<string | null>(CURRENT_KEY) ?? null;
+      // Session restore on tab switch: the current conversation is stored per
+      // view type (chat tab vs OpenCode-Light) so switching tabs restores the
+      // session that view last had open. The legacy flat key is the fallback
+      // for installs predating per-view restore.
+      const perView = this.deps.globalState.get<Record<string, string | null>>(LAST_ACTIVE_KEY);
+      const perViewId = perView && typeof perView === "object" ? perView[this.viewType] : undefined;
+      const flatId = this.deps.globalState.get<string | null>(CURRENT_KEY) ?? null;
+      // A view with its own pointer restores that session; a view without one
+      // falls back to the legacy flat key (the most recent selection overall).
+      const storedId =
+        typeof perViewId === "string" ? perViewId : flatId;
+      this.currentConversationId = storedId;
       if (
         this.currentConversationId &&
         !this.conversations.some((c) => c.id === this.currentConversationId)
@@ -1253,6 +1328,13 @@ export class SimpleChatService {
 
   private persist() {
     void this.deps.globalState.update(CONVERSATIONS_KEY, this.conversations);
+    // Session restore on tab switch: remember the selected conversation per
+    // view type, and keep the legacy flat key in sync for older readers.
+    const perView = this.deps.globalState.get<Record<string, string | null>>(LAST_ACTIVE_KEY) ?? {};
+    const nextPerView =
+      perView && typeof perView === "object" ? { ...perView } : {};
+    nextPerView[this.viewType] = this.currentConversationId;
+    void this.deps.globalState.update(LAST_ACTIVE_KEY, nextPerView);
     void this.deps.globalState.update(CURRENT_KEY, this.currentConversationId);
     void this.deps.globalState.update(MODE_KEY, this.mode);
     void this.deps.globalState.update(MODEL_KEY, this.model);
@@ -1304,6 +1386,12 @@ export class SimpleChatService {
 
   getPermissions(): PermissionRule[] {
     return this.permissions;
+  }
+
+  /** Replace the workspace permission rules (used by tests and the host). */
+  setPermissions(rules: PermissionRule[]) {
+    this.permissions = [...rules];
+    this.savePermissions();
   }
 
   getVerbosity(): ChatVerbosity {
@@ -1518,8 +1606,42 @@ export class SimpleChatService {
 
   /** Append one JSONL event for a conversation when logging is enabled. */
   private logEvent(conversationId: string, event: ChatLogEventInput) {
-    if (!this.logsConversation(conversationId)) return;
     const full: ChatLogEvent = { ...event, at: Date.now(), conversationId };
+    // OTel-style telemetry sink: tool events always carry the full input
+    // (args) and output, and delta events carry the per-token monologue text,
+    // so external watchers get complete audit data even when conversation
+    // JSONL logging is off.
+    if (this.deps.telemetry) {
+      try {
+        const payload: Record<string, unknown> = {
+          kind: event.type,
+          conversationId,
+          at: full.at,
+        };
+        if (event.type === "tool") {
+          payload.tool = event.tool;
+          payload.status = event.status;
+          payload.target = event.target;
+          payload.input = event.input;
+          payload.output = event.output;
+          payload.error = event.error;
+          payload.messageId = event.messageId;
+          payload.agentId = event.agentId;
+        } else if (event.type === "delta") {
+          payload.messageId = event.messageId;
+          payload.agentId = event.agentId;
+          payload.text = event.text;
+        } else {
+          payload.messageId = event.messageId;
+          payload.agentIds = event.agentIds;
+          payload.text = event.text;
+        }
+        this.deps.telemetry(payload);
+      } catch (error) {
+        this.deps.log("error", `telemetry write failed: ${String(error)}`);
+      }
+    }
+    if (!this.logsConversation(conversationId)) return;
     this.deps.post({ type: "sc-log-line", conversationId, event: full });
     const writer = this.deps.appendLog;
     if (writer) {
@@ -1537,6 +1659,27 @@ export class SimpleChatService {
     if (now - this.lastLogDeltaAt < 500) return;
     this.lastLogDeltaAt = now;
     this.logEvent(conversationId, { type: "delta", messageId, agentId, text });
+  }
+
+  /**
+   * Per-token monologue capture for the telemetry sink: reasoning deltas are
+   * mirrored here (not throttled) so an external watcher (oc-sentinel) can
+   * assemble the engine's full monologue from the extension's stream.
+   */
+  private logMonologue(conversationId: string, messageId: string, agentId: string, text: string) {
+    if (!this.deps.telemetry) return;
+    try {
+      this.deps.telemetry({
+        kind: "monologue",
+        conversationId,
+        messageId,
+        agentId,
+        at: Date.now(),
+        text,
+      });
+    } catch (error) {
+      this.deps.log("error", `monologue telemetry failed: ${String(error)}`);
+    }
   }
 
   private find(id: string): ChatConversation | undefined {
@@ -1742,7 +1885,15 @@ export class SimpleChatService {
     text: string,
     images?: ChatImage[],
     verbosity?: ChatVerbosity,
+    inputMode: ChatInputMode = "chat",
   ) {
+    // Shell mode (`!` prefix or the exclamation input mode) runs the line as a
+    // shell command in the workspace instead of asking the model, and records
+    // the exchange as a shell tool turn.
+    const directives = this.parsePromptDirectives(text, inputMode);
+    if (directives.shellCommand !== undefined) {
+      return this.runShellPrompt(conversationId, messageId, text, directives.shellCommand);
+    }
     let conversation = this.find(conversationId);
     if (!conversation) {
       conversation = this.newConversation();
@@ -1776,6 +1927,128 @@ export class SimpleChatService {
     });
 
     await this.runTurn(conversationId, messageId);
+  }
+
+  /**
+   * Shell-mode prompt: run the command directly (permission-gated like the
+   * shell tool) and render the result as a user message plus a completed
+   * shell tool call, without a model round trip.
+   */
+  private async runShellPrompt(
+    conversationId: string,
+    messageId: string,
+    text: string,
+    command: string,
+  ) {
+    let conversation = this.find(conversationId);
+    if (!conversation) {
+      conversation = this.newConversation();
+      conversationId = conversation.id;
+    }
+    if (conversation.title === "New chat") {
+      conversation.title = text.length > 48 ? `${text.slice(0, 48)}…` : text;
+    }
+    const userMessage: ChatMessage = {
+      id: messageId,
+      role: "user",
+      text,
+      createdAt: Date.now(),
+    };
+    conversation.messages.push(userMessage);
+    conversation.updatedAt = Date.now();
+    this.deps.post({ type: "sc-message", conversationId, message: userMessage });
+    this.pushConversations();
+    this.logEvent(conversationId, { type: "prompt", messageId, text });
+
+    const assistantMessage: ChatMessage = {
+      id: `${messageId}_assistant`,
+      role: "assistant",
+      text: "",
+      reasoning: "",
+      toolCalls: [],
+      streaming: true,
+      createdAt: Date.now(),
+    };
+    conversation.messages.push(assistantMessage);
+    this.deps.post({ type: "sc-message", conversationId, message: assistantMessage });
+
+    const toolCall: ToolCallRecord = {
+      id: `${messageId}_shell`,
+      name: "shell",
+      args: { command },
+      status: "pending",
+      summary: `run ${command}`,
+      target: command,
+    };
+    assistantMessage.toolCalls = [toolCall];
+    this.deps.post({
+      type: "sc-tool",
+      conversationId,
+      messageId: assistantMessage.id,
+      toolCall,
+    });
+
+    const workspaceRoot = this.deps.getWorkspaceRoot();
+    if (!workspaceRoot) {
+      toolCall.status = "error";
+      toolCall.error = "No workspace folder is open.";
+      assistantMessage.streaming = false;
+      this.deps.post({ type: "sc-message", conversationId, message: { ...assistantMessage } });
+      return;
+    }
+
+    const effect = await this.requestPermission({
+      conversation,
+      messageId,
+      toolCall,
+      workspaceRoot,
+    });
+    if (effect === "deny") {
+      toolCall.status = "rejected";
+      toolCall.output = "Rejected by user.";
+      assistantMessage.streaming = false;
+      assistantMessage.text = "Shell command rejected.";
+      this.deps.post({ type: "sc-tool", conversationId, messageId: assistantMessage.id, toolCall });
+      this.deps.post({ type: "sc-message", conversationId, message: { ...assistantMessage } });
+      return;
+    }
+
+    toolCall.status = "running";
+    this.deps.post({ type: "sc-tool", conversationId, messageId: assistantMessage.id, toolCall });
+    try {
+      const output = await this.executeTool(toolCall, workspaceRoot);
+      toolCall.status = "completed";
+      toolCall.output = truncateOutput(output);
+    } catch (error) {
+      toolCall.status = "error";
+      toolCall.error = String((error as Error)?.message ?? error);
+      toolCall.output = toolCall.error;
+    }
+    assistantMessage.text = `$ ${command}\n\n\`\`\`\n${toolCall.output ?? ""}\n\`\`\``;
+    assistantMessage.streaming = false;
+    this.deps.post({ type: "sc-tool", conversationId, messageId: assistantMessage.id, toolCall });
+    this.deps.post({ type: "sc-message", conversationId, message: { ...assistantMessage } });
+    conversation.messages.push({
+      id: `${toolCall.id}_result`,
+      role: "tool",
+      text: `shell: ${toolCall.output ?? toolCall.error ?? ""}`,
+      createdAt: Date.now(),
+    });
+    this.logEvent(conversationId, {
+      type: "tool",
+      messageId,
+      tool: "shell",
+      status: toolCall.status,
+      target: command,
+      input: { command },
+      output: toolCall.output,
+      error: toolCall.error,
+    });
+    conversation.updatedAt = Date.now();
+    this.persist();
+    this.pushConversations();
+    this.deps.post({ type: "sc-status", status: "idle", model: conversation.model });
+    this.logEvent(conversationId, { type: "complete", messageId, agentIds: conversation.agentIds, status: "completed" });
   }
 
   async handleRetry(conversationId: string, messageId: string) {
@@ -2364,6 +2637,22 @@ export class SimpleChatService {
           },
         },
       },
+      {
+        type: "function",
+        function: {
+          name: "run_skill",
+          description:
+            "Load a skill's instructions (its SKILL.md) by name and follow them. " +
+            "Use when the user @-mentions a skill or asks to use one.",
+          parameters: {
+            type: "object",
+            properties: {
+              name: { type: "string", description: "Skill name, e.g. the @-mentioned skill id" },
+            },
+            required: ["name"],
+          },
+        },
+      },
     ];
     const allowed = new Set<string>(mode === "plan" ? PLAN_TOOLS : AGENT_TOOLS);
     const definitions0 = definitions.filter((d) => allowed.has(d.function.name));
@@ -2597,6 +2886,14 @@ export class SimpleChatService {
           exchange.responseReasoning += delta.reasoning;
           this.pushExchange(stream.conversationId, exchange);
         }
+        // Per-token monologue capture: every reasoning delta is mirrored to
+        // the telemetry sink so watchers see the full thinking stream.
+        this.logMonologue(
+          stream.conversationId,
+          stream.assistantMessageId,
+          stream.agentId,
+          delta.reasoning,
+        );
         if (this.verbosityFor(stream.conversationId) !== "quiet") {
           this.deps.post({
             type: "sc-delta",
@@ -2826,6 +3123,8 @@ export class SimpleChatService {
         return `draw ${str("path")}`;
       case "generate_file":
         return `generate ${str("path")}`;
+      case "run_skill":
+        return `skill ${str("name")}`;
       default:
         return name;
     }
@@ -2840,6 +3139,7 @@ export class SimpleChatService {
     if (tool === "plan") return "*";
     if (tool === "generate_image") return String(args.path ?? "");
     if (tool === "generate_file") return String(args.path ?? "");
+    if (tool === "run_skill") return String(args.name ?? "");
     return String(args.path ?? "");
   }
 
@@ -3032,6 +3332,9 @@ export class SimpleChatService {
         tool: toolCall.name,
         status: toolCall.status,
         target: toolCall.target,
+        // Full tool-call input rides along so OTel/telemetry captures the
+        // arguments, not just the name and status.
+        input: stripInternalArgs(toolCall.args),
         output: toolCall.output,
         error: toolCall.error,
       });
@@ -3152,9 +3455,42 @@ export class SimpleChatService {
         const result = await callMcp(server, tool, arguments_);
         return typeof result === "string" ? result : JSON.stringify(result);
       }
+      case "run_skill": {
+        const name = String(args.name ?? "").trim();
+        if (!name) throw new Error("run_skill requires a skill name");
+        return this.executeSkill(name, workspaceRoot);
+      }
       default:
         throw new Error(`Unknown tool: ${toolCall.name}`);
     }
+  }
+
+  /**
+   * Run a discovered skill: read its SKILL.md (the skill body) and return the
+   * instructions so the model can follow them. Skills live under the same
+   * directories `searchMentions` scans.
+   */
+  private async executeSkill(name: string, workspaceRoot: string): Promise<string> {
+    const roots: string[] = [];
+    if (workspaceRoot) {
+      roots.push(this.paths.resolve(workspaceRoot, ".claude", "skills", name));
+      roots.push(this.paths.resolve(workspaceRoot, "agents", name));
+    }
+    roots.push(this.paths.resolve(this.paths.cwd(), ".claude", "skills", name));
+    for (const root of roots) {
+      const manifest = this.paths.resolve(root, "SKILL.md");
+      try {
+        const stat = await this.fs.stat(manifest);
+        if (!stat.isFile) continue;
+        const { text, truncatedBytes } = await this.fs.readSlice(manifest, MAX_FILE_READ_BYTES);
+        return truncatedBytes > 0
+          ? `Skill ${name} instructions:\n\n${text}\n… truncated (${truncatedBytes} more bytes)`
+          : `Skill ${name} instructions:\n\n${text}`;
+      } catch {
+        // Try the next root.
+      }
+    }
+    throw new Error(`Unknown skill: ${name}`);
   }
 
   /**
@@ -3503,5 +3839,117 @@ export class SimpleChatService {
 
   async searchFiles(query: string): Promise<string[]> {
     return this.deps.searchFiles(query);
+  }
+
+  // -- @-mentions: skills, slash commands, sub-agents ----------------------
+
+  /**
+   * @-mention candidates filtered by query: skills discovered from the
+   * workspace/agent directories, the built-in slash commands, and the
+   * sub-agent personas. Files stay on the separate `sc-search-files` path so
+   * the two dropdown sources never block each other.
+   */
+  async searchMentions(query: string): Promise<{
+    skills: MentionEntry[];
+    commands: MentionEntry[];
+    subAgents: MentionEntry[];
+  }> {
+    const lower = query.trim().toLowerCase().replace(/^[@/]/, "");
+    const match = (entry: MentionEntry) =>
+      lower.length === 0 ||
+      entry.id.toLowerCase().includes(lower) ||
+      entry.label.toLowerCase().includes(lower);
+    const skills = await this.discoverSkills();
+    return {
+      skills: skills.filter(match).slice(0, 20),
+      commands: SLASH_COMMANDS.filter(match).slice(0, 20),
+      subAgents: SimpleChatService.AGENTS.map((agent) => ({
+        kind: "agent" as const,
+        id: agent.id,
+        label: agent.label,
+        detail: agent.mode === "plan" ? "planning sub-agent" : "sub-agent persona",
+      })).filter(match),
+    };
+  }
+
+  /**
+   * Discover skills as `SKILL.md` files under the usual skill directories:
+   * the workspace `.claude/skills`, the workspace `agents` directory, and the
+   * user-level `~/.claude/skills`. Results are cached for the process
+   * lifetime; the name is the directory holding SKILL.md.
+   */
+  private async discoverSkills(): Promise<MentionEntry[]> {
+    if (this.mentionCache.skills.length > 0) return this.mentionCache.skills;
+    const workspaceRoot = this.deps.getWorkspaceRoot();
+    const roots: string[] = [];
+    if (workspaceRoot) {
+      roots.push(this.paths.resolve(workspaceRoot, ".claude", "skills"));
+      roots.push(this.paths.resolve(workspaceRoot, "agents"));
+    }
+    roots.push(this.paths.resolve(this.paths.cwd(), ".claude", "skills"));
+    const found: MentionEntry[] = [];
+    const seen = new Set<string>();
+    for (const root of roots) {
+      try {
+        const entries = await this.fs.readdir(root);
+        for (const entry of entries) {
+          if (!entry.isDirectory) continue;
+          const name = entry.name;
+          if (seen.has(name)) continue;
+          seen.add(name);
+          found.push({ kind: "skill", id: name, label: name, detail: `skill in ${root}` });
+        }
+      } catch {
+        // A missing directory simply contributes no skills.
+      }
+    }
+    this.mentionCache.skills = found;
+    return found;
+  }
+
+  /**
+   * Parse the text of one prompt: expand `@skill` / `@agent` / `@file`
+   * mentions and `/command` tokens, and honor the shell mode (`!` prefix or
+   * the shell input mode). Returns the effective prompt plus the shell command
+   * when the turn should run a command directly instead of asking the model.
+   */
+  parsePromptDirectives(text: string, mode: ChatInputMode = "chat"): {
+    text: string;
+    shellCommand?: string;
+    commands: string[];
+    mentions: MentionEntry[];
+  } {
+    const commands: string[] = [];
+    const mentions: MentionEntry[] = [];
+    let body = text;
+    if (mode === "shell" || body.trimStart().startsWith("!")) {
+      const shellCommand = body.trimStart().replace(/^!+/, "").trim();
+      return { text: body, shellCommand: shellCommand || undefined, commands, mentions };
+    }
+    // Leading slash commands: `/mode agent`, `/verbosity quiet`, …
+    const leading = /^\/([a-z-]+)\s*/i.exec(body);
+    if (leading) {
+      commands.push(`/${leading[1]!.toLowerCase()}`);
+      body = body.slice(leading[0].length);
+    }
+    // Inline @-mentions resolve against the discovered candidate lists.
+    const mentionRe = /@([A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*)/g;
+    let match: RegExpExecArray | null;
+    while ((match = mentionRe.exec(text)) !== null) {
+      const raw = match[1]!;
+      const skill = this.mentionCache.skills.find((entry) => entry.id === raw);
+      if (skill) {
+        mentions.push(skill);
+        continue;
+      }
+      const agent = SimpleChatService.AGENTS.find((entry) => entry.id === raw);
+      if (agent) {
+        mentions.push({ kind: "agent", id: agent.id, label: agent.label, detail: "sub-agent persona" });
+        continue;
+      }
+      const command = SLASH_COMMANDS.find((entry) => entry.id === `@${raw}`);
+      if (command) mentions.push(command);
+    }
+    return { text: body, commands, mentions };
   }
 }

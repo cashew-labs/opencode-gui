@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import { buildMentionItems } from "../webview/utils/mentionSuggestion";
 import {
   parseChatCompletionChunk,
   splitSseData,
@@ -627,6 +628,294 @@ describe("SimpleChatService remember mode", () => {
     service.newConversation();
     expect(service.addMemory("global", "   ")).toBeUndefined();
     expect(service.getMemories()).toHaveLength(0);
+  });
+});
+
+describe("SimpleChatService session restore on tab switch", () => {
+  it("restores the conversation stored for this view type", () => {
+    const { service, store } = createTestService();
+    const first = service.newConversation();
+    const second = service.newConversation();
+    service.selectConversation(first.id);
+    // The per-view pointer records the chat tab's selection.
+    const perView = store.get("opencode.simpleChat.lastActiveByView") as Record<string, string>;
+    expect(perView["opencode.chatView"]).toBe(first.id);
+
+    // The lite view gets its own pointer the first time it selects a
+    // conversation; the chat tab pointer is untouched.
+    const store2 = new Map<string, unknown>(store);
+    const other = new SimpleChatService({
+      globalState: {
+        get<T>(key: string): T | undefined {
+          return store2.get(key) as T | undefined;
+        },
+        update(key: string, value: unknown) {
+          store2.set(key, value);
+          return { then: () => undefined } as any;
+        },
+      },
+      getWorkspaceRoot: () => "/ws/project",
+      log: () => undefined,
+      post: () => undefined,
+      openFile: async () => undefined,
+      searchFiles: async () => [],
+      gateBaseUrl: "http://127.0.0.1:1",
+      viewType: "opencode.liteView",
+      platform: testPlatform(),
+    });
+    other.selectConversation(second.id);
+    const perView2 = store2.get("opencode.simpleChat.lastActiveByView") as Record<string, string>;
+    expect(perView2["opencode.liteView"]).toBe(second.id);
+    expect(perView2["opencode.chatView"]).toBe(first.id);
+
+    // Re-creating each view type restores its own session.
+    const restoredChat = new SimpleChatService({
+      globalState: {
+        get<T>(key: string): T | undefined {
+          return store.get(key) as T | undefined;
+        },
+        update(key: string, value: unknown) {
+          store.set(key, value);
+          return { then: () => undefined } as any;
+        },
+      },
+      getWorkspaceRoot: () => "/ws/project",
+      log: () => undefined,
+      post: () => undefined,
+      openFile: async () => undefined,
+      searchFiles: async () => [],
+      gateBaseUrl: "http://127.0.0.1:1",
+      viewType: "opencode.chatView",
+      platform: testPlatform(),
+    });
+    expect(restoredChat.getCurrentConversationId()).toBe(first.id);
+
+    const restoredLite = new SimpleChatService({
+      globalState: {
+        get<T>(key: string): T | undefined {
+          return store2.get(key) as T | undefined;
+        },
+        update(key: string, value: unknown) {
+          store2.set(key, value);
+          return { then: () => undefined } as any;
+        },
+      },
+      getWorkspaceRoot: () => "/ws/project",
+      log: () => undefined,
+      post: () => undefined,
+      openFile: async () => undefined,
+      searchFiles: async () => [],
+      gateBaseUrl: "http://127.0.0.1:1",
+      viewType: "opencode.liteView",
+      platform: testPlatform(),
+    });
+    expect(restoredLite.getCurrentConversationId()).toBe(second.id);
+  });
+
+  it("falls back to the legacy flat key when no per-view pointer exists", () => {
+    const { service, store } = createTestService({
+      conversations: [],
+    });
+    const conversation = service.newConversation();
+    // Simulate a pre-per-view install: only the flat key is set.
+    store.delete("opencode.simpleChat.lastActiveByView");
+    store.set("opencode.simpleChat.currentConversation", conversation.id);
+    const restored = new SimpleChatService({
+      globalState: {
+        get<T>(key: string): T | undefined {
+          return store.get(key) as T | undefined;
+        },
+        update(key: string, value: unknown) {
+          store.set(key, value);
+          return { then: () => undefined } as any;
+        },
+      },
+      getWorkspaceRoot: () => "/ws/project",
+      log: () => undefined,
+      post: () => undefined,
+      openFile: async () => undefined,
+      searchFiles: async () => [],
+      gateBaseUrl: "http://127.0.0.1:1",
+      platform: testPlatform(),
+    });
+    expect(restored.getCurrentConversationId()).toBe(conversation.id);
+  });
+});
+
+function testPlatform(): SimpleChatPlatform {
+  return {
+    http: Object.assign(
+      async () => ({ status: 200, headers: {}, text: "{}" }),
+      {
+        stream: () => Object.assign(Promise.resolve({ status: 200, headers: {}, text: "" }), { cancel: () => undefined }),
+      },
+    ) as SimpleChatPlatform["http"],
+    fs: {
+      stat: async () => ({ isFile: true, size: 0 }),
+      readFile: async () => "",
+      writeFile: async () => undefined,
+      writeBytes: async () => undefined,
+      readBytes: async () => new Uint8Array(),
+      readSlice: async () => ({ text: "", truncatedBytes: 0 }),
+      readdir: async () => [],
+    },
+    run: async () => ({ code: 1, stdout: "", stderr: "" }),
+    hash: (text: string) => text,
+    path: posixPaths,
+  };
+}
+
+describe("buildMentionItems", () => {
+  const mentions = {
+    skills: [{ id: "troubleshoot", label: "troubleshoot", detail: "skill" }],
+    commands: [{ id: "/new", label: "/new", detail: "Start a new conversation" }],
+    subAgents: [{ id: "reviewer", label: "Reviewer", detail: "sub-agent persona" }],
+  };
+
+  it("merges files, skills, agents, and commands", () => {
+    const items = buildMentionItems("src", ["src/a.ts"], mentions);
+    expect(items.map((i) => i.kind)).toEqual(["file", "skill", "agent", "command"]);
+    expect(items[0].value).toBe("src/a.ts");
+    expect(items[0].detail).toBe("src");
+  });
+
+  it("a slash query only matches commands", () => {
+    const items = buildMentionItems("/n", ["src/a.ts"], mentions);
+    expect(items).toHaveLength(1);
+    expect(items[0].kind).toBe("command");
+    expect(items[0].value).toBe("/new");
+  });
+});
+
+describe("SimpleChatService shell mode", () => {
+  it("runs a !-prefixed prompt as a shell command without the model", async () => {
+    const runs: Array<{ cmd: string; args: string[] }> = [];
+    const { service, posted } = createTestService();
+    // Allow shell without a permission prompt.
+    service.setPermissions([
+      ...DEFAULT_PERMISSIONS.filter((rule) => rule.tool !== "shell"),
+      { tool: "shell", pattern: "*", effect: "allow" },
+    ]);
+    const platform = testPlatform();
+    (service as unknown as { deps: { platform: SimpleChatPlatform } }).deps.platform = {
+      ...platform,
+      run: async (cmd: string, args: string[]) => {
+        runs.push({ cmd, args });
+        return { code: 0, stdout: "hello from shell\n", stderr: "" };
+      },
+    };
+    await service.handlePrompt("", "msg_shell_1", "!echo hello");
+    expect(runs).toHaveLength(1);
+    expect(runs[0].cmd).toBe("/bin/sh");
+    expect(runs[0].args).toEqual(["-c", "echo hello"]);
+    const user = posted.find(
+      (m) => m.type === "sc-message" && (m as any).message.role === "user",
+    ) as any;
+    expect(user.message.text).toBe("!echo hello");
+    const assistant = posted.filter(
+      (m) => m.type === "sc-message" && (m as any).message.role === "assistant",
+    ) as any[];
+    expect(assistant[assistant.length - 1].message.text).toContain("hello from shell");
+    // No completion was requested: shell mode skips the model entirely.
+    expect(posted.some((m) => m.type === "sc-delta")).toBe(false);
+  });
+
+  it("honors the explicit shell input mode without the ! prefix", async () => {
+    const runs: Array<{ cmd: string; args: string[] }> = [];
+    const { service } = createTestService();
+    service.setPermissions([
+      ...DEFAULT_PERMISSIONS.filter((rule) => rule.tool !== "shell"),
+      { tool: "shell", pattern: "*", effect: "allow" },
+    ]);
+    (service as unknown as { deps: { platform: SimpleChatPlatform } }).deps.platform = {
+      ...testPlatform(),
+      run: async (cmd: string, args: string[]) => {
+        runs.push({ cmd, args });
+        return { code: 0, stdout: "ok\n", stderr: "" };
+      },
+    };
+    await service.handlePrompt("", "msg_shell_2", "pwd", undefined, undefined, "shell");
+    expect(runs).toHaveLength(1);
+    expect(runs[0].args).toEqual(["-c", "pwd"]);
+  });
+});
+
+describe("SimpleChatService @-mentions", () => {
+  it("merges skills, slash commands, and sub-agents in searchMentions", async () => {
+    const { service } = createTestService();
+    (service as unknown as { deps: { platform: SimpleChatPlatform } }).deps.platform = {
+      ...testPlatform(),
+      fs: {
+        ...testPlatform().fs,
+        readdir: async (target: string) => {
+          if (target.endsWith(".claude/skills")) {
+            return [{ name: "troubleshoot", isDirectory: true }];
+          }
+          return [];
+        },
+      },
+    };
+    const result = await service.searchMentions("");
+    expect(result.skills.map((s) => s.id)).toContain("troubleshoot");
+    expect(result.commands.map((c) => c.id)).toContain("/new");
+    expect(result.subAgents.map((a) => a.id)).toContain("reviewer");
+    const filtered = await service.searchMentions("rev");
+    expect(filtered.subAgents.map((a) => a.id)).toContain("reviewer");
+    expect(filtered.commands.map((c) => c.id)).not.toContain("/new");
+  });
+
+  it("parsePromptDirectives extracts commands, mentions, and shell commands", async () => {
+    const { service } = createTestService();
+    (service as unknown as { deps: { platform: SimpleChatPlatform } }).deps.platform = {
+      ...testPlatform(),
+      fs: {
+        ...testPlatform().fs,
+        readdir: async (target: string) => {
+          if (target.endsWith(".claude/skills")) {
+            return [{ name: "troubleshoot", isDirectory: true }];
+          }
+          return [];
+        },
+      },
+    };
+    // Prime the skill cache so parsePromptDirectives can resolve @-mentions.
+    await service.searchMentions("");
+    const shell = service.parsePromptDirectives("!ls -la");
+    expect(shell.shellCommand).toBe("ls -la");
+    const mode = service.parsePromptDirectives("git status", "shell");
+    expect(mode.shellCommand).toBe("git status");
+    const commands = service.parsePromptDirectives("/verbosity quiet please");
+    expect(commands.commands).toEqual(["/verbosity"]);
+    expect(commands.text).toBe("quiet please");
+    const mentions = service.parsePromptDirectives("check @troubleshoot and @reviewer");
+    expect(mentions.mentions.map((m) => m.id)).toEqual(["troubleshoot", "reviewer"]);
+  });
+});
+
+describe("SimpleChatService telemetry capture", () => {
+  it("mirrors tool input/output and monologue deltas to the telemetry sink", async () => {
+    const events: Array<Record<string, unknown>> = [];
+    const { service } = createTestService();
+    (service as unknown as { deps: { telemetry?: (e: Record<string, unknown>) => void } }).deps.telemetry = (
+      event,
+    ) => events.push(event);
+    service.setTodos([]);
+    // Enable conversation logging so logEvent runs its full path.
+    await service.setGear("conversation", { logging: true });
+    service.setPermissions([
+      ...DEFAULT_PERMISSIONS.filter((rule) => rule.tool !== "shell"),
+      { tool: "shell", pattern: "*", effect: "allow" },
+    ]);
+    (service as unknown as { deps: { platform: SimpleChatPlatform } }).deps.platform = {
+      ...testPlatform(),
+      run: async () => ({ code: 0, stdout: "out\n", stderr: "" }),
+    };
+    await service.handlePrompt("", "msg_tel_1", "!echo hi");
+    const tool = events.find((e) => e.kind === "tool");
+    expect(tool).toBeDefined();
+    expect(tool!.tool).toBe("shell");
+    expect(tool!.input).toEqual({ command: "echo hi" });
+    expect(tool!.output).toContain("out");
   });
 });
 

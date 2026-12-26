@@ -1,7 +1,7 @@
-- [ ] Restoring selected session on tab switch. What's best way to store session?
-- [ ] Image support (copy/paste, drag in)
-- [ ] @-mentions
-  - Supports skills, files, sub-agents, slash commands
-- [ ] Modes: for slash commands and shell mode
-  - Type slash, convert to slash command auto complete mode
-  - Type exclamation, convert to shell mode
+- [x] Restoring selected session on tab switch. Storage: per-view `lastActiveByView` map in globalState (`opencode.simpleChat.lastActiveByView`), keyed by view type so the chat tab and OpenCode-Light each restore their own session; the legacy flat key remains the fallback. The webview answers `ready` with the restored conversation and clears stale draft state.
+- [x] Image support (copy/paste, drag in) — paste and drop on the message list and the input bar attach images (8MB cap) and text files (200KB cap) as pending attachments; the attach button opens the file picker. Covered by e2e (paste + drop) and the existing dropped-image test.
+- [x] @-mentions
+  - [x] Supports skills, files, sub-agents, slash commands — the prompt box autocomplete merges workspace/user skills (`SKILL.md` dirs), files, sub-agent personas, and built-in slash commands; a leading `/` arms command-only autocomplete. `run_skill` tool loads a skill's instructions; `sc-mention-search`/`sc-mentions` carry the candidate lists.
+- [x] Modes: for slash commands and shell mode
+  - [x] Type slash, convert to slash command auto complete mode — typing `/` opens the command autocomplete and arms slash mode.
+  - [x] Type exclamation, convert to shell mode — typing `!` (or the shell input mode) runs the next submit as a workspace shell command through the shell tool's permission gate, with no model round trip; a `$ shell` chip shows the mode.

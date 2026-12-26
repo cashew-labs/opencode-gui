@@ -1,4 +1,4 @@
-import { createSignal, createMemo, For, Show, onMount, onCleanup } from "solid-js";
+import { createSignal, createEffect, createMemo, For, Show, onMount, onCleanup } from "solid-js";
 import { Streamdown } from "./lib/streamdown";
 import { messageMarkdownComponents } from "./components/markdownComponents";
 import { TiptapEditor, type TiptapEditorMethods } from "./components/TiptapEditor";
@@ -20,6 +20,7 @@ import type {
   MemoryEntry,
   MemoryScope,
   SimpleChatHostMessage,
+  MentionEntry,
 } from "../SimpleChatService";
 import "./App.css";
 import "./simple.css";
@@ -107,6 +108,16 @@ interface ChatState {
   ) => void;
   currentConversationId: () => string | null;
   status: () => "idle" | "streaming" | "waiting-permission";
+  setInput: (text: string) => void;
+  setImages: (update: (prev: ChatImage[]) => ChatImage[]) => void;
+  setMentions: (mentions: MentionData) => void;
+}
+
+/** @-mention candidate lists fed by the host (`sc-mentions`). */
+export interface MentionData {
+  skills: MentionEntry[];
+  commands: MentionEntry[];
+  subAgents: MentionEntry[];
 }
 
 export interface ProgressLine {
@@ -134,6 +145,11 @@ function applyHostMessage(msg: HostMessage, state: ChatState) {
       if (msg.verbosity) state.setVerbosity(msg.verbosity);
       if (msg.todos) state.setTodos(msg.todos);
       if (msg.memories) state.setMemories(msg.memories);
+      // Session restore on tab switch: the host answers `ready` with the
+      // conversation this view last had open, so the messages list swaps to
+      // it here; clear any in-flight draft state that belongs to the old tab.
+      state.setInput("");
+      state.setImages([]);
       break;
     case "sc-conversations":
       state.setConversations(() => msg.conversations);
@@ -281,6 +297,9 @@ function applyHostMessage(msg: HostMessage, state: ChatState) {
       break;
     case "sc-search-files-result":
       break;
+    case "sc-mentions":
+      state.setMentions({ skills: msg.skills, commands: msg.commands, subAgents: msg.subAgents });
+      break;
     case "sc-fs-result":
       // Delegated file/process replies are resolved by the bridge, not the UI.
       resolveFsReply(msg);
@@ -351,6 +370,10 @@ function App() {
   const [openDiffPath, setOpenDiffPath] = createSignal<string | null>(null);
   /** Per-prompt verbosity override for the current conversation's next turn. */
   const [promptVerbosity, setPromptVerbosity] = createSignal<ChatVerbosity | null>(null);
+  /** Prompt-box input mode: chat, slash-command autocomplete, or shell (!). */
+  const [inputMode, setInputMode] = createSignal<"chat" | "slash" | "shell">("chat");
+  /** @-mention candidates (skills, slash commands, sub-agents) from the host. */
+  const [mentions, setMentions] = createSignal<MentionData>({ skills: [], commands: [], subAgents: [] });
   let editorMethods: TiptapEditorMethods | null = null;
   let containerRef!: HTMLDivElement;
   let fileInputRef!: HTMLInputElement;
@@ -399,6 +422,54 @@ function App() {
       send({ type: "sc-search-files", query });
     });
 
+  /**
+   * @-mention search: asks the host for skills, slash commands, and sub-agents
+   * matching the query. The host answers with `sc-mentions`, which also feeds
+   * the dropdown; this promise resolves the same payload for Tiptap.
+   */
+  const searchMentions = (query: string): Promise<MentionData> =>
+    new Promise((resolve) => {
+      let settled = false;
+      const finish = (data: MentionData) => {
+        if (settled) return;
+        settled = true;
+        unsubscribe();
+        clearTimeout(timer);
+        resolve(data);
+      };
+      const unsubscribe = onHostMessage((message) => {
+        if (message.type === "sc-mentions") {
+          const data: MentionData = {
+            skills: message.skills,
+            commands: message.commands,
+            subAgents: message.subAgents,
+          };
+          setMentions(data);
+          finish(data);
+        }
+      });
+      const timer = setTimeout(() => finish(mentions()), 5000);
+      send({ type: "sc-mention-search", query });
+    });
+
+  /**
+   * Input modes: typing `/` at the start of the prompt arms the
+   * slash-command autocomplete; typing `!` (exclamation) puts the box into
+   * shell mode. Editing the prefix away returns to chat mode.
+   */
+  const handleInputModeChange = (text: string) => {
+    const trimmed = text.trimStart();
+    if (trimmed.startsWith("!")) {
+      if (inputMode() !== "shell") setInputMode("shell");
+      return;
+    }
+    if (trimmed.startsWith("/")) {
+      if (inputMode() !== "slash") setInputMode("slash");
+      return;
+    }
+    if (inputMode() !== "chat") setInputMode("chat");
+  };
+
   // -- host messaging -------------------------------------------------------
 
   onMount(() => {
@@ -425,6 +496,9 @@ function App() {
       setTodos,
       setMemories,
       setDiffs,
+      setMentions,
+      setInput,
+      setImages,
       currentConversationId,
       status,
     };
@@ -560,6 +634,10 @@ function App() {
     // Prompt-level verbosity rides along with the prompt so the host can send
     // the matching directive to Splash and mirror events at that detail level.
     const turnVerbosity = promptVerbosity() ?? undefined;
+    // Shell mode (!) or the exclamation prefix sends the line straight to the
+    // host's shell runner instead of the model.
+    const mode = inputMode();
+    const inputModeValue = mode === "chat" ? undefined : mode;
     // The prompt box stays alive while a turn runs: submitting mid-stream
     // steers the in-flight turn instead of being rejected.
     if (isStreaming()) {
@@ -576,6 +654,7 @@ function App() {
         images: attached.length > 0 ? attached : undefined,
         steer: true,
         verbosity: turnVerbosity,
+        inputMode: inputModeValue,
       });
       setInput("");
       editorMethods?.clear();
@@ -597,10 +676,12 @@ function App() {
       text,
       images: attached.length > 0 ? attached : undefined,
       verbosity: turnVerbosity,
+      inputMode: inputModeValue,
     });
     setInput("");
     editorMethods?.clear();
     setImages([]);
+    setInputMode("chat");
     stopSpeech();
     setStatus("streaming");
   };
@@ -1525,15 +1606,21 @@ function App() {
         >
           <TiptapEditor
             value={input()}
-            onInput={setInput}
+            onInput={(text) => {
+              setInput(text);
+              handleInputModeChange(text);
+            }}
             onSubmit={submit}
             disabled={false}
             placeholder={
-              isStreaming()
-                ? "Steer — type while the response runs…"
-                : "Ask, or drop / paste files and images…"
+              inputMode() === "shell"
+                ? "Shell mode — run the command with ⌘⏎…"
+                : isStreaming()
+                  ? "Steer — type while the response runs…"
+                  : "Ask, or drop / paste files and images… (/ commands, ! shell, @ mentions)"
             }
             searchFiles={searchFiles}
+            searchMentions={searchMentions}
             onFileMentionClick={openFile}
             ref={(methods) => {
               editorMethods = methods;
@@ -1606,6 +1693,11 @@ function App() {
         </form>
 
         <div class="simple-status-row">
+          <Show when={inputMode() === "shell"}>
+            <span class="simple-chip simple-chip--shell" title="Shell mode — the next submit runs as a command">
+              $ shell
+            </span>
+          </Show>
           <Show when={speechError()}>
             <span class="simple-speech-error">{speechError()}</span>
           </Show>

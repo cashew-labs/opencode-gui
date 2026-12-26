@@ -57,7 +57,9 @@ export class SimpleChatViewProvider implements vscode.WebviewViewProvider {
   ) {
     this.service = new SimpleChatService({
       globalState: this._globalState,
+      viewType,
       timeoutProfile: viewType === SimpleChatViewProvider.liteViewType ? "lite" : "standard",
+      telemetry: (event) => this._telemetry(event),
       getWorkspaceRoot: () =>
         vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
       log: (level, message) => {
@@ -191,11 +193,11 @@ export class SimpleChatViewProvider implements vscode.WebviewViewProvider {
         if (msg.steer) {
           const steered = this.service.steer(msg.conversationId, msg.messageId, msg.text, msg.images);
           if (!steered) {
-            await this.service.handlePrompt(msg.conversationId, msg.messageId, msg.text, msg.images, msg.verbosity);
+            await this.service.handlePrompt(msg.conversationId, msg.messageId, msg.text, msg.images, msg.verbosity, msg.inputMode);
           }
           break;
         }
-        await this.service.handlePrompt(msg.conversationId, msg.messageId, msg.text, msg.images, msg.verbosity);
+        await this.service.handlePrompt(msg.conversationId, msg.messageId, msg.text, msg.images, msg.verbosity, msg.inputMode);
         break;
       case "sc-new":
         this.service.newConversation();
@@ -266,6 +268,11 @@ export class SimpleChatViewProvider implements vscode.WebviewViewProvider {
       case "sc-search-files": {
         const files = await this.service.searchFiles(msg.query);
         this._post({ type: "sc-search-files-result", files });
+        break;
+      }
+      case "sc-mention-search": {
+        const mentions = await this.service.searchMentions(msg.query);
+        this._post({ type: "sc-mentions", ...mentions });
         break;
       }
       case "sc-log": {
@@ -380,6 +387,25 @@ export class SimpleChatViewProvider implements vscode.WebviewViewProvider {
     await fs.promises.mkdir(directory, { recursive: true });
     const safe = conversationId.replace(/[^a-zA-Z0-9_.-]/g, "_");
     await fs.promises.appendFile(path.join(directory, `${safe}.jsonl`), line, "utf8");
+  }
+
+  /**
+   * OTel-style telemetry sink: one JSON line per event under
+   * `.opencode-lite/telemetry.jsonl` (globalStorage fallback). Tool events
+   * carry the full input/output and monologue events carry per-token
+   * reasoning, so oc-sentinel can audit the extension's turns without
+   * depending on conversation logging being enabled.
+   */
+  private _telemetry(event: Record<string, unknown>): void {
+    const root = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const directory = root
+      ? path.join(root, ".opencode-lite", "logs")
+      : path.join(this._globalStoragePath ?? ".", "opencode-lite", "logs");
+    const line = `${JSON.stringify(event)}\n`;
+    void fs.promises
+      .mkdir(directory, { recursive: true })
+      .then(() => fs.promises.appendFile(path.join(directory, "telemetry.jsonl"), line, "utf8"))
+      .catch((error) => getLogger().error("[SimpleChat] telemetry write failed", { error }));
   }
 
   private _post(message: SimpleChatHostMessage) {

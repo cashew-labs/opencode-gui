@@ -414,6 +414,12 @@
   border-color: #d2992260;
 }
 
+.simple-chip--shell {
+  color: #3fb950;
+  border-color: #3fb95060;
+  font-family: var(--font-family-mono, monospace);
+}
+
 .simple-speech-error {
   font-size: 10px;
   color: #f85149;

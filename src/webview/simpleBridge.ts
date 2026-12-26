@@ -166,15 +166,43 @@ export function startStandaloneBridge(config: StandaloneConfig): SimpleChatServi
   return service;
 }
 
-/** Minimal in-memory Memento for standalone mode. */
+/**
+ * Minimal in-memory Memento for standalone mode, backed by `window.name` so
+ * conversations (and the per-view session-restore pointer) survive a page
+ * reload — the standalone equivalent of the extension's globalState.
+ */
 function createMemoryState() {
   const store = new Map<string, unknown>();
+  const READ_KEY = "__opencodeStandaloneState";
+  try {
+    const raw = window.name;
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed[READ_KEY] && typeof parsed[READ_KEY] === "object") {
+        for (const [key, value] of Object.entries(parsed[READ_KEY] as Record<string, unknown>)) {
+          store.set(key, value);
+        }
+      }
+    }
+  } catch {
+    // A malformed window.name simply starts empty.
+  }
+  const flush = () => {
+    try {
+      window.name = JSON.stringify({
+        [READ_KEY]: Object.fromEntries(store.entries()),
+      });
+    } catch {
+      // Storage quota or serialization failure: keep the in-memory copy.
+    }
+  };
   return {
     get<T>(key: string): T | undefined {
       return store.get(key) as T | undefined;
     },
     update(key: string, value: unknown): Promise<void> {
       store.set(key, value);
+      flush();
       return Promise.resolve();
     },
   };
@@ -202,6 +230,14 @@ export function send(message: SimpleChatWebviewMessage) {
     void handleStandaloneFs(message);
     return;
   }
+  // The standalone harness can stub the host so tests can drive message
+  // handling without the in-page service (e.g. session restore across tabs).
+  const host = (window as { __simpleChatHost?: (message: SimpleChatWebviewMessage) => void })
+    .__simpleChatHost;
+  if (host) {
+    host(message);
+    return;
+  }
   const svc = service;
   if (!svc) return;
   void (async () => {
@@ -226,11 +262,11 @@ export function send(message: SimpleChatWebviewMessage) {
         if (message.steer) {
           const steered = svc.steer(message.conversationId, message.messageId, message.text, message.images);
           if (!steered) {
-            await svc.handlePrompt(message.conversationId, message.messageId, message.text, message.images, message.verbosity);
+            await svc.handlePrompt(message.conversationId, message.messageId, message.text, message.images, message.verbosity, message.inputMode);
           }
           break;
         }
-        await svc.handlePrompt(message.conversationId, message.messageId, message.text, message.images, message.verbosity);
+        await svc.handlePrompt(message.conversationId, message.messageId, message.text, message.images, message.verbosity, message.inputMode);
         break;
       case "sc-new":
         svc.newConversation();
@@ -301,6 +337,11 @@ export function send(message: SimpleChatWebviewMessage) {
       case "sc-search-files": {
         const files = await svc.searchFiles(message.query);
         emit({ type: "sc-search-files-result", files });
+        break;
+      }
+      case "sc-mention-search": {
+        const mentions = await svc.searchMentions(message.query);
+        emit({ type: "sc-mentions", ...mentions });
         break;
       }
       case "sc-log":

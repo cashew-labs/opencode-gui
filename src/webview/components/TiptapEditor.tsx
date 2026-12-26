@@ -5,7 +5,7 @@ import Paragraph from "@tiptap/extension-paragraph";
 import Text from "@tiptap/extension-text";
 import type { JSONContent } from "@tiptap/core";
 import { FileMention } from "../extensions/FileMention";
-import { createFileMentionSuggestion } from "../utils/fileMentionSuggestion";
+import { createFileMentionSuggestion, type MentionSources } from "../utils/mentionSuggestion";
 import {
   encodeFileMentionReference,
   formatFileMentionLabel,
@@ -27,6 +27,8 @@ export interface TiptapEditorProps {
   placeholder?: string;
   disabled?: boolean;
   searchFiles: (query: string) => Promise<string[]>;
+  /** @-mention candidates: skills, slash commands, and sub-agents. */
+  searchMentions?: (query: string) => Promise<MentionSources>;
   onFileMentionClick?: (filePath: string) => void;
   ref?: (methods: TiptapEditorMethods) => void;
 }
@@ -46,6 +48,9 @@ export function TiptapEditor(props: TiptapEditorProps) {
         suggestion: (() => {
           const baseSuggestion = createFileMentionSuggestion({
             searchFiles: props.searchFiles,
+            searchMentions:
+              props.searchMentions ??
+              (async () => ({ skills: [], commands: [], subAgents: [] })),
           });
           
           const baseRender = baseSuggestion.render;
