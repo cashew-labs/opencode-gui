@@ -177,6 +177,9 @@ export const HostMessageSchema = z.discriminatedUnion("type", [
       currentSessionTitle: z.string().optional(),
       currentSessionMessages: z.array(IncomingMessageSchema).optional(),
       defaultAgent: z.string().optional(),
+      // Basic auth for the shared OpenCode server. The webview attaches it to
+      // direct fetches; the host proxy adds it itself inside VS Code.
+      serverPassword: z.string().optional(),
     })
     .transform((v) => ({
       ...v,

@@ -106,6 +106,15 @@ import {
 
 const NEW_SESSION_KEY = "__new__";
 
+// POST /session returns `{ data: Session, cursor }`; accept a bare Session too
+// so callers can read `.id` without knowing which shape arrived.
+function unwrapSession(value: unknown): Session | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const record = value as { data?: unknown };
+  const candidate = (record.data ?? value) as Session;
+  return typeof candidate?.id === "string" ? candidate : undefined;
+}
+
 function App() {
   // Use the sync context for server-owned state
   const sync = useSync();
@@ -993,7 +1002,7 @@ function App() {
     if (!sessionId) {
       try {
         const res = await createSession();
-        const newSession = res?.data as Session | undefined;
+        const newSession = unwrapSession(res?.data);
         if (!newSession?.id) {
           logger.error("[App] createSession returned no id", { res: String(res?.data) });
           sync.setSessionError(sessionKey(), "Failed to create session on the OpenCode server.");
@@ -1269,7 +1278,7 @@ function App() {
     if (!sync.isReady()) return;
     try {
       const res = await createSession();
-      const newSession = res?.data as Session | undefined;
+      const newSession = unwrapSession(res?.data);
       if (!newSession?.id) return;
 
       // Clear local UI state

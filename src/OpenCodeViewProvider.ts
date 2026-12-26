@@ -13,7 +13,7 @@ import type {
 } from "./shared/messages";
 import { parseWebviewMessage } from "./shared/messages";
 import { parseFileReferenceTarget } from "./shared/fileReferences";
-import { opencodeAuthHeader } from "./shared/opencodeServer";
+import { getOpenCodeServerPassword, opencodeAuthHeader } from "./shared/opencodeServer";
 import { extractMessageIdFromBody } from "./shared/messageId";
 import {
   SseClient,
@@ -504,6 +504,7 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
         currentSessionTitle,
         currentSessionMessages: messages,
         defaultAgent: this._globalState.get<string>(LAST_AGENT_KEY),
+        serverPassword: getOpenCodeServerPassword(),
       };
       logger.info("[ViewProvider] sending init message", {
         ready: initMsg.ready,
@@ -528,6 +529,7 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
         workspaceRoot: this._openCodeService.getWorkspaceRoot(),
         serverUrl: this._openCodeService.getServerUrl(),
         currentSessionId: undefined,
+        serverPassword: getOpenCodeServerPassword(),
       });
       this._webviewReady = true;
       this._flushPendingMessages();

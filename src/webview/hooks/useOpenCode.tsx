@@ -41,6 +41,31 @@ export type SSEStatus = {
 interface GlobalConfig {
   serverUrl: string;
   workspaceRoot?: string;
+  serverPassword?: string;
+}
+
+// The shared OpenCode server rejects unauthenticated requests with 401, so the
+// webview must send Basic auth on its own direct fetches (outside VS Code the
+// host proxy is not in the path).
+function authHeaders(password?: string): Record<string, string> {
+  if (!password) return {};
+  return { Authorization: `Basic ${btoa(`opencode:${password}`)}` };
+}
+
+// Direct fetch used by the hand-rolled v2 calls below; it carries the same
+// Basic auth the SDK client uses. Defined inside createOpenCode so it can read
+// the server password signal.
+function authorizedFetch(
+  password: string | undefined,
+  base: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>,
+): (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> {
+  if (!password) return base;
+  return async (input, init) => {
+    const headers = new Headers(init?.headers);
+    const extra = authHeaders(password);
+    for (const [key, value] of Object.entries(extra)) headers.set(key, value);
+    return base(input, { ...init, headers });
+  };
 }
 
 export interface InitData {
@@ -56,7 +81,15 @@ function createOpenCode() {
   const [workspaceRoot, setWorkspaceRoot] = createSignal<string | undefined>(undefined);
   const [initData, setInitData] = createSignal<InitData | null>(null);
   const [serverUrl, setServerUrl] = createSignal<string | undefined>(undefined);
+  const [serverPassword, setServerPassword] = createSignal<string | undefined>(undefined);
   const [hostError, setHostError] = createSignal<string | null>(null);
+
+  // Direct fetch used by the hand-rolled v2 calls below; it carries the same
+  // Basic auth the SDK client uses.
+  const authedFetch = (
+    input: RequestInfo | URL,
+    init?: RequestInit,
+  ): Promise<Response> => authorizedFetch(serverPassword(), proxyFetch)(input, init);
 
   logger.info("[createOpenCode] hook initialized", { hasVscodeApi, isReady: isReady() });
 
@@ -67,11 +100,12 @@ function createOpenCode() {
     if (globalConfig?.serverUrl) {
       const opencodeClient = createOpencodeClient({
         baseUrl: globalConfig.serverUrl,
-        fetch: proxyFetch,
+        fetch: authorizedFetch(globalConfig.serverPassword, proxyFetch),
         directory: globalConfig.workspaceRoot,
       });
       setClient(opencodeClient);
       setServerUrl(globalConfig.serverUrl);
+      setServerPassword(globalConfig.serverPassword);
       setIsReady(true);
       if (globalConfig.workspaceRoot) {
         setWorkspaceRoot(globalConfig.workspaceRoot);
@@ -114,11 +148,12 @@ function createOpenCode() {
 
         const opencodeClient = createOpencodeClient({
           baseUrl: url,
-          fetch: proxyFetch,
+          fetch: authorizedFetch(data.serverPassword, proxyFetch),
           directory: wsRoot,
         });
         setClient(opencodeClient);
         setServerUrl(url);
+        setServerPassword(data.serverPassword);
         setIsReady(true);
         logger.info("[OpenCode] setIsReady(true) called", { url, hasClient: !!opencodeClient });
 
@@ -221,7 +256,7 @@ function createOpenCode() {
       filesCount: files.length,
       agentsCount: agents.length,
     });
-    const res = await proxyFetch(url, {
+    const res = await authedFetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
@@ -293,7 +328,8 @@ function createOpenCode() {
       (err) => {
         console.error("[SSE] EventSource error:", err);
       },
-      onStatus
+      onStatus,
+      authHeaders(serverPassword()).Authorization
     );
   }
 
@@ -313,7 +349,7 @@ function createOpenCode() {
     if (!baseUrl) throw new Error("Not connected");
     const url = `${baseUrl}/session/${sessionId}/permission/${encodeURIComponent(permissionId)}/reply`;
     logger.info("[respondToPermission] POST", { url, sessionId, permissionId, response });
-    const res = await proxyFetch(url, {
+    const res = await authedFetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ decision: response }),
@@ -355,7 +391,7 @@ function createOpenCode() {
     // expects { answer: { [fieldKey]: value } }; QuestionPrompt sends one
     // entry per question, so map positionally onto the form's field keys by
     // fetching the form first.
-    const formRes = await proxyFetch(
+    const formRes = await authedFetch(
       `${baseUrl}/session/${sessionID}/form/${encodeURIComponent(requestID)}`,
       { method: "GET" }
     );
@@ -376,7 +412,7 @@ function createOpenCode() {
     });
 
     logger.info("[respondToQuestion] POST", { url, requestID, sessionID, fieldKeys });
-    const res = await proxyFetch(url, {
+    const res = await authedFetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ answer }),
@@ -398,7 +434,7 @@ function createOpenCode() {
     if (!baseUrl) throw new Error("Not connected");
     const url = `${baseUrl}/session/${sessionID}/form/${encodeURIComponent(requestID)}`;
     logger.info("[rejectQuestion] DELETE", { url, requestID, sessionID });
-    const res = await proxyFetch(url, { method: "DELETE" });
+    const res = await authedFetch(url, { method: "DELETE" });
     const text = await res.text();
     logger.info("[rejectQuestion] response", { status: res.status, bodyLen: text.length });
     if (!res.ok) {
@@ -418,7 +454,7 @@ function createOpenCode() {
     if (!baseUrl) throw new Error("Not connected");
     const url = `${baseUrl}/session/${sessionId}/revert/stage`;
     logger.info("[revertToMessage] POST", { url, sessionId, messageId });
-    const res = await proxyFetch(url, {
+    const res = await authedFetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ messageID: messageId }),
@@ -439,7 +475,7 @@ function createOpenCode() {
     if (!baseUrl) throw new Error("Not connected");
     const url = `${baseUrl}/session/${sessionId}/interrupt`;
     logger.info("[abortSession] POST", { url, sessionId });
-    const res = await proxyFetch(url, { method: "POST" });
+    const res = await authedFetch(url, { method: "POST" });
     const text = await res.text();
     logger.info("[abortSession] response", { status: res.status, bodyLen: text.length });
     if (!res.ok) {
@@ -462,9 +498,34 @@ function createOpenCode() {
       return client()?.session.list(dir ? { directory: dir } : undefined);
     },
     getSession: (id: string) => client()?.session.get({ sessionID: id }),
-    createSession: () => {
+    createSession: async () => {
       const dir = workspaceRoot();
-      return client()?.session.create(dir ? { directory: dir } : undefined);
+      // The v2 server rejects a bodyless POST /session with 400 "Expected
+      // object", so post an explicit JSON object body and unwrap the
+      // `{ data, cursor }` envelope the SDK would otherwise provide.
+      const res = await authedFetch(
+        `${serverUrl() ?? ""}/session${dir ? `?directory=${encodeURIComponent(dir)}` : ""}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        },
+      );
+      const text = await res.text();
+      let parsed: unknown = null;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = text;
+      }
+      if (!res.ok) {
+        return {
+          data: undefined,
+          error: { message: `HTTP ${res.status}: ${text.slice(0, 200)}` },
+          response: res,
+        };
+      }
+      return { data: parsed, error: undefined, response: res };
     },
     getAgents: () => client()?.app.agents(),
     getMessages: (id: string) => client()?.session.messages({ sessionID: id }),

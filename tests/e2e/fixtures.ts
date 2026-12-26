@@ -6,6 +6,7 @@ import * as path from "path";
 interface OpenCodeConfig {
   serverUrl: string;
   workspaceRoot?: string;
+  serverPassword?: string;
   opencodeConfig?: Record<string, unknown>;
 }
 
@@ -274,6 +275,9 @@ export const test = base.extend<OpenCodeFixtures, OpenCodeWorkerFixtures>({
         // carry the prefix (the extension host's init message does too).
         serverUrl: `${opencodeServer.url}/api`,
         workspaceRoot,
+        // The fixture server pins this password, and the webview's direct
+        // fetches must authenticate with it or every call returns 401.
+        serverPassword: "localdev",
       };
 
       const finalConfig = { ...defaultConfig, ...config };
