@@ -1909,6 +1909,21 @@ body.vscode-high-contrast {
   border-color: color-mix(in srgb, var(--vscode-button-background, #0e639c) 45%, transparent);
 }
 
+/* Non-image generated files (PDF, ZIP, text, …) render as a file chip with a
+   type badge instead of a thumbnail. */
+.message-image__file {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 72px;
+  height: 56px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--vscode-button-foreground, #fff);
+  background: color-mix(in srgb, var(--vscode-button-background, #0e639c) 55%, transparent);
+}
+
 /* Child-session banner: shown when the current session is a child/worker so
    the user sees what it is working on and can jump to the parent. */
 .child-session-banner {

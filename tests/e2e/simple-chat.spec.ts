@@ -212,6 +212,7 @@ test.describe("SimpleChat tab", () => {
     const toolNames = completions[0].tools.map((t: any) => t.function.name).sort();
     expect(toolNames).toEqual([
       "edit_file",
+      "generate_file",
       "generate_image",
       "list_dir",
       "read_file",
@@ -611,5 +612,96 @@ test.describe("SimpleChat image output", () => {
       timeout: 15000,
     });
     await expect(assistantCard).toContainText("Done drawing.");
+  });
+
+  test("generate_file tool builds a real PDF locally and renders a file chip", async ({
+    openSimpleChat,
+    fakeServers,
+    workspaceRoot,
+  }) => {
+    const messageId = "msg_gen_pdf";
+    const page = await openSimpleChat({
+      scriptsByMessageId: {
+        [messageId]: [
+          toolCallCompletion({
+            id: "call_pdf_1",
+            name: "generate_file",
+            args: { path: "reports/summary.pdf", text: "Quarterly summary\nAll green." },
+          }),
+        ],
+      },
+      completionChunks: textCompletion("PDF ready."),
+    });
+
+    await send(page, "make me a PDF summary", messageId);
+
+    // generate_file asks for permission like the other write tools.
+    const card = page.locator(".tool-call").first();
+    await expect(card).toContainText("generate reports/summary.pdf", { timeout: 15000 });
+    await card.getByRole("button", { name: "Allow once" }).click();
+
+    // A real PDF landed in the workspace — header and EOF marker prove it.
+    const pdfPath = path.join(workspaceRoot, "reports", "summary.pdf");
+    await expect.poll(() => fs.existsSync(pdfPath), { timeout: 20000 }).toBe(true);
+    const pdf = await fs.promises.readFile(pdfPath, "utf8");
+    expect(pdf.startsWith("%PDF-1.4")).toBe(true);
+    expect(pdf.trimEnd().endsWith("%%EOF")).toBe(true);
+    expect(pdf).toContain("(Quarterly summary) Tj");
+
+    // The follow-up completion saw the tool result naming the PDF.
+    const completions = await waitForCompletions(fakeServers, messageId, 2);
+    const toolMessage = completions[1].messages.find((m: any) => m.role === "tool");
+    expect(toolMessage.content).toContain("Generated reports/summary.pdf (pdf");
+
+    // The file renders as a non-image chip (no <img>) on the assistant message.
+    const assistantCard = page.locator('[role="article"][aria-label="assistant message"]');
+    const chip = assistantCard.locator(".message-image--generated").first();
+    await expect(chip).toBeVisible({ timeout: 15000 });
+    await expect(chip.locator(".message-image__file")).toHaveText("PDF");
+    await expect(chip.locator("img")).toHaveCount(0);
+    await expect(chip.locator(".message-image__caption")).toContainText("reports/summary.pdf");
+  });
+
+  test("generate_file tool builds a real ZIP locally", async ({
+    openSimpleChat,
+    workspaceRoot,
+  }) => {
+    const messageId = "msg_gen_zip";
+    const page = await openSimpleChat({
+      scriptsByMessageId: {
+        [messageId]: [
+          toolCallCompletion({
+            id: "call_zip_1",
+            name: "generate_file",
+            args: {
+              path: "bundle.zip",
+              type: "zip",
+              files: [
+                { name: "hello.txt", content: "world" },
+                { name: "dir/notes.md", content: "# notes" },
+              ],
+            },
+          }),
+        ],
+      },
+      completionChunks: textCompletion("ZIP ready."),
+    });
+
+    await send(page, "zip these files", messageId);
+
+    const card = page.locator(".tool-call").first();
+    await expect(card).toContainText("generate bundle.zip", { timeout: 15000 });
+    await card.getByRole("button", { name: "Allow once" }).click();
+
+    const zipPath = path.join(workspaceRoot, "bundle.zip");
+    await expect.poll(() => fs.existsSync(zipPath), { timeout: 20000 }).toBe(true);
+    const zip = await fs.promises.readFile(zipPath);
+    // Local file header magic bytes: a real ZIP, not a renamed text file.
+    expect(zip.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04]))).toBe(true);
+
+    const chip = page
+      .locator('[role="article"][aria-label="assistant message"] .message-image--generated')
+      .first();
+    await expect(chip.locator(".message-image__file")).toHaveText("ZIP", { timeout: 15000 });
   });
 });

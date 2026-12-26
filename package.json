@@ -177,6 +177,7 @@
     "test:e2e": "playwright test",
     "test:e2e:ui": "playwright test --ui",
     "debug:extension": "tsx scripts/debug-extension.ts",
+    "verify:local-generation": "tsx scripts/verify-local-generation.ts",
     "demo:standalone": "./scripts/demo-standalone.sh",
     "package": "vsce package",
     "publish": "vsce publish --skip-duplicate --no-dependencies && source .env && ovsx publish -p \"$OPEN_VSX_KEY\" --no-dependencies",

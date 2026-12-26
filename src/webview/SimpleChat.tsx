@@ -982,12 +982,25 @@ function App() {
                                     title={`${image.name}${image.size ? ` — ${(image.size / 1024).toFixed(0)} KB` : ""}`}
                                     onClick={() => openFile(image.name)}
                                   >
-                                    <img
-                                      class="message-image__thumb"
-                                      src={image.dataUrl}
-                                      alt={image.name}
-                                      loading="lazy"
-                                    />
+                                    <Show
+                                      when={image.mime.startsWith("image/")}
+                                      fallback={
+                                        <span class="message-image__file" aria-hidden="true">
+                                          {image.mime === "application/pdf"
+                                            ? "PDF"
+                                            : image.mime === "application/zip"
+                                              ? "ZIP"
+                                              : "FILE"}
+                                        </span>
+                                      }
+                                    >
+                                      <img
+                                        class="message-image__thumb"
+                                        src={image.dataUrl}
+                                        alt={image.name}
+                                        loading="lazy"
+                                      />
+                                    </Show>
                                     <span class="message-image__caption">{image.name}</span>
                                   </button>
                                 )}

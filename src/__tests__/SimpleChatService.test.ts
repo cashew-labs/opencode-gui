@@ -14,6 +14,11 @@ import {
   chatImageFromDataUrl,
   decodeBase64Bytes,
   encodeBase64Bytes,
+  resolveFileKind,
+  mimeForExtension,
+  encodeUtf8Bytes,
+  buildPdfBytes,
+  buildZipBytes,
   DEFAULT_PERMISSIONS,
   type PermissionRule,
 } from "../SimpleChatService";
@@ -245,6 +250,85 @@ describe("resolvePermissionEffect", () => {
     expect(resolvePermissionEffect(DEFAULT_PERMISSIONS, "write_file", "a.ts")).toBe("ask");
     expect(resolvePermissionEffect(DEFAULT_PERMISSIONS, "edit_file", "a.ts")).toBe("ask");
     expect(resolvePermissionEffect(DEFAULT_PERMISSIONS, "shell", "ls")).toBe("ask");
+    expect(resolvePermissionEffect(DEFAULT_PERMISSIONS, "generate_image", "a.png")).toBe("ask");
+    expect(resolvePermissionEffect(DEFAULT_PERMISSIONS, "generate_file", "a.pdf")).toBe("ask");
+  });
+});
+
+describe("generate_file local builders", () => {
+  it("resolves the file kind from type or path extension", () => {
+    expect(resolveFileKind("pdf", "out.bin")).toBe("pdf");
+    expect(resolveFileKind("", "reports/summary.pdf")).toBe("pdf");
+    expect(resolveFileKind("zip", "archive.bin")).toBe("zip");
+    expect(resolveFileKind("", "bundle.zip")).toBe("zip");
+    expect(resolveFileKind("", "notes.txt")).toBe("text");
+    expect(resolveFileKind("TEXT", "notes.txt")).toBe("text");
+  });
+
+  it("maps extensions to MIME types", () => {
+    expect(mimeForExtension("a.pdf")).toBe("application/pdf");
+    expect(mimeForExtension("a.zip")).toBe("application/zip");
+    expect(mimeForExtension("a.json")).toBe("application/json");
+    expect(mimeForExtension("a.csv")).toBe("text/csv");
+    expect(mimeForExtension("a.txt")).toBe("text/plain");
+  });
+
+  it("encodes UTF-8 bytes including multi-byte characters", () => {
+    const bytes = encodeUtf8Bytes("héllo→");
+    // h=68 é=0xc3 0xa9 l=6c l=6c o=6f →=0xe2 0x86 0x92
+    expect(Array.from(bytes)).toEqual([104, 0xc3, 0xa9, 108, 108, 111, 0xe2, 0x86, 0x92]);
+  });
+
+  it("builds a real PDF document with header, text, and EOF marker", () => {
+    const bytes = buildPdfBytes("Hello report\n\nsecond page line");
+    const text = Buffer.from(bytes).toString("latin1");
+    expect(text.startsWith("%PDF-1.4")).toBe(true);
+    expect(text.trimEnd().endsWith("%%EOF")).toBe(true);
+    expect(text).toContain("(Hello report) Tj");
+    expect(text).toContain("(second page line) Tj");
+    // Two pages: blank line separates them.
+    expect(text).toContain("/Type /Page ");
+    expect(text.match(/\/Type \/Page /g)?.length).toBe(2);
+    // The xref table is present and points at real objects.
+    expect(text).toContain("xref");
+    expect(text).toContain("/Root 1 0 R");
+  });
+
+  it("escapes PDF literal-string delimiters", () => {
+    const bytes = buildPdfBytes("a (b) \\ c");
+    const text = Buffer.from(bytes).toString("latin1");
+    expect(text).toContain("(a \\(b\\) \\\\ c) Tj");
+  });
+
+  it("builds a real stored ZIP archive readable by local unzip", async () => {
+    const bytes = buildZipBytes([
+      { name: "hello.txt", content: "world" },
+      { name: "dir/notes.md", content: "# notes" },
+    ]);
+    // ZIP local file header and end-of-central-directory magic bytes.
+    expect(Array.from(bytes.subarray(0, 4))).toEqual([0x50, 0x4b, 0x03, 0x04]);
+    const tail = Buffer.from(bytes).toString("latin1");
+    const eocd = tail.lastIndexOf("PK\x05\x06");
+    expect(eocd).toBeGreaterThan(0);
+
+    // Round-trip through the real `unzip` binary when available.
+    const os = await import("node:os");
+    const fsx = await import("node:fs/promises");
+    const pathx = await import("node:path");
+    const { execFile } = await import("node:child_process");
+    const dir = await fsx.mkdtemp(pathx.join(os.tmpdir(), "zip-test-"));
+    try {
+      const zipPath = pathx.join(dir, "bundle.zip");
+      await fsx.writeFile(zipPath, bytes);
+      const out = await new Promise<string>((resolve, reject) => {
+        execFile("unzip", ["-p", zipPath, "hello.txt"], (error, stdout) =>
+          error ? reject(error) : resolve(stdout),
+        );
+      });
+      expect(out).toBe("world");
+    } finally {
+      await fsx.rm(dir, { recursive: true, force: true });
+    }
   });
 });
 

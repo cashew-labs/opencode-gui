@@ -68,7 +68,11 @@ export interface ChatMessage {
   /** Streaming reasoning text (rendered in a collapsible block). */
   reasoning?: string;
   images?: ChatImage[];
-  /** Images the assistant produced (the generate_image tool), newest last. */
+  /**
+   * Files the assistant produced (generate_image / generate_file tools and
+   * image-output completions), newest last. Images render as thumbnails;
+   * other types (PDF, ZIP, text, …) render as file chips.
+   */
   generatedImages?: ChatImage[];
   toolCalls?: ToolCallRecord[];
   /** Set when the assistant message failed. */
@@ -305,6 +309,7 @@ export const AGENT_TOOLS = [
   "search",
   "shell",
   "generate_image",
+  "generate_file",
 ] as const;
 
 /** Tools offered in plan mode (read-only plus the plan recorder). */
@@ -322,12 +327,21 @@ export const DEFAULT_PERMISSIONS: PermissionRule[] = [
   // generate_image writes a PNG into the workspace and renders it inline, so
   // it follows the write tools and asks before running.
   { tool: "generate_image", pattern: "*", effect: "ask" },
+  // generate_file writes arbitrary file types (PDF, ZIP, text, …) locally.
+  { tool: "generate_file", pattern: "*", effect: "ask" },
 ];
 
 const SYSTEM_PROMPT_AGENT = `You are a coding assistant working inside the user's workspace.
 Use the provided tools to read, search, and edit files. Prefer small, targeted
 edits. When a task is done, say so briefly. Do not invent file contents — read
-them first.`;
+them first.
+File output is served entirely by this local machine: the served model is the
+local Splash model and there are no external image providers or API
+credentials. Never claim a credential, bearer token, or API key is missing,
+and never suggest or switch to an external photo/image model (such as muse
+or gpt-image) — produce files locally with the generate_image tool (SVG
+rasterized to a real PNG) or the generate_file tool (PDF, ZIP, text, and
+other file types built locally).`;
 
 const SYSTEM_PROMPT_PLAN = `You are a planning assistant. Do not edit files.
 Inspect the workspace with read-only tools, then call the plan tool to record
@@ -571,6 +585,242 @@ function stringArray(value: unknown): string[] | undefined {
   if (!Array.isArray(value)) return undefined;
   const out = value.filter((entry): entry is string => typeof entry === "string");
   return out.length > 0 ? out : undefined;
+}
+
+/** File kinds the generate_file tool can build locally. */
+export type GeneratedFileKind = "pdf" | "zip" | "text";
+
+/**
+ * Resolve the generate_file kind: an explicit `type` argument wins, otherwise
+ * the path extension decides (.pdf -> pdf, .zip -> zip, everything else is
+ * text).
+ */
+export function resolveFileKind(type: string, path: string): GeneratedFileKind {
+  const normalized = type.trim().toLowerCase();
+  if (normalized === "pdf" || normalized === "zip" || normalized === "text") return normalized;
+  const lower = path.toLowerCase();
+  if (lower.endsWith(".pdf")) return "pdf";
+  if (lower.endsWith(".zip")) return "zip";
+  return "text";
+}
+
+/** MIME type for a workspace file path, used for generated-file data URLs. */
+export function mimeForExtension(path: string): string {
+  const lower = path.toLowerCase();
+  if (lower.endsWith(".pdf")) return "application/pdf";
+  if (lower.endsWith(".zip")) return "application/zip";
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  if (lower.endsWith(".gif")) return "image/gif";
+  if (lower.endsWith(".svg")) return "image/svg+xml";
+  if (lower.endsWith(".json")) return "application/json";
+  if (lower.endsWith(".html") || lower.endsWith(".htm")) return "text/html";
+  if (lower.endsWith(".csv")) return "text/csv";
+  return "text/plain";
+}
+
+/** UTF-8 encode without reaching for Node's TextEncoder/Buffer. */
+export function encodeUtf8Bytes(text: string): Uint8Array {
+  const out: number[] = [];
+  for (let i = 0; i < text.length; i++) {
+    let code = text.charCodeAt(i);
+    if (code < 0x80) {
+      out.push(code);
+    } else if (code < 0x800) {
+      out.push(0xc0 | (code >> 6), 0x80 | (code & 0x3f));
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        code = 0x10000 + ((code - 0xd800) << 10) + (next - 0xdc00);
+        i++;
+        out.push(0xf0 | (code >> 18), 0x80 | ((code >> 12) & 0x3f), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+      } else {
+        out.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+      }
+    } else {
+      out.push(0xe0 | (code >> 12), 0x80 | ((code >> 6) & 0x3f), 0x80 | (code & 0x3f));
+    }
+  }
+  return new Uint8Array(out);
+}
+
+/** Escape a string for a PDF literal string object. */
+function pdfEscape(text: string): string {
+  return text.replace(/\\/g, "\\\\").replace(/\(/g, "\\(").replace(/\)/g, "\\)");
+}
+
+/** Wrap PDF text into lines that fit the page width at 11pt Helvetica. */
+function pdfWrap(text: string, maxChars = 88): string[] {
+  const lines: string[] = [];
+  for (const paragraph of text.split("\n")) {
+    if (!paragraph.trim()) {
+      lines.push("");
+      continue;
+    }
+    let current = "";
+    for (const word of paragraph.split(" ")) {
+      if (current && current.length + 1 + word.length > maxChars) {
+        lines.push(current);
+        current = word;
+      } else {
+        current = current ? `${current} ${word}` : word;
+      }
+    }
+    lines.push(current);
+  }
+  return lines;
+}
+
+/**
+ * Build a real single-font PDF document from text. Blank lines separate
+ * pages; the first non-empty line becomes a larger title. No external
+ * library or provider is involved — the bytes are assembled here.
+ */
+export function buildPdfBytes(text: string): Uint8Array {
+  const allLines = pdfWrap(text);
+  const pages: string[][] = [[]];
+  for (const line of allLines) {
+    if (line === "") {
+      if (pages[pages.length - 1].length > 0 || pages.length === 1) pages.push([]);
+      continue;
+    }
+    pages[pages.length - 1].push(line);
+  }
+  const pageList = pages.filter((page, index) => page.length > 0 || (pages.length === 1 && index === 0));
+  const objects: string[] = [];
+  // Object 1: catalog. Object 2: pages tree. Object 3: font. Then per page:
+  // page object + content stream.
+  const pageObjectIds: number[] = [];
+  for (let i = 0; i < pageList.length; i++) pageObjectIds.push(5 + i * 2);
+  const kids = pageObjectIds.map((id) => `${id} 0 R`).join(" ");
+  objects.push("<< /Type /Catalog /Pages 2 0 R >>");
+  objects.push(`<< /Type /Pages /Kids [${kids}] /Count ${pageList.length} >>`);
+  objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>");
+  for (let i = 0; i < pageList.length; i++) {
+    const lines = pageList[i];
+    const stream: string[] = ["BT", "/F1 11 Tf", "14 TL", "50 742 Td"];
+    let first = true;
+    for (const line of lines) {
+      if (first) {
+        // The first line of a page renders as a larger title.
+        stream.push("/F1 16 Tf", `(${pdfEscape(line)}) Tj`, "/F1 11 Tf");
+        first = false;
+      } else {
+        stream.push(`(${pdfEscape(line)}) Tj`, "T*");
+      }
+    }
+    stream.push("ET");
+    const content = stream.join("\n");
+    objects.push(
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents ${6 + i * 2} 0 R >>`,
+    );
+    objects.push(`<< /Length ${content.length} >>\nstream\n${content}\nendstream`);
+  }
+
+  let pdf = "%PDF-1.4\n";
+  const offsets: number[] = [];
+  objects.forEach((body, index) => {
+    offsets.push(pdf.length);
+    pdf += `${index + 1} 0 obj\n${body}\nendobj\n`;
+  });
+  const xrefOffset = pdf.length;
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (const offset of offsets) pdf += `${String(offset).padStart(10, "0")} 00000 n \n`;
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+  return encodeUtf8Bytes(pdf);
+}
+
+/** CRC-32 table for ZIP entry checksums. */
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(bytes: Uint8Array): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) crc = CRC_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+/**
+ * Build a real stored (uncompressed) ZIP archive from text entries. Stored
+ * entries keep the implementation dependency-free while staying a valid ZIP
+ * any local tool (Finder, `unzip`, `ditto`) can open.
+ */
+export function buildZipBytes(files: Array<{ name: string; content: string }>): Uint8Array {
+  const chunks: Uint8Array[] = [];
+  const central: Array<{ bytes: Uint8Array; offset: number }> = [];
+  let offset = 0;
+  const push = (bytes: Uint8Array) => {
+    chunks.push(bytes);
+    offset += bytes.length;
+  };
+  const u16 = (value: number) => new Uint8Array([value & 0xff, (value >>> 8) & 0xff]);
+  const u32 = (value: number) =>
+    new Uint8Array([value & 0xff, (value >>> 8) & 0xff, (value >>> 16) & 0xff, (value >>> 24) & 0xff]);
+
+  for (const file of files) {
+    const nameBytes = encodeUtf8Bytes(file.name);
+    const dataBytes = encodeUtf8Bytes(file.content);
+    const crc = crc32(dataBytes);
+    const local = new Uint8Array(30 + nameBytes.length);
+    local.set([0x50, 0x4b, 0x03, 0x04], 0); // local file header
+    local.set(u16(20), 4); // version needed
+    local.set(u16(0), 6); // flags
+    local.set(u16(0), 8); // method: stored
+    local.set(u16(0), 10); // mod time
+    local.set(u16(0), 12); // mod date
+    local.set(u32(crc), 14);
+    local.set(u32(dataBytes.length), 18); // compressed size
+    local.set(u32(dataBytes.length), 22); // uncompressed size
+    local.set(u16(nameBytes.length), 26);
+    local.set(u16(0), 28); // extra length
+    local.set(nameBytes, 30);
+    const localOffset = offset;
+    push(local);
+    push(dataBytes);
+
+    const centralEntry = new Uint8Array(46 + nameBytes.length);
+    centralEntry.set([0x50, 0x4b, 0x01, 0x02], 0); // central directory header
+    centralEntry.set(u16(20), 4); // version made by
+    centralEntry.set(u16(20), 6); // version needed
+    centralEntry.set(u16(0), 8); // flags
+    centralEntry.set(u16(0), 10); // method: stored
+    centralEntry.set(u16(0), 12);
+    centralEntry.set(u16(0), 14);
+    centralEntry.set(u32(crc), 16);
+    centralEntry.set(u32(dataBytes.length), 20);
+    centralEntry.set(u32(dataBytes.length), 24);
+    centralEntry.set(u16(nameBytes.length), 28);
+    centralEntry.set(u32(0), 42); // local header offset
+    centralEntry.set(nameBytes, 46);
+    central.push({ bytes: centralEntry, offset: localOffset });
+  }
+
+  const centralStart = offset;
+  for (const entry of central) push(entry.bytes);
+  const centralSize = offset - centralStart;
+
+  const end = new Uint8Array(22);
+  end.set([0x50, 0x4b, 0x05, 0x06], 0); // end of central directory
+  end.set(u16(files.length), 8);
+  end.set(u16(files.length), 10);
+  end.set(u32(centralSize), 12);
+  end.set(u32(centralStart), 16);
+  push(end);
+
+  const total = new Uint8Array(offset);
+  let position = 0;
+  for (const chunk of chunks) {
+    total.set(chunk, position);
+    position += chunk.length;
+  }
+  return total;
 }
 
 function attachmentContent(attachment: ChatImage): Record<string, unknown> {
@@ -1687,8 +1937,11 @@ export class SimpleChatService {
           name: "generate_image",
           description:
             "Render an actual PNG image in the workspace and show it inline in the chat. " +
-            "The local model cannot emit pixels, so describe the picture as SVG markup: " +
-            "the tool rasterizes it with the local `sips`/`qlmanage` stack and stores the PNG. " +
+            "Everything runs locally — there is no external image provider and no API " +
+            "credential is ever needed, so never report a missing credential or fall back " +
+            "to an external photo model. The local model cannot emit pixels, so describe " +
+            "the picture as SVG markup: the tool rasterizes it with the local " +
+            "`sips`/`qlmanage` stack and stores the PNG. " +
             "Use it whenever the user asks to draw, sketch, render, or produce an image.",
           parameters: {
             type: "object",
@@ -1705,6 +1958,53 @@ export class SimpleChatService {
               height: { type: "number", description: "PNG height in pixels; defaults to 512" },
             },
             required: ["path", "svg"],
+          },
+        },
+      },
+      {
+        type: "function",
+        function: {
+          name: "generate_file",
+          description:
+            "Produce an arbitrary file in the workspace and attach it to the chat, built " +
+            "entirely by local tools — no external provider or credential is involved. " +
+            "Supports: pdf (a real PDF built from text lines), zip (a real ZIP archive of " +
+            "the given files), and any text-based file (txt, md, csv, json, html, …). " +
+            "For images use generate_image instead. Use this whenever the user asks for a " +
+            "PDF, ZIP, archive, report, data file, or other non-image file output.",
+          parameters: {
+            type: "object",
+            properties: {
+              path: {
+                type: "string",
+                description: "Workspace-relative output path, e.g. reports/summary.pdf",
+              },
+              type: {
+                type: "string",
+                enum: ["pdf", "zip", "text"],
+                description:
+                  "File kind. Omit to infer from the path extension (.pdf, .zip, anything else = text).",
+              },
+              text: {
+                type: "string",
+                description:
+                  "For type=text: the full file contents. For type=pdf: the document text; " +
+                  "blank lines separate pages and the first non-empty line becomes the title.",
+              },
+              files: {
+                type: "array",
+                description: "For type=zip: the entries to archive.",
+                items: {
+                  type: "object",
+                  properties: {
+                    name: { type: "string", description: "Entry path inside the archive" },
+                    content: { type: "string", description: "Entry contents (text)" },
+                  },
+                  required: ["name", "content"],
+                },
+              },
+            },
+            required: ["path"],
           },
         },
       },
@@ -2129,6 +2429,8 @@ export class SimpleChatService {
         return "update plan";
       case "generate_image":
         return `draw ${str("path")}`;
+      case "generate_file":
+        return `generate ${str("path")}`;
       default:
         return name;
     }
@@ -2142,6 +2444,7 @@ export class SimpleChatService {
     if (tool === "list_dir") return String(args.path ?? ".");
     if (tool === "plan") return "*";
     if (tool === "generate_image") return String(args.path ?? "");
+    if (tool === "generate_file") return String(args.path ?? "");
     return String(args.path ?? "");
   }
 
@@ -2439,6 +2742,8 @@ export class SimpleChatService {
       }
       case "generate_image":
         return this.executeGenerateImage(toolCall, workspaceRoot);
+      case "generate_file":
+        return this.executeGenerateFile(toolCall, workspaceRoot);
       case "mcp_call": {
         const server = String(args.server ?? "");
         const tool = String(args.tool ?? "");
@@ -2534,6 +2839,102 @@ export class SimpleChatService {
     ).catch(() => undefined);
 
     return `Drew ${displayPath(this.paths, workspaceRoot, target)} (${pngBytes.length} bytes, ${width}x${height})`;
+  }
+
+  /**
+   * Produce an arbitrary file (PDF, ZIP, or text) locally and attach it to
+   * the assistant message. Everything is built by local tools — no external
+   * provider or credential is involved — so requests for PDFs, archives, and
+   * other file output never depend on an outside image/photo model.
+   */
+  private async executeGenerateFile(
+    toolCall: ToolCallRecord,
+    workspaceRoot: string,
+  ): Promise<string> {
+    const args = toolCall.args;
+    const target =
+      (typeof args._resolved === "string" ? args._resolved : undefined) ??
+      resolveWorkspacePath(this.paths, workspaceRoot, String(args.path ?? ""));
+    if (!target) throw new Error(`Path outside workspace: ${String(args.path)}`);
+    const kind = resolveFileKind(String(args.type ?? ""), target);
+    const text = typeof args.text === "string" ? args.text : "";
+    const files = Array.isArray(args.files)
+      ? (args.files as Array<Record<string, unknown>>).map((entry) => ({
+          name: String(entry.name ?? ""),
+          content: typeof entry.content === "string" ? entry.content : "",
+        }))
+      : [];
+
+    let bytes: Uint8Array;
+    let mime: string;
+    if (kind === "pdf") {
+      bytes = buildPdfBytes(text);
+      mime = "application/pdf";
+    } else if (kind === "zip") {
+      if (files.length === 0) throw new Error("generate_file zip requires a non-empty files array");
+      bytes = buildZipBytes(files);
+      mime = "application/zip";
+    } else {
+      bytes = encodeUtf8Bytes(text);
+      mime = mimeForExtension(target);
+    }
+    await this.fs.writeBytes(target, bytes);
+
+    const rel = displayPath(this.paths, workspaceRoot, target);
+    const dataUrl = `data:${mime};base64,${encodeBase64Bytes(bytes)}`;
+    const image: ChatImage = {
+      id: `${toolCall.id}_file`,
+      name: rel,
+      mime,
+      dataUrl,
+      size: bytes.length,
+    };
+    const conversation = this.conversations.find(
+      (c) => c.messages.some((m) => m.toolCalls?.some((tc) => tc.id === toolCall.id)),
+    );
+    this.attachGeneratedFile(toolCall, conversation, image);
+
+    // Mirror into the QuestionGate image store so other windows can resolve
+    // the same bytes (best effort; the daemon may be down).
+    void this.gateRequest(
+      "POST",
+      "/images",
+      {
+        id: image.id,
+        name: image.name,
+        mime: image.mime,
+        url: dataUrl,
+        size: image.size,
+        origin: "incoming",
+        messageId: toolCall.id,
+      },
+      5000,
+      this.gateUrl,
+    ).catch(() => undefined);
+
+    return `Generated ${rel} (${kind}, ${bytes.length} bytes)`;
+  }
+
+  /**
+   * Attach a generated file to the assistant message carrying the tool call
+   * so the webview renders it inline.
+   */
+  private attachGeneratedFile(
+    toolCall: ToolCallRecord,
+    conversation: ChatConversation | undefined,
+    image: ChatImage,
+  ) {
+    if (!conversation) return;
+    for (const message of conversation.messages) {
+      if (!message.toolCalls?.some((tc) => tc.id === toolCall.id)) continue;
+      message.generatedImages = [...(message.generatedImages ?? []), image];
+      this.deps.post({
+        type: "sc-message",
+        conversationId: conversation.id,
+        message: { ...message, generatedImages: [...message.generatedImages] },
+      });
+      break;
+    }
   }
 
   /**
