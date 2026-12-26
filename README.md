@@ -4,6 +4,10 @@
 
 A VSCode sidebar extension for OpenCode - the AI coding agent. Simple chat interface to interact with OpenCode directly from your sidebar.
 
+## Release 0.4.4
+
+Install `opencode-vscode-0.4.4.vsix` from the Extensions view (`...` menu → `Install from VSIX...`) in VS Code or VS Code Insiders. Restart the editor after installation. The package contains the built extension and webview; no build step is required.
+
 ## OpenCode-Light
 
 Select OpenCode-lite in the Activity Bar, or run `OpenCode-Lite: Open viewer window` from the Command Palette. In the development host, build the extension and reload the window first.
