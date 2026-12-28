@@ -6,6 +6,7 @@ import { OpenCodeService } from "./OpenCodeService";
 import { OpenCodeViewProvider } from "./OpenCodeViewProvider";
 import { SimpleChatViewProvider } from "./SimpleChatViewProvider";
 import { QuestionViewProvider } from "./QuestionViewProvider";
+import { QuestionGateHealthStatus } from "./questionGateHealth";
 import { readCopilotRequests } from "./copilot-bridge";
 import type { HostMessage } from "./shared/messages";
 import { registerPlugin, deregisterPlugin } from "./plugin-install";
@@ -50,6 +51,7 @@ export async function activate(context: vscode.ExtensionContext) {
     workspaceFolder: vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
     extensionPath: context.extensionPath,
   });
+  context.subscriptions.push(new QuestionGateHealthStatus(logger));
 
   // Create OpenCode service
   const openCodeService = new OpenCodeService();

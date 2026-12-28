@@ -189,6 +189,14 @@ QuestionGate (global daemon :8004 + per-window extension)
 Splash router (:8000) → Splash engine (:8001, local Qwen4 35B)
 ```
 
+The VS Code status bar shows the QuestionGate connection and daemon health
+separately. The macOS menu-bar controller in `scripts/splash_menu_bar.py` shows
+model (`M`), QuestionGate (`Q`), and socket (`S`) health. Its socket count
+deduplicates TCP connections involving ports 4196 and 8000–8004, excluding
+listeners and closed sockets. Counts above 50 warn, above 100 are very high,
+and above 500 blink to request investigation. An unavailable count appears as
+`?`, not zero. The menu-bar controller requires `rumps` and `lsof`.
+
 - **Three vertical tabs** in the activity bar container: **OpenCode** (chat/session
   view for the current workspace namespace), **QuestionGate** (questions,
   permissions, Splash connection tracker, event cache), **Todoer** (task
