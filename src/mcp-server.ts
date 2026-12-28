@@ -17,10 +17,13 @@ server.registerTool(
       try {
         signal.throwIfAborted();
         request = await createRequest(input);
+        console.error(`[opencode_ask] created request ${request.id} for ${request.workspace}`);
         const response = await waitForResponse(request.workspace, request.id, signal);
+        console.error(`[opencode_ask] request ${request.id} resolved: ${response.decision}`);
         validateResponse(response, request.question);
         return { content: [{ type: "text" as const, text: JSON.stringify(response) }] };
       } catch (error) {
+        console.error(`[opencode_ask] error: ${error instanceof Error ? error.message : String(error)}`);
         return {
           isError: true,
           content: [{ type: "text" as const, text: error instanceof Error ? error.message : String(error) }]

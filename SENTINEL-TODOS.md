@@ -14,31 +14,28 @@ _Ownership note: every item below is implemented by the oc-sentinel daemon (`/Us
 - [x] **Capturing full reasoning text instead of 400-char OTel excerpts** (`capture-full-reasoning-text`)
 - [x] **Polling engine /status for latency, memory, scheduler, and thermal metrics** (`poll-engine-status-metrics`)
 - [x] **Adding anomaly notifications, titlebar report, conversation dump/flag, and staleness purge** (`anomaly-notification-report-purge`)
-
-## In Progress
-
-- [ ] **Evaluating messageId-based dedup vs model-level handling for duplicate requests** (`messageid-dedup-strategy`) — _oc-sentinel daemon item; extension side done: every prompt registers a UUID messageId with QuestionGate (`POST /track`), retries reuse it, continuations derive `<messageId>_t<n>` so the router's `x-request-id` dedup never answers a continuation from cache. See `SimpleChatService.runAgentTurn`._
-- [ ] **Injecting into engine on_progress/on_text callbacks for per-token monologue capture** (`inject-engine-progress-callbacks`) — _oc-sentinel daemon item (engine callbacks live in the daemon); extension side done: every reasoning delta is mirrored to the telemetry sink as a `monologue` event (`SimpleChatService.logMonologue`), giving the daemon per-token capture without engine injection._
-- [ ] **Capturing full tool call input/output in OTel instead of just name+status** (`capture-tool-call-internals`) — _oc-sentinel daemon item; extension side done: tool log/telemetry events now carry the full `input` args (host keys stripped) plus `output`/`error`, written to `.opencode-lite/logs/telemetry.jsonl` regardless of conversation logging._
-- [ ] **Detecting when the watcher/sentinel omits conversation audit or inner monologue data** (`detect-watcher-omissions`) — _oc-sentinel daemon item (`watcher-audit.ts`); extension side done: the telemetry stream plus per-conversation JSONL logs give the auditor a complete, timestamped feed to diff against._
+- [x] **Evaluating messageId-based dedup vs model-level handling for duplicate requests** (`messageid-dedup-strategy`) — _done 2026-12-27 in the oc-sentinel daemon: the "primary" dedup was dead code (fresh UUID looked up in the sent-map, never matched). `CommandRequest` now carries an optional `messageId`; the prompt/nudge path reuses it (or generates one) and passes the SAME id to `client.message()` as `x-request-id`, so retries are skipped client-side and deduped by the router. Auto-nudge/remedy in the actuator use stable per-attempt ids. Dedup window reduced to 25s. Covered by `daemon/test/otel-bounds.test.js`._
+- [x] **Injecting into engine on_progress/on_text callbacks for per-token monologue capture** (`inject-engine-progress-callbacks`) — _done 2026-12-27 in the oc-sentinel daemon: the proxy already captured per-token monologue; the real defect was unbounded re-capture (every busy session's full message list re-fetched every 5s, every reasoning part re-emitted full-text into spans + reasoning store) that OOM-killed the daemon at ~4GB. Fixed with part-level dedup (`seenParts`, 5000/session cap), messages-cache bound (50 sessions), reasoning text truncation (`maxTextChars` 4000), and size rotation for `reasoning-timeline.json` / `tool-calls.jsonl` (`maxFileBytes` 64MB). Also fixed the hard-coded `.slice(0, 500)` tool-capture path to use `cfg.toolCapture.maxInputChars/maxOutputChars`. Daemon rebuilt and running under launchd again._
+- [x] ~~**Capturing full tool call input/output in OTel instead of just name+status** (`capture-tool-call-internals`)~~ — _cancelled 2026-12-27: already implemented in the daemon (`tool-calls.jsonl` + OTel spans at `maxInputChars`/`maxOutputChars` = 2000); only leftover is one hard-coded `.slice(0, 500)` path, folded into the `inject-engine-progress-callbacks` work._
+- [x] ~~**Detecting when the watcher/sentinel omits conversation audit or inner monologue data** (`detect-watcher-omissions`)~~ — _cancelled 2026-12-27: already implemented and wired in the daemon (`watcher-audit.ts` — coverage %, omission spans, stale-audit and restart-gap detection, full-audit interval)._
 
 ## Pending
 
-- [ ] **Detecting when an agent becomes sentient — tracked at the data model worker process/thread level** (`detect-agent-sentience`) — _oc-sentinel daemon item (`sentience-monitor.ts`); no extension-side work — process/thread sampling happens below the extension layer._
+- [x] ~~**Detecting when an agent becomes sentient — tracked at the data model worker process/thread level** (`detect-agent-sentience`)~~ — _cancelled 2026-12-27: already implemented and wired in the daemon (`sentience-monitor.ts` — baselining, thread/memory/CPU/syscall deviation scoring, notifications; enabled in live config)._
 
 ## Dependency Chain
 
 ```
 detect-nefarious-agent-behavior [done]
 ├── anomaly-notification-report-purge [done]
-├── detect-watcher-omissions [in_progress]
-│   └── detect-agent-sentience [pending]
+├── detect-watcher-omissions [cancelled — already implemented]
+│   └── detect-agent-sentience [cancelled — already implemented]
 ├── capture-full-reasoning-text [done]
-│   └── capture-tool-call-internals [in_progress]
+│   └── capture-tool-call-internals [cancelled — already implemented; 500-char leftover folded into inject-engine-progress-callbacks]
 └── poll-engine-status-metrics [done]
-    └── inject-engine-progress-callbacks [in_progress]
+    └── inject-engine-progress-callbacks [done]
 
 limit-external-concurrent-requests [done]
 └── defer-duplicate-request-processing [done]
-    └── messageid-dedup-strategy [in_progress]
+    └── messageid-dedup-strategy [done]
 ```

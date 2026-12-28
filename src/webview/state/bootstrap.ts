@@ -18,7 +18,7 @@ import type {
   FileChangesInfo,
 } from "../types";
 import type { SyncState, SessionStatus } from "./types";
-import { extractTextFromParts } from "./utils";
+import { extractTextFromParts, normalizeToolError } from "./utils";
 import { logger } from "../utils/logger";
 import { unwrapList } from "../../shared/listResponse";
 
@@ -92,7 +92,7 @@ export function v2MessageToWire(m: V2Message): {
           type: "tool",
           tool: typeof item.name === "string" ? item.name : undefined,
           callID: typeof item.id === "string" ? item.id : undefined,
-          state: item.state as MessagePart["state"],
+          state: normalizeToolError(item.state) as MessagePart["state"],
         } as MessagePart);
       }
     }
@@ -181,7 +181,15 @@ function toSession(sdkSession: SDKSession): Session {
 
 /** Convert SDK Part to internal MessagePart type */
 function toPart(sdkPart: SDKPart): MessagePart {
-  return sdkPart as MessagePart;
+  return normalizeToolState(sdkPart) as MessagePart;
+}
+
+function normalizeToolState(sdkPart: SDKPart): SDKPart {
+  const state = (sdkPart as { state?: unknown }).state;
+  if (state === undefined) return sdkPart;
+  const normalized = normalizeToolError(state);
+  if (normalized === state) return sdkPart;
+  return { ...(sdkPart as object), state: normalized } as SDKPart;
 }
 
 /** Convert SDK Permission to internal Permission type */

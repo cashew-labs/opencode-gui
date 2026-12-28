@@ -90,3 +90,34 @@ describe("session.execution.failed normalization", () => {
     expect(normalizeRawEvent(event)).toHaveLength(0);
   });
 });
+
+describe("object-shaped tool part errors over SSE", () => {
+  it("stores the message text instead of the error object", () => {
+    const { store, ctx } = makeContext();
+    applyEvent(
+      {
+        type: "message.part.updated",
+        properties: {
+          part: {
+            id: "prt_err_1",
+            sessionID: "ses_1",
+            messageID: "msg_err_1",
+            type: "tool",
+            tool: "edit",
+            callID: "call_1",
+            state: {
+              status: "error",
+              input: {},
+              error: { type: "tool.execution", message: "No changes to apply." },
+            },
+          },
+        },
+      } as unknown as Event,
+      ctx,
+    );
+
+    const parts = store.part["msg_err_1"];
+    expect(parts).toHaveLength(1);
+    expect((parts[0].state as { error: unknown }).error).toBe("No changes to apply.");
+  });
+});

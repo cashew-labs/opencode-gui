@@ -10,7 +10,7 @@ import type {
 } from "@opencode-ai/sdk/v2/client";
 import type { Message, MessagePart, Session, Permission, Question } from "../types";
 import type { SyncState } from "./types";
-import { binarySearch, findById, extractTextFromParts } from "./utils";
+import { binarySearch, findById, extractTextFromParts, normalizeToolError } from "./utils";
 import { logger } from "../utils/logger";
 
 export interface EventHandlerContext {
@@ -23,7 +23,11 @@ export interface EventHandlerContext {
 
 /** Convert SDK Part to our internal MessagePart type */
 function toPart(sdkPart: Part): MessagePart {
-  return sdkPart as MessagePart;
+  const state = (sdkPart as { state?: unknown }).state;
+  if (state === undefined) return sdkPart as MessagePart;
+  const normalized = normalizeToolError(state);
+  if (normalized === state) return sdkPart as MessagePart;
+  return { ...(sdkPart as object), state: normalized } as MessagePart;
 }
 
 /** Convert SDK Session to our internal Session type */

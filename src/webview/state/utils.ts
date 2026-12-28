@@ -189,3 +189,22 @@ export function extractTextFromParts(parts: MessagePart[]): string {
     .map((p) => p.text as string)
     .join("\n");
 }
+
+/**
+ * The v2 server reports a failed tool part as `state.error = { type, message }`
+ * while the SSE path uses a plain string. Fold the object form into a string so
+ * every consumer (ErrorFooter, hasFooter) sees the declared shape.
+ */
+export function normalizeToolError(state: unknown): unknown {
+  if (!state || typeof state !== "object") return state;
+  const record = state as Record<string, unknown>;
+  const error = record.error;
+  if (typeof error === "string" || error == null) return state;
+  const message =
+    (typeof (error as { message?: unknown }).message === "string" &&
+      (error as { message: string }).message) ||
+    (typeof (error as { data?: { message?: unknown } }).data?.message === "string" &&
+      (error as { data: { message: string } }).data.message) ||
+    "tool failed";
+  return { ...record, error: message };
+}

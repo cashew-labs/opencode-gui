@@ -446,3 +446,87 @@ describe("Frontend Bootstrap", () => {
     expect(result.messageList[1].time).toEqual({ created: 10 });
   });
 });
+
+describe("v2 tool part error normalization", () => {
+  it("folds the object-shaped state.error into a string on bootstrap", async () => {
+    const ctx: BootstrapContext = {
+      client: {
+        app: new MockAppApi(),
+        session: {
+          list: (opts) => new MockSessionApi().list(opts),
+          get: (opts) => new MockSessionApi().get(opts),
+          messages: async () => ({
+            data: [
+              {
+                id: "msg_v2_1",
+                type: "assistant",
+                time: { created: 1 },
+                content: [
+                  {
+                    id: "prt_v2_1",
+                    type: "tool",
+                    name: "edit",
+                    state: {
+                      status: "error",
+                      input: { path: "/tmp/a.ts" },
+                      error: {
+                        type: "tool.execution",
+                        message: "No changes to apply: oldString and newString are identical.",
+                      },
+                    },
+                  },
+                ],
+              },
+            ],
+          }),
+        },
+        permission: new MockPermissionApi(),
+      },
+      sessionId: "session-1",
+      workspaceRoot: "/test",
+    };
+
+    const result = await fetchBootstrapData(ctx);
+    const parts = result.partMap["msg_v2_1"];
+    expect(parts).toHaveLength(1);
+    expect((parts[0].state as { error: unknown }).error).toBe(
+      "No changes to apply: oldString and newString are identical.",
+    );
+  });
+
+  it("leaves an already-string state.error untouched", async () => {
+    const ctx: BootstrapContext = {
+      client: {
+        app: new MockAppApi(),
+        session: {
+          list: (opts) => new MockSessionApi().list(opts),
+          get: (opts) => new MockSessionApi().get(opts),
+          messages: async () => ({
+            data: [
+              {
+                id: "msg_v2_2",
+                type: "assistant",
+                time: { created: 1 },
+                content: [
+                  {
+                    id: "prt_v2_2",
+                    type: "tool",
+                    name: "bash",
+                    state: { status: "error", error: "Command interrupted" },
+                  },
+                ],
+              },
+            ],
+          }),
+        },
+        permission: new MockPermissionApi(),
+      },
+      sessionId: "session-1",
+      workspaceRoot: "/test",
+    };
+
+    const result = await fetchBootstrapData(ctx);
+    const parts = result.partMap["msg_v2_2"];
+    expect((parts[0].state as { error: unknown }).error).toBe("Command interrupted");
+  });
+});

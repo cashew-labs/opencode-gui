@@ -108,15 +108,32 @@ export function useQuestion(
   });
 }
 
+/**
+ * The v2 server reports a failed tool part as
+ * `error: { type, message }`, while the SSE path reports a plain string.
+ * Normalize both into the string the cards render.
+ */
+export function toolErrorMessage(error: unknown): string | undefined {
+  if (typeof error === "string") return error || undefined;
+  if (!error || typeof error !== "object") return undefined;
+  const record = error as { message?: unknown; data?: { message?: unknown } };
+  const message =
+    (typeof record.message === "string" && record.message) ||
+    (typeof record.data?.message === "string" && record.data.message) ||
+    "";
+  return message || undefined;
+}
+
 // Shared error footer component
-export function ErrorFooter(props: { error?: string }) {
+export function ErrorFooter(props: { error?: unknown }) {
+  const message = createMemo(() => toolErrorMessage(props.error));
   const isInterrupted = () =>
-    props.error?.toLowerCase().includes("interrupted");
+    (message() ?? "").toLowerCase().includes("interrupted");
 
   return (
-    <Show when={props.error}>
+    <Show when={message()}>
       <div class="tool-footer tool-footer--error">
-        <Show when={isInterrupted()} fallback={props.error}>
+        <Show when={isInterrupted()} fallback={message()}>
           Interrupted
         </Show>
       </div>
