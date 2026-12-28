@@ -34,15 +34,22 @@ class SocketHealthTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 menu._ecosystem_socket_count()
 
-    def test_investigation_blinks_but_keeps_count_visible(self):
-        app = SimpleNamespace(_glyph_ready=True, _qg_healthy=True, _socket_count=501, _blink=False)
-        menu.SplashController._render_title(app)
-        first = app.title
-        app._blink = True
-        menu.SplashController._render_title(app)
-        self.assertNotEqual(first, app.title)
-        self.assertIn("501", first)
-        self.assertIn("501", app.title)
+    def test_lsof_does_not_depend_on_launch_agent_path(self):
+        with patch.object(menu.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
+            self.assertEqual(menu._ecosystem_socket_count(), 0)
+            self.assertEqual(run.call_args.args[0][0], "/usr/sbin/lsof")
+
+    def test_investigation_blinks_only_the_socket_segment(self):
+        app = SimpleNamespace(
+            _glyph_ready=True, _qg_healthy=True, _socket_count=501,
+            _blink=False, _icon_colors=None,
+        )
+        with patch.object(menu, "_health_icon", side_effect=lambda colors: colors):
+            menu.SplashController._render_icon(app)
+            self.assertEqual(app._icon_nsimage, ("green", "green", "yellow"))
+            app._blink = True
+            menu.SplashController._render_icon(app)
+            self.assertEqual(app._icon_nsimage, ("green", "green", "red"))
 
 
 if __name__ == "__main__":

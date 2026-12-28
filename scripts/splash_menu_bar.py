@@ -11,6 +11,7 @@ import urllib.error
 import urllib.request
 
 import rumps
+from AppKit import NSBezierPath, NSColor, NSImage
 
 SPLASH_SERVICE = "com.incoai.splash"
 SPLASH_PLIST = os.path.expanduser("~/Library/LaunchAgents/com.incoai.splash.plist")
@@ -66,7 +67,7 @@ def _count_socket_records(output):
 
 def _ecosystem_socket_count():
     result = subprocess.run(
-        ["lsof", "-nP", "-iTCP:" + ECOSYSTEM_PORTS, "-F", "nT"],
+        ["/usr/sbin/lsof", "-nP", "-iTCP:" + ECOSYSTEM_PORTS, "-F", "nT"],
         capture_output=True, text=True, timeout=5,
     )
     if result.stderr.strip() or result.returncode not in (0, 1):
@@ -74,6 +75,31 @@ def _ecosystem_socket_count():
     if result.returncode == 1 and result.stdout:
         raise RuntimeError("lsof returned incomplete socket data")
     return _count_socket_records(result.stdout)
+
+
+def _health_icon(colors):
+    image = NSImage.alloc().initWithSize_((20, 20))
+    image.lockFocus()
+    try:
+        palette = {
+            "green": (0.18, 0.72, 0.35),
+            "yellow": (1.0, 0.72, 0.12),
+            "red": (0.9, 0.22, 0.22),
+            "gray": (0.55, 0.55, 0.55),
+        }
+        for color, angle in zip(colors, (30, 150, 270)):
+            NSColor.colorWithCalibratedRed_green_blue_alpha_(*palette[color], 1.0).setFill()
+            segment = NSBezierPath.bezierPath()
+            segment.moveToPoint_((10, 10))
+            segment.appendBezierPathWithArcWithCenter_radius_startAngle_endAngle_(
+                (10, 10), 8, angle + 2, angle + 118
+            )
+            segment.closePath()
+            segment.fill()
+    finally:
+        image.unlockFocus()
+    image.setTemplate_(False)
+    return image
 
 
 def _get(url, timeout=2.0):
@@ -85,6 +111,7 @@ def _get(url, timeout=2.0):
 class SplashController(rumps.App):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self.model_item = self.menu["🧠 Model"]
         self.start_item = self.menu["▶ Start Model"]
         self.stop_item = self.menu["⏹ Stop Model"]
         self.restart_item = self.menu["🔄 Restart"]
@@ -120,6 +147,7 @@ class SplashController(rumps.App):
         self._socket_count = None
         self._socket_error = None
         self._blink = False
+        self._icon_colors = None
         self._update_status()
         self._start_timer()
 
@@ -250,21 +278,27 @@ class SplashController(rumps.App):
 
     def _blink_status(self, sender=None):
         self._blink = not self._blink
-        self._render_title()
+        self._render_icon()
 
-    def _render_title(self):
-        model = "🟢" if self._glyph_ready else "🔴"
-        questiongate = "🟢" if self._qg_healthy else "🔴"
+    def _render_icon(self):
+        model = "green" if self._glyph_ready else "red"
+        questiongate = "green" if self._qg_healthy else "red"
         if self._socket_count is None:
-            sockets = "⚪?"
+            sockets = "gray"
         else:
             severity = _socket_severity(self._socket_count)
-            color = {
-                "normal": "🟢", "warning": "🟡", "very high": "🔴",
-                "investigate": "🔴" if self._blink else "🟡",
+            sockets = {
+                "normal": "green", "warning": "yellow", "very high": "red",
+                "investigate": "red" if self._blink else "yellow",
             }[severity]
-            sockets = "%s%d" % (color, self._socket_count)
-        self.title = "M%s Q%s S%s" % (model, questiongate, sockets)
+        colors = (model, questiongate, sockets)
+        if colors == self._icon_colors:
+            return
+        self._icon_colors = colors
+        # rumps only accepts image paths publicly; its status item uses this in-memory image.
+        self._icon_nsimage = _health_icon(colors)
+        if hasattr(self, "_nsapp"):
+            self._nsapp.setStatusBarIcon()
 
     def _update_status(self, sender=None):
         try:
@@ -286,6 +320,7 @@ class SplashController(rumps.App):
                     "green" if self._glyph_ready else "red/none",
                     "green" if glyph_ready else "red"))
             self._glyph_ready = glyph_ready
+            self.model_item.title = "🧠 Model · %s" % ("ready" if glyph_ready else "unavailable")
             self.start_item.enabled = not glyph_ready
             self.stop_item.enabled = glyph_ready
             self.restart_item.enabled = glyph_ready
@@ -311,7 +346,7 @@ class SplashController(rumps.App):
                 if str(error) != self._socket_error:
                     self._log("Socket count unavailable: %s" % error)
                 self._socket_error = str(error)
-            self._render_title()
+            self._render_icon()
 
             healthy, detail = self._sentinel_state()
             self._sentinel_url = SENTINEL_API + "/" if healthy else None
@@ -507,6 +542,7 @@ if __name__ == "__main__":
     app = SplashController(
         "Splash Controller",
         menu=[
+            "🧠 Model",
             "▶ Start Model",
             "⏹ Stop Model",
             "🔄 Restart",
