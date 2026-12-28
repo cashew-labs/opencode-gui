@@ -606,6 +606,14 @@
   color: color-mix(in srgb, var(--foreground) 92%, transparent);
 }
 
+/* Indent the assistant's thinking and answer for a clearer hierarchy. */
+.simple-chat .message--assistant .reasoning-block {
+  margin-left: 16px;
+}
+.simple-chat .message--assistant .message-text {
+  margin-left: 32px;
+}
+
 /* Conversation rename */
 .simple-rename-button {
   background: transparent;
@@ -926,4 +934,28 @@
   max-height: 30vh;
   overflow-y: auto;
   min-height: 0;
+}
+
+/* Inline changed lines for edit_file / write_file tool cards. */
+.tool-diff-container {
+  max-height: 30vh;
+  overflow-y: auto;
+  min-height: 0;
+  border-top: 1px solid var(--panel-border);
+}
+.tool-diff {
+  margin: 0;
+  padding: 6px 8px;
+  font-family: var(--editor-font-family);
+  font-size: var(--font-size-small);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.tool-diff__line--add {
+  background: var(--diff-inserted-line-background);
+  color: var(--git-added-foreground);
+}
+.tool-diff__line--del {
+  background: var(--diff-removed-line-background);
+  color: var(--git-deleted-foreground);
 }

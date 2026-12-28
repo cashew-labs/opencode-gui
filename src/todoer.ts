@@ -646,7 +646,14 @@ export function normalizeTodoItem(value: any): GateTodoItem {
   if (!value || typeof value.id !== "string" || typeof value.title !== "string") {
     throw new Error("Each todo item must have a string id and title.");
   }
-  const statuses: TodoItemStatus[] = ["open", "inProgress", "done", "blocked"];
+  const statuses: TodoItemStatus[] = [
+    "open",
+    "inProgress",
+    "done",
+    "blocked",
+    "canceled",
+    "obsolete",
+  ];
   if (!statuses.includes(value.status)) {
     throw new Error(`Todo item ${value.id} has an invalid status.`);
   }

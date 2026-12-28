@@ -1047,6 +1047,14 @@ body {
   overflow-y: auto;
 }
 
+/* Indent the assistant's thinking and answer for a clearer hierarchy. */
+.message--assistant .reasoning-block {
+  margin-left: 16px;
+}
+.message--assistant .message-text {
+  margin-left: 32px;
+}
+
 /* Step Indicator */
 .step-indicator {
   display: flex;
@@ -1261,7 +1269,7 @@ body.vscode-high-contrast {
 
 /* Child/worker sessions are indented under their parent row. */
 .session-item--child {
-  padding-left: calc(var(--spacing-md) + 14px);
+  padding-left: calc(var(--spacing-md) + 24px);
   opacity: 0.85;
 }
 
@@ -1979,3 +1987,70 @@ body.vscode-high-contrast {
   opacity: 0.7;
   font-size: var(--font-size-small);
 }
+
+/* Question prompt — Copilot-style bordered card with options + custom field */
+.question-prompt {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  border: 1px solid var(--panel-border);
+  border-radius: 6px;
+  background: var(--input-background-muted);
+  padding: 12px;
+  margin: 8px 0;
+}
+.question-prompt__item { display: flex; flex-direction: column; gap: 8px; }
+.question-prompt__header {
+  font-size: var(--font-size-small);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  color: var(--description-foreground);
+}
+.question-prompt__text { font-size: var(--font-size-base); color: var(--foreground); }
+.question-prompt__options { display: flex; flex-wrap: wrap; gap: 6px; }
+.question-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--button-secondary-background);
+  color: var(--button-secondary-foreground);
+  border: 1px solid var(--panel-border);
+  border-radius: 4px;
+  padding: 4px 10px;
+  cursor: pointer;
+  font-size: var(--font-size-base);
+  text-align: left;
+}
+.question-option:hover { background: var(--button-secondary-hover-background); }
+.question-option--selected { border-color: var(--focus-border); background: var(--button-secondary-hover-background); }
+.question-option__check { font-weight: 700; }
+.question-option__label { font-weight: 500; }
+.question-option__desc { color: var(--description-foreground); font-size: var(--font-size-small); }
+.question-prompt__custom {
+  background: var(--input-background);
+  color: var(--input-foreground);
+  border: 1px solid var(--input-border);
+  border-radius: 4px;
+  padding: 6px 8px;
+  font-family: var(--font-family);
+  font-size: var(--font-size-base);
+}
+.question-prompt__custom::placeholder { color: var(--input-placeholder-foreground); }
+.question-prompt__actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.question-prompt__pager { display: flex; align-items: center; gap: 6px; }
+.question-prompt__count { font-size: var(--font-size-small); color: var(--description-foreground); }
+.question-prompt__btn {
+  background: var(--button-secondary-background);
+  color: var(--button-secondary-foreground);
+  border: 1px solid var(--panel-border);
+  border-radius: 4px;
+  padding: 4px 12px;
+  cursor: pointer;
+  font-size: var(--font-size-base);
+}
+.question-prompt__btn:hover { background: var(--button-secondary-hover-background); }
+.question-prompt__btn:disabled { opacity: 0.5; cursor: default; }
+.question-prompt__btn--primary { background: var(--primary); color: var(--foreground); border-color: var(--primary); }
+.question-prompt__btn--primary:hover { background: var(--focus-border); }
+.question-prompt__btn--danger { background: var(--input-validation-error-background); color: var(--error-foreground); border-color: var(--input-validation-error-border); }

@@ -6,6 +6,7 @@ import { OpenCodeService } from "./OpenCodeService";
 import { OpenCodeViewProvider } from "./OpenCodeViewProvider";
 import { SimpleChatViewProvider } from "./SimpleChatViewProvider";
 import { QuestionViewProvider } from "./QuestionViewProvider";
+import { readCopilotRequests } from "./copilot-bridge";
 import type { HostMessage } from "./shared/messages";
 import { registerPlugin, deregisterPlugin } from "./plugin-install";
 import { searchWorkItems, createWorkItem, WorkItem } from "./workitems";
@@ -178,8 +179,10 @@ export async function activate(context: vscode.ExtensionContext) {
   const bridgeTimer = setInterval(() => {
     try {
       const dir = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
-      if (!dir) return;
-      const { readCopilotRequests } = require("./copilot-bridge");
+      if (!dir) {
+        questionProvider.setCopilotQuestions([], []);
+        return;
+      }
       const staleAfterMs = vscode.workspace.getConfiguration("opencode").get<number>("staleAfterMs", 600000);
       const result = readCopilotRequests(dir, staleAfterMs);
       questionProvider.setCopilotQuestions(result.questions, result.sessions);
@@ -486,7 +489,7 @@ class TodoerManager implements vscode.Disposable {
     const itemById = new Map(items.map((i) => [i.id, i]));
 
     const statusClass = (status: string) =>
-      status === "done"
+      status === "done" || status === "canceled" || status === "obsolete"
         ? "card--done"
         : status === "inProgress"
           ? "card--active"
@@ -527,9 +530,13 @@ class TodoerManager implements vscode.Disposable {
             ? `blocked by: ${blockedBy.map((id) => itemById.get(id)?.title ?? id).join(", ")}`
             : item.status === "done"
               ? "completed"
-              : item.status === "open"
-                ? "waiting for a free worker slot"
-                : "";
+              : item.status === "canceled"
+                ? "canceled"
+                : item.status === "obsolete"
+                  ? "obsolete"
+                  : item.status === "open"
+                    ? "waiting for a free worker slot"
+                    : "";
       const logTail = workspace
         ? readTodoLogTail(workspace, item.id, 6)
             .map((line) => {

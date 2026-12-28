@@ -510,12 +510,14 @@ describe("trimExchangeMessages", () => {
 describe("verbosityDirective", () => {
   it("maps each verbosity to a distinct system-prompt directive", () => {
     const quiet = verbosityDirective("quiet");
+    const terse = verbosityDirective("terse");
     const normal = verbosityDirective("normal");
     const detailed = verbosityDirective("detailed");
     expect(quiet).toContain("quiet");
+    expect(terse).toContain("terse");
     expect(normal).toContain("normal");
     expect(detailed).toContain("detailed");
-    expect(new Set([quiet, normal, detailed]).size).toBe(3);
+    expect(new Set([quiet, terse, normal, detailed]).size).toBe(4);
   });
 });
 
@@ -765,6 +767,179 @@ function testPlatform(): SimpleChatPlatform {
   };
 }
 
+describe("SimpleChatService reasoning blocks", () => {
+  it("splits consecutive thinking phases into separate blocks", async () => {
+    const { service, posted } = createTestService();
+    const sse = (delta: Record<string, unknown>, finish: string | null = null) =>
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
+    let calls = 0;
+    (service as unknown as { deps: { platform: SimpleChatPlatform } }).deps.platform = {
+      ...testPlatform(),
+      http: Object.assign(
+        async () => ({ status: 200, headers: {}, text: "{}" }),
+        {
+          stream: (
+            _options: unknown,
+            onChunk: (chunk: string) => void,
+          ) => {
+            if (calls++ === 0) {
+              onChunk(sse({ reasoning_content: "a" }));
+              onChunk(sse({ reasoning_content: "b" }));
+              onChunk(sse({}, "length"));
+            } else {
+              onChunk(sse({ reasoning_content: "c" }));
+              onChunk(sse({ content: "d" }));
+              onChunk(sse({ reasoning_content: "e" }));
+              onChunk(sse({}, "stop"));
+            }
+            return Object.assign(Promise.resolve({ status: 200, headers: {}, text: "" }), {
+              cancel: () => undefined,
+            });
+          },
+        },
+      ) as SimpleChatPlatform["http"],
+    };
+    await service.handlePrompt("", "msg_rb_1", "think in two phases");
+    const assistant = posted.filter(
+      (m) => m.type === "sc-message" && (m as any).message.role === "assistant",
+    ) as any[];
+    const last = assistant[assistant.length - 1].message;
+    // Reasoning resumed by a length continuation stays in the same phase;
+    // answer text then starts a new block when thinking resumes.
+    expect(last.reasoningBlocks).toEqual(["abc", "e"]);
+    expect(last.reasoning).toBe("abce");
+    expect(last.text).toBe("d");
+  });
+});
+
+describe("SimpleChatService truncated response continuation", () => {
+  function installResponses(
+    service: SimpleChatService,
+    responses: Array<{ text: string; finishReason: string; toolCall?: boolean }>,
+  ) {
+    const requestBodies: Array<{
+      messages: Array<{ role: string; content?: unknown; tool_calls?: unknown }>;
+    }> = [];
+    const gateEvents: Array<{ path: string; body: { kind?: string } }> = [];
+    const sse = (delta: Record<string, unknown>, finish: string | null = null) =>
+      `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
+    const http = Object.assign(
+      async (options: { path: string; body?: string }) => {
+        if (options.path.endsWith("/event") && options.body) {
+          gateEvents.push({ path: options.path, body: JSON.parse(options.body) as { kind?: string } });
+        }
+        return { status: 200, headers: {}, text: "{}" };
+      },
+      {
+        stream: (
+          options: { body?: string },
+          onChunk: (chunk: string) => void,
+        ) => {
+          requestBodies.push(
+            JSON.parse(options.body ?? "{}") as {
+              messages: Array<{ role: string; content?: unknown; tool_calls?: unknown }>;
+            },
+          );
+          const response = responses[requestBodies.length - 1];
+          if (response.toolCall) {
+            onChunk(
+              sse({
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: "call_read_file",
+                    type: "function",
+                    function: { name: "read_file", arguments: '{"path":"notes.txt"}' },
+                  },
+                ],
+              }),
+            );
+          }
+          if (response.text) onChunk(sse({ content: response.text }));
+          onChunk(sse({}, response.finishReason));
+          return Object.assign(Promise.resolve({ status: 200, headers: {}, text: "" }), {
+            cancel: () => undefined,
+          });
+        },
+      },
+    ) as SimpleChatPlatform["http"];
+    (service as unknown as { deps: { platform: SimpleChatPlatform } }).deps.platform = {
+      ...testPlatform(),
+      http,
+    };
+    service.overrideRouterUrl = "http://router";
+    return { requestBodies, gateEvents };
+  }
+
+  it("places the continuation instruction after the partial answer and completes QuestionGate once", async () => {
+    const { service, posted } = createTestService();
+    const { requestBodies, gateEvents } = installResponses(service, [
+      { text: "partial answer", finishReason: "length" },
+      { text: " continued", finishReason: "stop" },
+    ]);
+
+    await service.handlePrompt("", "msg_length_1", "answer this");
+
+    expect(requestBodies).toHaveLength(2);
+    const continuationMessages = requestBodies[1].messages;
+    const partialAnswerIndex = continuationMessages.findIndex(
+      (message) => message.role === "assistant" && message.content === "partial answer",
+    );
+    const instructionIndex = continuationMessages.findIndex(
+      (message) =>
+        message.role === "user" &&
+        typeof message.content === "string" &&
+        message.content.includes("Your previous reply was cut off"),
+    );
+    expect(partialAnswerIndex).toBeGreaterThan(-1);
+    expect(instructionIndex).toBeGreaterThan(partialAnswerIndex);
+    expect(instructionIndex).toBe(continuationMessages.length - 1);
+    const assistant = posted.flatMap((message) =>
+      message.type === "sc-message" && message.message.role === "assistant" ? [message.message] : [],
+    );
+    expect(assistant[assistant.length - 1].text).toBe("partial answer continued");
+    expect(gateEvents.filter((event) => event.body.kind === "response_complete")).toEqual([
+      { path: "/track/msg_length_1/event", body: { kind: "response_complete" } },
+    ]);
+  });
+
+  it("bounds length retries and only signals completion after the final attempt", async () => {
+    const { service } = createTestService();
+    const { requestBodies, gateEvents } = installResponses(
+      service,
+      Array.from({ length: 4 }, (_, index) => ({
+        text: `part-${index + 1}`,
+        finishReason: "length",
+      })),
+    );
+
+    await service.handlePrompt("", "msg_length_limit", "answer this");
+
+    expect(requestBodies).toHaveLength(4);
+    expect(gateEvents.filter((event) => event.body.kind === "response_complete")).toEqual([
+      { path: "/track/msg_length_limit/event", body: { kind: "response_complete" } },
+    ]);
+  });
+
+  it("keeps a tool call before its result in the next request", async () => {
+    const { service } = createTestService();
+    const { requestBodies } = installResponses(service, [
+      { text: "", finishReason: "tool_calls", toolCall: true },
+      { text: "done", finishReason: "stop" },
+    ]);
+
+    await service.handlePrompt("", "msg_tool_order", "read notes.txt");
+
+    const continuationMessages = requestBodies[1].messages;
+    const assistantCallIndex = continuationMessages.findIndex(
+      (message) => message.role === "assistant" && Array.isArray(message.tool_calls),
+    );
+    const toolResultIndex = continuationMessages.findIndex((message) => message.role === "tool");
+    expect(assistantCallIndex).toBeGreaterThan(-1);
+    expect(toolResultIndex).toBeGreaterThan(assistantCallIndex);
+  });
+});
+
 describe("buildMentionItems", () => {
   const mentions = {
     skills: [{ id: "troubleshoot", label: "troubleshoot", detail: "skill" }],
@@ -938,10 +1113,10 @@ describe("SimpleChatService prompt verbosity", () => {
   it("tracks a per-conversation override separate from the global setting", () => {
     const { service } = createTestService();
     const conversation = service.newConversation();
-    expect(service.getPromptVerbosity(conversation.id)).toBe("normal");
+    expect(service.getPromptVerbosity(conversation.id)).toBe("terse");
     service.setPromptVerbosity(conversation.id, "detailed");
     expect(service.getPromptVerbosity(conversation.id)).toBe("detailed");
-    expect(service.getVerbosity()).toBe("normal");
+    expect(service.getVerbosity()).toBe("terse");
     // Changing the global verbosity clears the overrides.
     service.setVerbosity("quiet");
     expect(service.getPromptVerbosity(conversation.id)).toBe("quiet");

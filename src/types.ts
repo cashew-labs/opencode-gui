@@ -93,7 +93,13 @@ export interface GateSession {
 
 // --- Todoer types ---
 
-export type TodoItemStatus = "open" | "inProgress" | "done" | "blocked";
+export type TodoItemStatus =
+  | "open"
+  | "inProgress"
+  | "done"
+  | "blocked"
+  | "canceled"
+  | "obsolete";
 
 export interface TodoReference {
   type: "file" | "url" | "session";

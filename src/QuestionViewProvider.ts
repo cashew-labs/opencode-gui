@@ -42,9 +42,11 @@ export class QuestionViewProvider implements vscode.WebviewViewProvider {
   private pendingCopilot: GateQuestion[] = [];
   private copilotSessionTitles = new Map<string, string>();
   private opencodeQuestions = new Map<string, Question>();
+  private opencodeFirstSeen = new Map<string, number>();
   private currentSessionId: string | null = null;
   private refreshTimer?: NodeJS.Timeout;
   private disposed = false;
+  private knownQuestionIds = new Set<string>();
 
   constructor(
     private readonly _extensionUri: vscode.Uri,
@@ -65,6 +67,7 @@ export class QuestionViewProvider implements vscode.WebviewViewProvider {
       localResourceRoots: [vscode.Uri.joinPath(this._extensionUri, "out")],
     };
     webviewView.webview.html = this._getHtmlForWebview(webviewView.webview);
+    this._push();
 
     webviewView.webview.onDidReceiveMessage(async (data: unknown) => {
       if (typeof data !== "object" || data === null) return;
@@ -114,6 +117,10 @@ export class QuestionViewProvider implements vscode.WebviewViewProvider {
 
   /** Update the OpenCode questions (pushed from the chat webview via SSE). */
   setOpenCodeQuestions(questions: Map<string, Question>) {
+    const now = Date.now();
+    this.opencodeFirstSeen = new Map(
+      [...questions.keys()].map((id) => [id, this.opencodeFirstSeen.get(id) ?? now]),
+    );
     this.opencodeQuestions = questions;
     this._push();
   }
@@ -184,7 +191,7 @@ export class QuestionViewProvider implements vscode.WebviewViewProvider {
         source: "opencode",
         sessionID: q.sessionID,
         questions: q.questions,
-        firstSeenAt: Date.now(),
+        firstSeenAt: this.opencodeFirstSeen.get(id) ?? Date.now(),
         stale: false,
       });
     }
@@ -203,8 +210,34 @@ export class QuestionViewProvider implements vscode.WebviewViewProvider {
   }
 
   private _push() {
-    if (!this.view || !this.webviewReady) return;
+    if (this.disposed) return;
     const entries = this._buildEntries();
+    const key = (entry: PendingEntry) => `${entry.source}:${entry.id}`;
+    const fresh = entries.filter((entry) => !this.knownQuestionIds.has(key(entry)));
+    this.knownQuestionIds = new Set(entries.map(key));
+    if (fresh.length && vscode.workspace.getConfiguration("opencode").get<boolean>("notify", true)) {
+      const label = fresh.length === 1
+        ? fresh[0].questions.map((q) => q.header || q.question).filter(Boolean).join(" · ") || "a question"
+        : `${fresh.length} questions`;
+      void vscode.window.showWarningMessage(
+        `OpenCode: ${label} — waiting for your answer.`,
+        "Open Questions",
+      ).then((choice) => {
+        if (choice === "Open Questions" && !this.disposed) {
+          void vscode.commands.executeCommand("opencode.questionView.focus").then(undefined, (error: unknown) => {
+            getLogger().warn(`Questions view: failed to focus: ${String(error)}`);
+          });
+        }
+      }, (error: unknown) => {
+        getLogger().warn(`Questions view: notification failed: ${String(error)}`);
+      });
+    }
+    if (this.view) {
+      this.view.badge = entries.length
+        ? { value: entries.length, tooltip: `${entries.length} pending question${entries.length === 1 ? "" : "s"}` }
+        : undefined;
+    }
+    if (!this.view || !this.webviewReady) return;
     const now = Date.now();
     const payload = entries.map((e) => ({
       id: e.id,
@@ -349,8 +382,11 @@ export class QuestionViewProvider implements vscode.WebviewViewProvider {
   let currentSessionId = null;
   let filterThisChat = false;
   let selectedId = "";
-  // Per-question form state keyed by question id: { selected: string[], custom: string }
+  let renderedId = "";
+  let contentKey = "";
+  // Each request has a separate form for each question in its chain.
   const forms = new Map();
+  let cardIndex = 0;
 
   const selectEl = document.getElementById("qg-select");
   const filterEl = document.getElementById("qg-filter");
@@ -376,7 +412,13 @@ export class QuestionViewProvider implements vscode.WebviewViewProvider {
     for (const key of forms.keys()) if (!ids.has(key)) forms.delete(key);
     if (selectedId && !ids.has(selectedId)) selectedId = "";
     if (!selectedId && questions.length) selectedId = questions[0].id;
-    render();
+    const nextKey = JSON.stringify([currentSessionId, questions.map(({ ageLabel, ...q }) => q)]);
+    if (nextKey !== contentKey) {
+      contentKey = nextKey;
+      render();
+    } else {
+      updateAges();
+    }
   });
 
   function visibleQuestions() {
@@ -384,9 +426,11 @@ export class QuestionViewProvider implements vscode.WebviewViewProvider {
     return questions.filter((q) => q.sessionID === currentSessionId);
   }
 
-  function formFor(id) {
-    if (!forms.has(id)) forms.set(id, { selected: [], custom: "" });
-    return forms.get(id);
+  function formFor(id, index) {
+    if (!forms.has(id)) forms.set(id, []);
+    const chain = forms.get(id);
+    if (!chain[index]) chain[index] = { selected: [], custom: "" };
+    return chain[index];
   }
 
   function ageIcon(q) {
@@ -409,8 +453,7 @@ export class QuestionViewProvider implements vscode.WebviewViewProvider {
       for (const q of visible) {
         const opt = document.createElement("option");
         opt.value = q.id;
-        const label = q.questions.map((qq) => qq.header || qq.question).filter(Boolean).join(" · ") || q.id;
-        opt.textContent = (q.stale ? "⚠ " : "") + label + " — " + q.ageLabel;
+        opt.textContent = optionLabel(q);
         selectEl.appendChild(opt);
       }
       if (!visible.some((q) => q.id === selectedId)) selectedId = visible[0].id;
@@ -420,6 +463,10 @@ export class QuestionViewProvider implements vscode.WebviewViewProvider {
     // Render the selected question's card.
     listEl.innerHTML = "";
     const selected = visible.find((q) => q.id === selectedId);
+    if (renderedId !== (selected?.id || "")) {
+      renderedId = selected?.id || "";
+      cardIndex = 0;
+    }
     if (!selected) {
       const empty = document.createElement("div");
       empty.className = "qg-empty";
@@ -428,6 +475,22 @@ export class QuestionViewProvider implements vscode.WebviewViewProvider {
       return;
     }
     listEl.appendChild(renderCard(selected));
+  }
+
+  function optionLabel(q) {
+    const label = q.questions.map((qq) => qq.header || qq.question).filter(Boolean).join(" · ") || q.id;
+    return (q.stale ? "⚠ " : "") + label + " — " + q.ageLabel;
+  }
+
+  function updateAges() {
+    const visible = visibleQuestions();
+    for (const opt of selectEl.options) {
+      const q = visible.find((entry) => entry.id === opt.value);
+      if (q) opt.textContent = optionLabel(q);
+    }
+    const selected = visible.find((q) => q.id === selectedId);
+    const time = listEl.querySelector(".qg-card__time");
+    if (selected && time) time.textContent = selected.ageLabel;
   }
 
   function renderCard(q) {
@@ -453,9 +516,11 @@ export class QuestionViewProvider implements vscode.WebviewViewProvider {
     head.append(icon, title, source, time);
     card.appendChild(head);
 
-    const form = formFor(q.id);
+    cardIndex = Math.max(0, Math.min(cardIndex, q.questions.length - 1));
 
-    q.questions.forEach((qi) => {
+    q.questions.forEach((qi, index) => {
+      if (index !== cardIndex) return;
+      const form = formFor(q.id, index);
       const block = document.createElement("div");
       block.className = "qg-question";
       if (qi.header) {
@@ -505,16 +570,34 @@ export class QuestionViewProvider implements vscode.WebviewViewProvider {
 
     const actions = document.createElement("div");
     actions.className = "qg-actions";
+    if (q.questions.length > 1) {
+      const previous = document.createElement("button");
+      previous.className = "qg-btn";
+      previous.textContent = "‹ Previous";
+      previous.disabled = cardIndex === 0;
+      previous.addEventListener("click", () => { cardIndex--; render(); });
+      const count = document.createElement("span");
+      count.textContent = (cardIndex + 1) + " / " + q.questions.length;
+      const next = document.createElement("button");
+      next.className = "qg-btn";
+      next.textContent = "Next ›";
+      next.disabled = cardIndex === q.questions.length - 1;
+      next.addEventListener("click", () => { cardIndex++; render(); });
+      actions.append(previous, count, next);
+    }
     const primary = document.createElement("button");
     primary.className = "qg-btn qg-btn--primary";
     primary.textContent = "Respond";
     const updatePrimary = () => {
-      const has = form.selected.length > 0 || form.custom.trim().length > 0;
+      const has = q.questions.some((_, index) => {
+        const form = formFor(q.id, index);
+        return form.selected.length > 0 || form.custom.trim().length > 0;
+      });
       primary.disabled = !has;
     };
     primary.addEventListener("click", () => {
-      const answers = q.questions.map(() => {
-        const f = formFor(q.id);
+      const answers = q.questions.map((_, index) => {
+        const f = formFor(q.id, index);
         const parts = [...f.selected];
         if (f.custom.trim()) parts.push(f.custom.trim());
         return parts;

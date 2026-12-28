@@ -54,9 +54,26 @@ const AGENTS: Array<{ id: string; label: string; mode: "plan" | "agent" }> = [
 
 const VERBOSITIES: Array<{ id: ChatVerbosity; label: string; title: string }> = [
   { id: "quiet", label: "Quiet", title: "Hide thinking and progress lines" },
+  { id: "terse", label: "Terse", title: "Minimal thinking and minimal answer text" },
   { id: "normal", label: "Normal", title: "Show thinking; tool cards only" },
   { id: "detailed", label: "Detailed", title: "Show thinking plus per-step progress lines" },
 ];
+
+/**
+ * Mirror the host's reasoning-block accumulation on the webview copy: a
+ * thinking phase that resumes after answer text or tool output starts a new
+ * block, so consecutive thinking blocks stay individually drillable.
+ */
+function appendReasoningBlock(
+  blocks: string[] | undefined,
+  phaseOpen: boolean,
+  delta: string,
+): string[] {
+  const next = [...(blocks ?? [])];
+  if (!phaseOpen || next.length === 0) next.push("");
+  next[next.length - 1] += delta;
+  return next;
+}
 
 function formatRelativeTime(timestamp: number): string {
   const diff = Date.now() - timestamp;
@@ -185,6 +202,10 @@ function applyHostMessage(msg: HostMessage, state: ChatState) {
                     ...m,
                     text: msg.text ? m.text + msg.text : m.text,
                     reasoning: msg.reasoning ? (m.reasoning ?? "") + msg.reasoning : m.reasoning,
+                    reasoningBlocks: msg.reasoning
+                      ? appendReasoningBlock(m.reasoningBlocks, m.reasoningPhaseOpen === true, msg.reasoning)
+                      : m.reasoningBlocks,
+                    reasoningPhaseOpen: msg.reasoning ? true : msg.text ? false : m.reasoningPhaseOpen,
                   }
                 : m,
             ),
@@ -344,7 +365,7 @@ function App() {
   const [images, setImages] = createSignal<ChatImage[]>([]);
   const [status, setStatus] = createSignal<"idle" | "streaming" | "waiting-permission">("idle");
   const [hostError, setHostError] = createSignal<string | null>(null);
-  const [verbosity, setVerbosity] = createSignal<ChatVerbosity>("normal");
+  const [verbosity, setVerbosity] = createSignal<ChatVerbosity>("terse");
   const [verbosityMenuOpen, setVerbosityMenuOpen] = createSignal(false);
   const [gearOpen, setGearOpen] = createSignal(false);
   const [gearScope, setGearScope] = createSignal<ChatGearScope>("conversation");
@@ -1253,13 +1274,27 @@ function App() {
                         </Show>
 
                         <Show when={message.role === "assistant"}>
-                          <Show when={(message.reasoning?.length ?? 0) > 0}>
-                            <details class="reasoning-block">
-                              <summary>
-                                <span>Thinking</span>
-                              </summary>
-                              <div class="reasoning-content">{message.reasoning}</div>
-                            </details>
+                          <Show when={(message.reasoningBlocks?.length ?? 0) > 0 || (message.reasoning?.length ?? 0) > 0}>
+                            <For
+                              each={
+                                (message.reasoningBlocks?.length ?? 0) > 0
+                                  ? (message.reasoningBlocks ?? [])
+                                  : [message.reasoning ?? ""]
+                              }
+                            >
+                              {(block, i) => (
+                                <details class="reasoning-block">
+                                  <summary>
+                                    <span>
+                                      {(message.reasoningBlocks?.length ?? 0) > 1
+                                        ? `Thinking ${i() + 1}`
+                                        : "Thinking"}
+                                    </span>
+                                  </summary>
+                                  <div class="reasoning-content">{block}</div>
+                                </details>
+                              )}
+                            </For>
                           </Show>
 
                           <Show when={(message.generatedImages?.length ?? 0) > 0}>
@@ -1854,6 +1889,35 @@ function ToolCallCard(props: {
     }
   });
 
+  // For edit_file / write_file the changed lines render inline with the edit
+  // description: "-" lines are the removed/old text, "+" lines the added/new
+  // text, so the card shows exactly what changed without opening the diff.
+  const editDiffLines = createMemo(() => {
+    const args = props.toolCall.args ?? {};
+    const str = (key: string) => (typeof args[key] === "string" ? (args[key] as string) : "");
+    if (props.toolCall.name === "edit_file") {
+      const oldText = str("oldString");
+      const newText = str("newString");
+      if (!oldText && !newText) return [];
+      const lines: string[] = [];
+      for (const l of oldText.split("\n")) lines.push(`- ${l}`);
+      for (const l of newText.split("\n")) lines.push(`+ ${l}`);
+      return lines;
+    }
+    if (props.toolCall.name === "write_file") {
+      const content = str("content");
+      if (!content) return [];
+      const lines = content.split("\n");
+      const shown = lines.slice(0, 40);
+      const out = shown.map((l) => `+ ${l}`);
+      if (lines.length > shown.length) out.push(`+ … ${lines.length - shown.length} more lines`);
+      return out;
+    }
+    return [];
+  });
+  const lineClass = (line: string) =>
+    line.startsWith("- ") ? "tool-diff__line tool-diff__line--del" : "tool-diff__line tool-diff__line--add";
+
   return (
     <div
       class={`tool-call ${needsPermission() ? "tool-call--needs-permission" : ""} ${
@@ -1872,6 +1936,13 @@ function ToolCallCard(props: {
         <div class="tool-output-container">
           <pre class="tool-output tool-output--bash">
             {props.toolCall.error ?? props.toolCall.output}
+          </pre>
+        </div>
+      </Show>
+      <Show when={editDiffLines().length > 0}>
+        <div class="tool-diff-container">
+          <pre class="tool-diff">
+            <For each={editDiffLines()}>{(line) => <div class={lineClass(line)}>{line}</div>}</For>
           </pre>
         </div>
       </Show>

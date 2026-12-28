@@ -1,4 +1,4 @@
-import { createSignal, createMemo, For, Show } from "solid-js";
+import { createSignal, createMemo, createEffect, on, For, Show } from "solid-js";
 import type { Question, QuestionInfo } from "../types";
 
 interface QuestionPromptProps {
@@ -21,6 +21,24 @@ export function QuestionPrompt(props: QuestionPromptProps) {
   const q = () => props.question;
   const [forms, setForms] = createSignal<FormState[]>(emptyForms(q().questions));
   const [confirmQuit, setConfirmQuit] = createSignal(false);
+  // Copilot-style pagination: show one question of the chain at a time.
+  const [index, setIndex] = createSignal(0);
+  const total = () => q().questions.length;
+  const cur = () => q().questions[index()];
+  const curForm = () => forms()[index()] ?? { selected: [], custom: "" };
+
+  let formRequestId = q().id;
+  createEffect(on(() => [q().id, total()] as const, ([id, count]) => {
+    if (id !== formRequestId) {
+      formRequestId = id;
+      setForms(emptyForms(q().questions));
+      setIndex(0);
+      setConfirmQuit(false);
+    } else {
+      setForms((prev) => Array.from({ length: count }, (_, i) => prev[i] ?? { selected: [], custom: "" }));
+      setIndex((prev) => Math.min(prev, Math.max(0, count - 1)));
+    }
+  }));
 
   const answers = createMemo(() =>
     q().questions.map((_, i) => {
@@ -59,59 +77,73 @@ export function QuestionPrompt(props: QuestionPromptProps) {
 
   return (
     <div class="question-prompt" role="group" aria-label="Question from agent">
-      <For each={q().questions}>
-        {(qi, i) => {
-          const form = () => forms()[i()] ?? { selected: [], custom: "" };
-          return (
-            <div class="question-prompt__item">
-              <Show when={qi.header}>
-                <div class="question-prompt__header">{qi.header}</div>
-              </Show>
-              <div class="question-prompt__text">{qi.question}</div>
+      <Show when={cur()}>
+      {(current) => <div class="question-prompt__item">
+        <Show when={current().header}>
+          <div class="question-prompt__header">{current().header}</div>
+        </Show>
+        <div class="question-prompt__text">{current().question}</div>
 
-              <div class="question-prompt__options">
-                <For each={qi.options}>
-                  {(opt) => {
-                    const isSel = () => form().selected.includes(opt.label);
-                    return (
-                      <button
-                        type="button"
-                        class="question-option"
-                        classList={{ "question-option--selected": isSel() }}
-                        title={opt.description}
-                        onClick={() => toggle(i(), opt.label, Boolean(qi.multiple))}
-                      >
-                        <Show when={qi.multiple}>
-                          <span class="question-option__check">{isSel() ? "✓" : ""}</span>
-                        </Show>
-                        <span class="question-option__label">{opt.label}</span>
-                        <Show when={opt.description}>
-                          <span class="question-option__desc">{opt.description}</span>
-                        </Show>
-                      </button>
-                    );
-                  }}
-                </For>
-              </div>
+        <div class="question-prompt__options">
+          <For each={current().options}>
+            {(opt) => {
+              const isSel = () => curForm().selected.includes(opt.label);
+              return (
+                <button
+                  type="button"
+                  class="question-option"
+                  classList={{ "question-option--selected": isSel() }}
+                  title={opt.description}
+                  onClick={() => toggle(index(), opt.label, Boolean(current().multiple))}
+                >
+                  <Show when={current().multiple}>
+                    <span class="question-option__check">{isSel() ? "✓" : ""}</span>
+                  </Show>
+                  <span class="question-option__label">{opt.label}</span>
+                  <Show when={opt.description}>
+                    <span class="question-option__desc">{opt.description}</span>
+                  </Show>
+                </button>
+              );
+            }}
+          </For>
+        </div>
 
-              <Show when={qi.custom !== false}>
-                <input
-                  class="question-prompt__custom"
-                  type="text"
-                  placeholder="Additional response (optional)"
-                  value={form().custom}
-                  onInput={(e) => updateForm(i(), { custom: e.currentTarget.value })}
-                />
-              </Show>
-            </div>
-          );
-        }}
-      </For>
+        <Show when={current().custom !== false}>
+          <input
+            class="question-prompt__custom"
+            type="text"
+            placeholder="Custom answer (optional)"
+            value={curForm().custom}
+            onInput={(e) => updateForm(index(), { custom: e.currentTarget.value })}
+          />
+        </Show>
+      </div>}
+      </Show>
 
       <div class="question-prompt__actions">
-        <Show when={q().questions.length > 1}>
+        <Show when={total() > 1}>
+          <div class="question-prompt__pager">
+            <button
+              class="question-prompt__btn"
+              disabled={index() === 0}
+              onClick={() => setIndex((v) => Math.max(0, v - 1))}
+            >
+              ‹ Previous
+            </button>
+            <span class="question-prompt__count">
+              {index() + 1} / {total()}
+            </span>
+            <button
+              class="question-prompt__btn"
+              disabled={index() === total() - 1}
+              onClick={() => setIndex((v) => Math.min(total() - 1, v + 1))}
+            >
+              Next ›
+            </button>
+          </div>
           <span class="question-prompt__count">
-            {answeredCount()}/{q().questions.length} answered
+            {answeredCount()}/{total()} answered
           </span>
         </Show>
         <button

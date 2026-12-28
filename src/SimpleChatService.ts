@@ -92,7 +92,7 @@ export interface ExchangeRecord {
 export interface WorkspaceTodo {
   id: string;
   text: string;
-  status: "pending" | "in_progress" | "done";
+  status: "pending" | "in_progress" | "done" | "canceled" | "obsolete";
   /** Agent ids working this todo. */
   agents: string[];
   source: "plan" | "manual";
@@ -117,6 +117,15 @@ export interface ChatMessage {
   text: string;
   /** Streaming reasoning text (rendered in a collapsible block). */
   reasoning?: string;
+  /**
+   * Reasoning split into blocks: one entry per contiguous thinking phase.
+   * A new block starts whenever thinking resumes after answer text or tool
+   * output (or in a later agent-loop iteration), so consecutive thinking
+   * blocks each stay individually drillable instead of merging into one blob.
+   */
+  reasoningBlocks?: string[];
+  /** True while the stream is inside a thinking phase (phase tracking). */
+  reasoningPhaseOpen?: boolean;
   images?: ChatImage[];
   /**
    * Files the assistant produced (generate_image / generate_file tools and
@@ -219,7 +228,7 @@ export interface ChatModelsSnapshot {
 }
 
 /** Verbosity of the live prompt-processing readout in the chat view. */
-export type ChatVerbosity = "quiet" | "normal" | "detailed";
+export type ChatVerbosity = "quiet" | "terse" | "normal" | "detailed";
 
 /** One JSONL line in a conversation log. */
 export interface ChatLogEvent {
@@ -381,6 +390,19 @@ export const LITE_ROUTER_IDLE_TIMEOUT_MS = 15_000;
 export const DEFAULT_ROUTER_URL = "http://127.0.0.1:8000";
 export const DEFAULT_MODEL = "local/qwen-4-35b-a3b-splash";
 export const MAX_TOOL_ITERATIONS = 12;
+/**
+ * How many times an answer truncated by the output limit (finish_reason
+ * "length", usually because thinking tokens ate the budget) is auto-continued
+ * before giving up.
+ */
+export const MAX_LENGTH_CONTINUATIONS = 3;
+/**
+ * Per-chunk cap on thought text written to the intermediate logs (monologue
+ * telemetry and QuestionGate thinking_delta events). The full reasoning stays
+ * in the exchange card ("Thoughts") and the collapsible reasoning block, so
+ * drilling in still retrieves the verbose content.
+ */
+export const LOGGED_THOUGHT_LIMIT = 240;
 export const MAX_FILE_READ_BYTES = 200_000;
 export const MAX_TOOL_OUTPUT_CHARS = 20_000;
 export const MAX_SHELL_OUTPUT_CHARS = 20_000;
@@ -731,6 +753,11 @@ export function verbosityDirective(verbosity: ChatVerbosity): string {
   switch (verbosity) {
     case "quiet":
       return "Verbosity: quiet. Do not emit reasoning or thinking text; answer directly with minimal detail.";
+    case "terse":
+      return (
+        "Verbosity: terse. Think in at most one or two short sentences, then answer only what was asked in the fewest words. " +
+        "Do not recap, restate the question, or add disclaimers. Keep total output short so the answer is never cut off by the output limit."
+      );
     case "detailed":
       return "Verbosity: detailed. Think step by step and emit full reasoning before the answer; be exhaustive.";
     default:
@@ -1177,7 +1204,7 @@ export class SimpleChatService {
   private readonly gateUrl: string;
   /** Timeout profile: "lite" shortens QuestionGate calls and idles the stream. */
   private readonly timeoutProfile: "standard" | "lite";
-  private verbosity: ChatVerbosity = "normal";
+  private verbosity: ChatVerbosity = "terse";
   /** Per-prompt verbosity overrides for the current conversation's turns. */
   private promptVerbosity = new Map<string, ChatVerbosity>();
   /** Remember-mode memory entries, scoped per conversation/workspace/global. */
@@ -1512,7 +1539,7 @@ export class SimpleChatService {
     if (this.todos.length === 0) return;
     let changed = false;
     for (const todo of this.todos) {
-      if (todo.status === "done") continue;
+      if (todo.status === "done" || todo.status === "canceled" || todo.status === "obsolete") continue;
       if (!todo.agents.includes(agentId)) {
         todo.agents = [...todo.agents, agentId];
         changed = true;
@@ -1669,13 +1696,19 @@ export class SimpleChatService {
   private logMonologue(conversationId: string, messageId: string, agentId: string, text: string) {
     if (!this.deps.telemetry) return;
     try {
+      // Intermediate logs carry a capped slice of each thought chunk; the full
+      // monologue lives in the exchange card for drill-in.
+      const logged =
+        text.length > LOGGED_THOUGHT_LIMIT
+          ? `${text.slice(0, LOGGED_THOUGHT_LIMIT)}…[+${text.length - LOGGED_THOUGHT_LIMIT} chars in exchange card]`
+          : text;
       this.deps.telemetry({
         kind: "monologue",
         conversationId,
         messageId,
         agentId,
         at: Date.now(),
-        text,
+        text: logged,
       });
     } catch (error) {
       this.deps.log("error", `monologue telemetry failed: ${String(error)}`);
@@ -2328,13 +2361,26 @@ export class SimpleChatService {
       let continuationId = `${messageId}${suffix}`;
       /** Last exchange card, updated as the response streams in. */
       let exchange: ExchangeRecord | undefined;
+      /** How many times a "length"-truncated answer was auto-continued. */
+      let lengthContinuations = 0;
+      /** The one-shot user instruction for the next length continuation. */
+      let lengthContinuationInstruction: string | undefined;
+      let responseCompleted = false;
       for (let iteration = 0; iteration < MAX_TOOL_ITERATIONS; iteration++) {
         if (stream.aborted) break;
 
         const isContinuation = iteration > 0;
         if (isContinuation) continuationId = `${messageId}${suffix}_t${iteration}`;
+        const continuationInstruction = lengthContinuationInstruction;
+        lengthContinuationInstruction = undefined;
         const requestMessages = isContinuation
-          ? this.buildContinuationMessages(conversation, assistantMessage, workspaceRoot, agentId)
+          ? this.buildContinuationMessages(
+              conversation,
+              assistantMessage,
+              workspaceRoot,
+              agentId,
+              continuationInstruction,
+            )
           : this.buildRequestMessages(conversation, workspaceRoot, agentId);
         exchange = this.createExchange({
           conversation,
@@ -2359,7 +2405,26 @@ export class SimpleChatService {
 
         if (stream.aborted) break;
 
-        if (outcome.toolCalls.length === 0) break;
+        if (outcome.toolCalls.length === 0) {
+          // The engine counts thinking tokens against the output budget, so a
+          // long monologue can end the stream with finish_reason "length"
+          // before the answer text finishes. Continue the turn instead of
+          // surfacing a truncated response. Bounded, and the nudge follows the
+          // partial assistant response in the next request.
+          if (outcome.finishReason === "length" && lengthContinuations < MAX_LENGTH_CONTINUATIONS) {
+            lengthContinuations += 1;
+            this.deps.log(
+              "info",
+              `finish_reason=length on ${continuationId}; continuing (${lengthContinuations}/${MAX_LENGTH_CONTINUATIONS})`,
+            );
+            lengthContinuationInstruction =
+              "Your previous reply was cut off by the output token limit (thinking tokens counted against it). " +
+              "Continue exactly where you stopped. Do not repeat, recap, or summarize what you already wrote.";
+            continue;
+          }
+          responseCompleted = true;
+          break;
+        }
 
         const results = await this.executeToolCalls({
           conversation,
@@ -2378,6 +2443,10 @@ export class SimpleChatService {
             createdAt: Date.now(),
           });
         }
+      }
+
+      if (responseCompleted && !stream.aborted) {
+        void this.mirrorEvent(`${messageId}${suffix}`, "response_complete", undefined, undefined, undefined);
       }
 
       assistantMessage.streaming = false;
@@ -2773,18 +2842,16 @@ export class SimpleChatService {
   }
 
   /**
-   * Messages for a tool continuation: everything up to and including the user
-   * prompt, then the assistant turn with its tool_calls, then the tool results.
-   *
-   * The assistant message accumulates text and tool calls across iterations, so
-   * re-sending the whole history would duplicate it; the continuation is built
-   * from the prompt plus the single assistant turn instead.
+   * Preserve conversation order in a continuation, including the active
+   * assistant message before its tool results. The optional length instruction
+   * follows that response instead of preceding the text it refers to.
    */
   private buildContinuationMessages(
     conversation: ChatConversation,
     assistantMessage: ChatMessage,
     workspaceRoot: string,
     agentId?: string,
+    continuationInstruction?: string,
   ): Array<Record<string, unknown>> {
     const mode = conversation.mode;
     const system = this.systemPromptFor(conversation, agentId);
@@ -2795,8 +2862,28 @@ export class SimpleChatService {
       },
     ];
 
+    const activeAssistantEntry = () => {
+      const entry: Record<string, unknown> = {
+        role: "assistant",
+        content: assistantMessage.text || null,
+      };
+      if (assistantMessage.toolCalls && assistantMessage.toolCalls.length > 0) {
+        entry.tool_calls = assistantMessage.toolCalls.map((tc) => ({
+          id: tc.id,
+          type: "function",
+          function: { name: tc.name, arguments: JSON.stringify(stripInternalArgs(tc.args)) },
+        }));
+      }
+      return entry;
+    };
+    let activeAssistantInserted = false;
+
     for (const message of conversation.messages) {
-      if (message.id === assistantMessage.id) continue;
+      if (message.id === assistantMessage.id) {
+        messages.push(activeAssistantEntry());
+        activeAssistantInserted = true;
+        continue;
+      }
       if (message.role === "user") {
         if (message.images && message.images.length > 0) {
           const content: Array<Record<string, unknown>> = [
@@ -2825,15 +2912,11 @@ export class SimpleChatService {
       messages.push(entry);
     }
 
-    messages.push({
-      role: "assistant",
-      content: assistantMessage.text || null,
-      tool_calls: assistantMessage.toolCalls?.map((tc) => ({
-        id: tc.id,
-        type: "function",
-        function: { name: tc.name, arguments: JSON.stringify(stripInternalArgs(tc.args)) },
-      })),
-    });
+    if (!activeAssistantInserted) messages.push(activeAssistantEntry());
+
+    if (continuationInstruction) {
+      messages.push({ role: "user", content: continuationInstruction });
+    }
 
     return messages;
   }
@@ -2850,7 +2933,7 @@ export class SimpleChatService {
     stream: StreamState;
     /** Request/response card fed by the streamed response. */
     exchange?: ExchangeRecord;
-  }): Promise<{ toolCalls: ToolCallRecord[] }> {
+  }): Promise<{ toolCalls: ToolCallRecord[]; finishReason?: string }> {
     const { routerUrl, model, messages, tools, messageId, conversation, assistantMessage, stream, exchange } = opts;
     const body = JSON.stringify({
       model,
@@ -2882,6 +2965,14 @@ export class SimpleChatService {
     const applyDelta = (delta: NonNullable<ReturnType<typeof parseChatCompletionChunk>>) => {
       if (delta.reasoning) {
         assistantMessage.reasoning = (assistantMessage.reasoning ?? "") + delta.reasoning;
+        // Block accumulation: a thinking phase that resumes after answer text
+        // or tool output (or in a later iteration) starts a fresh block, so
+        // consecutive thinking blocks stay individually drillable. A length
+        // continuation that resumes mid-think appends to the open block.
+        const blocks = assistantMessage.reasoningBlocks ?? (assistantMessage.reasoningBlocks = []);
+        if (!assistantMessage.reasoningPhaseOpen || blocks.length === 0) blocks.push("");
+        blocks[blocks.length - 1] += delta.reasoning;
+        assistantMessage.reasoningPhaseOpen = true;
         if (exchange) {
           exchange.responseReasoning += delta.reasoning;
           this.pushExchange(stream.conversationId, exchange);
@@ -2913,6 +3004,9 @@ export class SimpleChatService {
         }
       }
       if (delta.content) {
+        // Answer text ends any open thinking phase: the next reasoning delta
+        // starts a new block.
+        assistantMessage.reasoningPhaseOpen = false;
         assistantMessage.text += delta.content;
         if (exchange) {
           exchange.responseText += delta.content;
@@ -2928,6 +3022,8 @@ export class SimpleChatService {
         this.maybeMirrorEvent(messageId, "text_delta", delta.content, stream.conversationId);
       }
       if (delta.toolCalls) {
+        // Tool output ends any open thinking phase.
+        assistantMessage.reasoningPhaseOpen = false;
         for (const tc of delta.toolCalls) {
           const existing = toolBuffers.get(tc.index) ?? { args: "" };
           if (tc.id) existing.id = tc.id;
@@ -3066,25 +3162,29 @@ export class SimpleChatService {
         void this.mirrorEvent(messageId, "tool_call_started", tc.id, tc.name, tc.summary);
       }
     }
-    if (finishReason === "stop" || toolCalls.length === 0) {
-      void this.mirrorEvent(messageId, "response_complete", undefined, undefined, undefined);
-    }
-    void finishReason;
     void conversation;
-    return { toolCalls };
+    return { toolCalls, finishReason };
   }
 
   /** Throttled milestone mirror to QuestionGate's event cache. */
   private maybeMirrorEvent(messageId: string, kind: string, text?: string, conversationId?: string) {
     this.eventMirrorCounter += 1;
     // Prompt-level verbosity changes the tracked-event detail: "detailed"
-    // mirrors every delta, "normal" mirrors every 8th, "quiet" only milestones.
+    // mirrors every delta, "normal" mirrors every 8th, "terse"/"quiet" only
+    // milestones.
     if (kind === "text_delta" || kind === "thinking_delta") {
       const verbosity = conversationId ? this.verbosityFor(conversationId) : this.verbosity;
       if (verbosity === "quiet") return;
+      if (verbosity === "terse" && kind === "thinking_delta") return;
       if (verbosity === "normal" && this.eventMirrorCounter % 8 !== 0) return;
     }
-    void this.mirrorEvent(messageId, kind, undefined, undefined, text);
+    // Intermediate logs carry a capped slice of each thought chunk; the full
+    // reasoning stays in the exchange card for drill-in.
+    const capped =
+      kind === "thinking_delta" && text && text.length > LOGGED_THOUGHT_LIMIT
+        ? `${text.slice(0, LOGGED_THOUGHT_LIMIT)}…[+${text.length - LOGGED_THOUGHT_LIMIT} chars in exchange card]`
+        : text;
+    void this.mirrorEvent(messageId, kind, undefined, undefined, capped);
   }
 
   private async mirrorEvent(
