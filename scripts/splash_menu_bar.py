@@ -2,6 +2,7 @@
 """Splash, QuestionGate, and ecosystem socket status for the macOS menu bar."""
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -65,7 +66,27 @@ def _count_socket_records(output):
     return len(connections)
 
 
-def _ecosystem_socket_count():
+def _listener_ports(output):
+    ports = {}
+    pid = None
+    name = None
+    for line in output.splitlines():
+        if line.startswith("p"):
+            pid = int(line[1:]) if line[1:].isdigit() else None
+            name = None
+        elif line.startswith("f"):
+            name = None
+        elif line.startswith("n"):
+            name = line[1:]
+        elif line == "TST=LISTEN" and pid is not None:
+            match = re.search(r":(\d+)$", name or "")
+            if not match:
+                raise RuntimeError("unrecognized lsof listener address")
+            ports.setdefault(int(match.group(1)), set()).add(pid)
+    return ports
+
+
+def _ecosystem_sockets():
     result = subprocess.run(
         ["/usr/sbin/lsof", "-nP", "-iTCP:" + ECOSYSTEM_PORTS, "-F", "nT"],
         capture_output=True, text=True, timeout=5,
@@ -74,7 +95,151 @@ def _ecosystem_socket_count():
         raise RuntimeError(result.stderr.strip() or "lsof failed with exit %d" % result.returncode)
     if result.returncode == 1 and result.stdout:
         raise RuntimeError("lsof returned incomplete socket data")
-    return _count_socket_records(result.stdout)
+    return _count_socket_records(result.stdout), _listener_ports(result.stdout)
+
+
+def _sample_processes(pids):
+    if not pids:
+        return 0, 0, 0.0, 0, 0
+    result = subprocess.run(
+        ["/bin/ps", "-p", ",".join(str(pid) for pid in sorted(pids)), "-o", "pid=,pcpu=,rss=,stat="],
+        capture_output=True, text=True, timeout=3,
+    )
+    if result.returncode != 0 or result.stderr.strip():
+        raise RuntimeError(result.stderr.strip() or "ps failed with exit %d" % result.returncode)
+    processes = {}
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        if len(fields) != 4:
+            raise RuntimeError("unexpected ps output")
+        try:
+            pid = int(fields[0])
+            cpu = float(fields[1])
+            rss = int(fields[2])
+        except ValueError as error:
+            raise RuntimeError("invalid ps output") from error
+        if pid in pids:
+            processes[pid] = (cpu, rss, fields[3])
+    return (
+        len(processes), len(pids),
+        sum(process[0] for process in processes.values()),
+        sum(process[1] for process in processes.values()),
+        sum(1 for process in processes.values() if process[2].startswith(("T", "Z"))),
+    )
+
+
+def _splash_stats():
+    ok, body = _get(QUESTIONGATE_API + "/connections", timeout=2)
+    if not ok:
+        raise RuntimeError("QuestionGate connections endpoint unavailable")
+    data = json.loads(body)
+    if not isinstance(data, dict) or not isinstance(data.get("health"), dict):
+        raise RuntimeError("invalid QuestionGate connections response")
+    health = data["health"]
+    status = health.get("status")
+    if not isinstance(status, dict):
+        raise RuntimeError("Splash status unavailable")
+    router_url = data.get("routerUrl")
+    return health, status, router_url if isinstance(router_url, str) else None
+
+
+def _request_duration(router_url):
+    if not router_url:
+        raise RuntimeError("Splash router URL unavailable")
+    ok, body = _get(router_url.rstrip("/") + "/metrics", timeout=2)
+    if not ok:
+        raise RuntimeError("Splash metrics endpoint unavailable")
+    metrics = {}
+    for line in body.decode("utf-8").splitlines():
+        match = re.fullmatch(r"splash_http_request_seconds_(count|sum)\s+([0-9.eE+-]+)", line.strip())
+        if match:
+            metrics[match.group(1)] = float(match.group(2))
+    count, total = metrics.get("count"), metrics.get("sum")
+    if count is None or total is None or not math.isfinite(count) or not math.isfinite(total):
+        raise RuntimeError("Splash request duration metrics unavailable")
+    if count < 0 or count != int(count) or total < 0 or (count == 0 and total != 0):
+        raise RuntimeError("invalid Splash request duration metrics")
+    return int(count), total
+
+
+def _number(value):
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else None
+
+
+def _health_tooltip(model_ready, qg_up, qg_healthy, socket_count, listeners, processes, splash, duration):
+    qg = "healthy" if qg_healthy else "unhealthy" if qg_up else "unavailable"
+    sockets = "unavailable" if socket_count is None else "%d (%s)" % (
+        socket_count, _socket_severity(socket_count)
+    )
+    lines = [
+        "Model: %s" % ("ready" if model_ready else "unavailable"),
+        "QuestionGate: %s" % qg,
+        "Ecosystem TCP connections: %s" % sockets,
+    ]
+    port_summary = "unavailable" if listeners is None else "%d (%s)" % (
+        len(listeners), ", ".join(str(port) for port in sorted(listeners)) or "none"
+    )
+    lines.append("Listening ecosystem ports: %s" % port_summary)
+    if processes is None:
+        lines.append("Listener processes / CPU / RSS: unavailable")
+    else:
+        sampled, total, cpu, rss, stopped = processes
+        lines.append("Listener processes: %d/%d sampled; %d stopped/zombie" % (sampled, total, stopped))
+        lines.append("Listener CPU: %.1f%% (100%% = one core); RSS sum: %.0f MiB" % (cpu, rss / 1024))
+
+    if splash is None:
+        lines.extend((
+            "Model engine: unavailable",
+            "Active tasks / queue: unavailable",
+            "Request duration / first-token latency: unavailable",
+        ))
+        return "\n".join(lines)
+
+    health, status, _ = splash
+    engine_ready = status.get("ready")
+    lines.append("Model engine: %s" % (
+        "ready" if engine_ready is True else "not ready" if engine_ready is False else "unavailable"
+    ))
+    queue = status.get("queue") if isinstance(status.get("queue"), dict) else {}
+    latency = status.get("latency") if isinstance(status.get("latency"), dict) else {}
+    memory = status.get("memory") if isinstance(status.get("memory"), dict) else {}
+    transport = status.get("transport") if isinstance(status.get("transport"), dict) else {}
+    active = _number(status.get("activeRequests"))
+    queued = _number(queue.get("queued"))
+    prefill = _number(queue.get("prefilling"))
+    decode = _number(queue.get("decoding"))
+    def show(value):
+        return str(value) if value is not None else "unavailable"
+    lines.append("Active tasks: %s; queued: %s; prefilling: %s; decoding: %s" % (
+        show(active), show(queued), show(prefill), show(decode)
+    ))
+    p50, p95, samples = (_number(latency.get(key)) for key in ("ttftP50", "ttftP95", "samples"))
+    if p50 is not None and samples is not None and samples > 0:
+        p95_text = "%.0f ms" % p95 if p95 is not None else "unavailable"
+        lines.append("First-token latency: p50 %.0f ms; p95 %s (%s samples)" % (p50, p95_text, samples))
+    else:
+        lines.append("First-token latency: no samples" if samples == 0 else "First-token latency: unavailable")
+    if duration is None:
+        lines.append("Request duration (including queue): unavailable")
+    elif duration[0] == 0:
+        lines.append("Request duration: no samples")
+    else:
+        lines.append("Request duration (including queue): avg %.2fs (%d samples)" % (
+            duration[1] / duration[0], duration[0]
+        ))
+    lines.append("Memory pressure: %s; thermal: %s" % (
+        memory.get("pressure", "unavailable"), memory.get("thermalState", "unavailable")
+    ))
+    fetched = _number(status.get("fetchedAt"))
+    if fetched is not None:
+        age = max(0, int(time.time() - fetched / 1000))
+        lines.append("Splash status age: %ds%s" % (
+            age, " (stale)" if age > 90 or transport.get("statusStale") is True else ""
+        ))
+    probe = _number(health.get("lastProbeMs"))
+    if probe is not None:
+        lines.append("QuestionGate Splash probe: %.0f ms" % probe)
+    return "\n".join(lines)
 
 
 def _health_icon(colors):
@@ -146,8 +311,12 @@ class SplashController(rumps.App):
         self._qg_healthy = False
         self._socket_count = None
         self._socket_error = None
+        self._process_error = None
+        self._splash_error = None
+        self._duration_error = None
         self._blink = False
         self._icon_colors = None
+        self._tooltip_applied = False
         self._update_status()
         self._start_timer()
 
@@ -300,6 +469,15 @@ class SplashController(rumps.App):
         if hasattr(self, "_nsapp"):
             self._nsapp.setStatusBarIcon()
 
+    def _set_tooltip(self, text):
+        if hasattr(self, "_nsapp") and hasattr(self._nsapp, "nsstatusitem"):
+            button = self._nsapp.nsstatusitem.button()
+            if button is not None:
+                button.setToolTip_(text)
+                if not self._tooltip_applied:
+                    self._log("Health tooltip enabled")
+                    self._tooltip_applied = True
+
     def _update_status(self, sender=None):
         try:
             ready = self._is_model_ready()
@@ -335,8 +513,10 @@ class SplashController(rumps.App):
             self.qg_stop_item.enabled = qg_up
             self.qg_restart_item.enabled = True
 
+            listeners = None
+            processes = None
             try:
-                self._socket_count = _ecosystem_socket_count()
+                self._socket_count, listeners = _ecosystem_sockets()
                 self._socket_error = None
                 severity = _socket_severity(self._socket_count)
                 self.socket_item.title = "🔌 Ecosystem sockets · %d (%s)" % (self._socket_count, severity)
@@ -346,7 +526,38 @@ class SplashController(rumps.App):
                 if str(error) != self._socket_error:
                     self._log("Socket count unavailable: %s" % error)
                 self._socket_error = str(error)
+            if listeners is not None:
+                try:
+                    pids = {pid for port_pids in listeners.values() for pid in port_pids}
+                    processes = _sample_processes(pids)
+                    self._process_error = None
+                except (OSError, subprocess.SubprocessError, RuntimeError) as error:
+                    if str(error) != self._process_error:
+                        self._log("Process stats unavailable: %s" % error)
+                    self._process_error = str(error)
+
+            splash = None
+            duration = None
+            if qg_up:
+                try:
+                    splash = _splash_stats()
+                    self._splash_error = None
+                except (OSError, ValueError, RuntimeError) as error:
+                    if str(error) != self._splash_error:
+                        self._log("Splash stats unavailable: %s" % error)
+                    self._splash_error = str(error)
+            if splash is not None:
+                try:
+                    duration = _request_duration(splash[2])
+                    self._duration_error = None
+                except (OSError, ValueError, RuntimeError) as error:
+                    if str(error) != self._duration_error:
+                        self._log("Request duration unavailable: %s" % error)
+                    self._duration_error = str(error)
             self._render_icon()
+            self._set_tooltip(_health_tooltip(
+                glyph_ready, qg_up, qg_healthy, self._socket_count, listeners, processes, splash, duration
+            ))
 
             healthy, detail = self._sentinel_state()
             self._sentinel_url = SENTINEL_API + "/" if healthy else None

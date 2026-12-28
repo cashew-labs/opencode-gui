@@ -196,7 +196,10 @@ health segments. Its menu shows the socket count, which
 deduplicates TCP connections involving ports 4196 and 8000–8004, excluding
 listeners and closed sockets. Counts above 50 warn, above 100 are very high,
 and above 500 blink to request investigation. An unavailable count appears as
-`?`, not zero. The menu-bar controller requires `rumps` and `lsof`.
+`?`, not zero. Hover over the icon for status, listener CPU and memory, active
+and queued tasks, first-token latency, and telemetry age. Splash does not report
+per-request processing time; the tooltip reports mean HTTP request duration,
+including queue time. The menu-bar controller requires `rumps` and `lsof`.
 
 - **Three vertical tabs** in the activity bar container: **OpenCode** (chat/session
   view for the current workspace namespace), **QuestionGate** (questions,
