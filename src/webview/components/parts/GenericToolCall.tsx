@@ -2,7 +2,7 @@ import { createMemo, type Accessor } from "solid-js";
 import type { MessagePart, Permission, ToolState } from "../../types";
 import { ToolCallTemplate } from "./ToolCallTemplate";
 import { GenericToolIcon } from "./ToolCallIcons";
-import { usePermission, ErrorFooter } from "./ToolCallHelpers";
+import { usePermission, ErrorFooter, ToolStatusChip } from "./ToolCallHelpers";
 
 interface GenericToolCallProps {
   part: MessagePart;
@@ -40,6 +40,7 @@ export function GenericToolCall(props: GenericToolCallProps) {
 
   const Header = () => (
     <span class="tool-header-text">
+      <ToolStatusChip status={state().status} time={state().time} />
       <span class="tool-text">{displayText()}</span>
     </span>
   );
@@ -53,6 +54,7 @@ export function GenericToolCall(props: GenericToolCallProps) {
       output={state().output ? Output : undefined}
       footer={state().error ? () => <ErrorFooter error={state().error} /> : undefined}
       isPending={props.part.state?.status === "pending"}
+      running={state().status === "running"}
       needsPermission={!!permission()}
       permission={permission()}
       onPermissionResponse={(response) => {

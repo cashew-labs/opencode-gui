@@ -140,3 +140,46 @@ export function ErrorFooter(props: { error?: unknown }) {
     </Show>
   );
 }
+
+/**
+ * Status chip for tool cards: pulsing dot while the command runs, "done"
+ * with the measured duration once it finishes, "failed" on error. Renders
+ * inside the card header so the user can see at a glance whether a command
+ * is executing, has finished, or blew up — and for how long it took.
+ */
+export function ToolStatusChip(props: {
+  status?: string;
+  time?: { start?: number; end?: number };
+}) {
+  const status = () => props.status ?? "pending";
+  const duration = createMemo(() => {
+    const t = props.time;
+    if (!t?.start || !t?.end || t.end < t.start) return null;
+    const ms = t.end - t.start;
+    return ms < 1000 ? `${ms}ms` : `${(ms / 1000).toFixed(1)}s`;
+  });
+  const label = createMemo(() => {
+    switch (status()) {
+      case "running":
+        return "running";
+      case "completed":
+        return "done";
+      case "error":
+        return "failed";
+      default:
+        return "queued";
+    }
+  });
+
+  return (
+    <span class={`tool-status tool-status--${status()}`}>
+      <Show when={status() === "running"}>
+        <span class="tool-status__dot" />
+      </Show>
+      <span class="tool-status__label">{label()}</span>
+      <Show when={duration()}>
+        <span class="tool-status__time">{duration()}</span>
+      </Show>
+    </span>
+  );
+}

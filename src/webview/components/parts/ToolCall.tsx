@@ -43,7 +43,7 @@ export function ToolCall(props: ToolCallProps) {
       <Match when={tool() === "glob"}>
         <GlobToolCall {...props} />
       </Match>
-      <Match when={tool() === "bash"}>
+      <Match when={tool() === "bash" || tool() === "shell"}>
         <BashToolCall {...props} />
       </Match>
       <Match when={tool() === "list"}>

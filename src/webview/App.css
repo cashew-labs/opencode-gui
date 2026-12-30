@@ -236,6 +236,48 @@ body {
   flex-shrink: 0;
 }
 
+/* Processing duration shown right above the composer while a turn runs:
+   "waiting on Splash" until assistant output starts, then "working", with a
+   live elapsed clock so the user can see the turn is still alive. */
+.processing-indicator {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-xs);
+  padding: 0 4px;
+  font-size: 11px;
+  color: var(--description-foreground);
+}
+
+.processing-indicator__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background-color: var(--description-foreground);
+}
+
+.processing-indicator__dot--waiting {
+  opacity: 0.45;
+}
+
+.processing-indicator__dot--working {
+  animation: processing-indicator-pulse 1.2s ease-in-out infinite;
+}
+
+.processing-indicator__time {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes processing-indicator-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
 .input-attachments {
   display: flex;
   flex-wrap: wrap;
@@ -795,6 +837,79 @@ body {
 
 .tool-output--bash {
   font-size: var(--font-size-small);
+}
+
+/* Tool status chip (running / done / failed) shown in the card header so the
+   user can see a command executing, finished, or errored at a glance. */
+.tool-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border: 1px solid var(--border-color-muted);
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 1.4;
+  color: var(--description-foreground);
+}
+
+.tool-status__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: processing-indicator-pulse 1.2s ease-in-out infinite;
+}
+
+.tool-status--running {
+  color: var(--foreground);
+  border-color: var(--border-color);
+}
+
+.tool-status--completed {
+  color: var(--description-foreground);
+}
+
+.tool-status--error {
+  color: var(--error-foreground);
+  border-color: var(--error-foreground);
+}
+
+.tool-status__time {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.8;
+}
+
+/* Command line in a tool header: single line, ellipsized, full text on hover. */
+.tool-text--cmd {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tool-header-text {
+  min-width: 0;
+  align-items: center;
+}
+
+/* Output block: the command line sits above its output so the result always
+   carries the command that produced it. */
+.tool-output-block {
+  display: flex;
+  flex-direction: column;
+}
+
+.tool-output__cmd {
+  padding: 2px var(--spacing-md);
+  border-bottom: 1px solid var(--border-color-muted);
+  font-family: var(--font-family);
+  font-size: var(--font-size-small);
+  color: var(--description-foreground);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .tool-footer {

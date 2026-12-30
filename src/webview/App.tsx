@@ -186,6 +186,13 @@ function App() {
   const [inFlightMessage, setInFlightMessage] = createSignal<InFlightMessage | null>(null);
   // Retry state for the in-flight message: auto-retry timer + manual retry.
   const [retryState, setRetryState] = createSignal<RetryState | null>(null);
+
+  // Processing-duration indicator: start stamp for the in-flight turn, the
+  // last assistant-activity stamp, and a ticker so the clock moves while a
+  // turn runs (see processingIndicator below).
+  const [turnStartedAt, setTurnStartedAt] = createSignal<number | null>(null);
+  const [turnActivityAt, setTurnActivityAt] = createSignal(0);
+  const [nowTick, setNowTick] = createSignal(Date.now());
   
   // Editor methods for managing content
   let editorMethods: TiptapEditorMethods | null = null;
@@ -386,6 +393,58 @@ function App() {
   const fileChanges = sync.fileChanges;
   const isThinking = sync.isThinking;
   const sessionError = sync.sessionError;
+
+  // Processing-duration indicator plumbing. turnStartedAt brackets the
+  // in-flight turn (set when an in-flight message appears, cleared when it
+  // resolves); turnActivityAt stamps the last assistant-activity change so
+  // the indicator can say "waiting on Splash" before the first assistant
+  // output and "working" once tokens/tools start landing. nowTick keeps the
+  // elapsed clock moving while a turn runs.
+  createEffect(() => {
+    const inflight = inFlightMessage();
+    if (inflight && turnStartedAt() === null) {
+      setTurnStartedAt(Date.now());
+      setTurnActivityAt(0);
+    } else if (!inflight && turnStartedAt() !== null) {
+      setTurnStartedAt(null);
+    }
+  });
+
+  createEffect(() => {
+    if (turnStartedAt() === null) return;
+    const timer = setInterval(() => setNowTick(Date.now()), 500);
+    onCleanup(() => clearInterval(timer));
+  });
+
+  // Assistant-activity signature: any new or changed assistant message/part
+  // flips the indicator from "waiting on Splash" to "working". The signature
+  // is kept in a plain variable so the turn's own start does not count as
+  // activity (previous turns' assistant messages are already in the list).
+  let lastActivitySig = "";
+  createEffect(() => {
+    const list = messages();
+    const sig = list
+      .filter((m) => m.type === "assistant")
+      .map((m) => `${m.id}:${m.text?.length ?? 0}:${(sync.getParts(m.id)?.length ?? 0)}`)
+      .join("|");
+    if (turnStartedAt() === null) {
+      lastActivitySig = sig;
+      return;
+    }
+    if (sig !== lastActivitySig) {
+      lastActivitySig = sig;
+      setTurnActivityAt(Date.now());
+    }
+  });
+
+  const processingIndicator = createMemo(() => {
+    const started = turnStartedAt();
+    if (started === null) return null;
+    return {
+      phase: turnActivityAt() > 0 ? ("working" as const) : ("waiting" as const),
+      elapsedMs: nowTick() - started,
+    };
+  });
 
   const selectionAttachments = () => selectionAttachmentsBySession().get(sessionKey()) || [];
   const imageAttachments = () => imageAttachmentsBySession().get(sessionKey()) || [];
@@ -1381,8 +1440,22 @@ function App() {
   const handleNewSession = async () => {
     if (!sync.isReady()) return;
     try {
-      const res = await createSession(resolveAgentId(defaultAgent()));
-      const newSession = unwrapSession(res?.data);
+      // TODO(new-conversation): the "+" button is the only way to start a
+      // brand-new conversation and it is not fully trustworthy — when the
+      // persisted default agent is unknown to the server the create call
+      // fails and no session starts. Retry without the agent below, but we
+      // still need a first-class "new conversation" affordance that cannot
+      // fail silently (see AGENTS.md "Known gaps").
+      const agent = resolveAgentId(defaultAgent());
+      let res = await createSession(agent);
+      let newSession = unwrapSession(res?.data);
+      if (!newSession?.id && agent) {
+        // The persisted default agent may not exist on this server; retry
+        // with the server default so "+" always starts a new session.
+        logger.info("[App] create session with agent failed; retrying without agent", { agent });
+        res = await createSession(null);
+        newSession = unwrapSession(res?.data);
+      }
       if (!newSession?.id) {
         const errorMessage = res.error ? getSdkErrorMessage(res.error) : "Server returned no session ID";
         logger.error("[App] Failed to create session", { error: errorMessage });
@@ -1646,6 +1719,7 @@ function App() {
           onQueue={handleQueueMessage}
           disabled={!sync.isReady()}
           isThinking={isThinking()}
+          processing={processingIndicator()}
           selectedAgent={selectedAgent()}
           agents={agents()}
           onAgentChange={handleAgentChange}
@@ -1772,6 +1846,7 @@ function App() {
           onQueue={handleQueueMessage}
           disabled={!sync.isReady()}
           isThinking={isThinking()}
+          processing={processingIndicator()}
           selectedAgent={selectedAgent()}
           agents={agents()}
           onAgentChange={handleAgentChange}

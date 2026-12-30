@@ -18,6 +18,8 @@ export interface ToolCallTemplateProps {
   isLight?: boolean;
   defaultOpen?: boolean;
   isPending?: boolean;
+  /** True while the tool is executing: the card auto-opens and stays expandable. */
+  running?: boolean;
   needsPermission?: boolean;
   permission?: Permission;
   onPermissionResponse?: (response: "once" | "always" | "reject") => void;
@@ -99,12 +101,20 @@ export function ToolCallTemplate(props: ToolCallTemplateProps) {
   );
 
   const hasOutput = () => !!props.output;
+  // The card is expandable once there is output OR while the tool runs, so a
+  // running command can be collapsed/expanded and its partial output seen.
+  const expandable = () => hasOutput() || !!props.running;
 
   // Auto-focus when permission prompt appears
   createEffect(() => {
     if (props.needsPermission) {
       toolCallRef()?.focus();
     }
+  });
+
+  // Keep a running tool open so partial output is visible as it arrives.
+  createEffect(() => {
+    if (props.running) setIsOpen(true);
   });
 
   const handlePermissionResponse = (response: "once" | "always" | "reject") => {
@@ -142,14 +152,14 @@ export function ToolCallTemplate(props: ToolCallTemplateProps) {
           {/* Tool header */}
           <div
             class="tool-header"
-            onClick={() => hasOutput() && setIsOpen(!isOpen())}
-            style={{ cursor: hasOutput() ? "pointer" : "default" }}
+            onClick={() => expandable() && setIsOpen(!isOpen())}
+            style={{ cursor: expandable() ? "pointer" : "default" }}
           >
             <span class="tool-icon">
               <props.icon />
             </span>
             <props.header />
-            <Show when={hasOutput()}>
+            <Show when={hasOutput() || isOpen()}>
               <span class="tool-icon">
                 <ChevronDownIcon isOpen={isOpen()} />
               </span>

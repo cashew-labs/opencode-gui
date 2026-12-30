@@ -207,3 +207,14 @@ three-way interplay; every step below maps to code in this repo:
 9. **Workspace todos** — todos with their assigned agents are pushed to the
    chat UI (`sc-todos`); each finished agent loop attaches its id to open
    todos, and the UI can toggle statuses.
+
+## Known gaps
+
+- **No trustworthy "new conversation" affordance.** The OpenCode tab's `+`
+  button (TopBar → `NewSessionButton` → `handleNewSession`) is the only way to
+  start a brand-new conversation, and it does not reliably initiate one: when
+  the persisted default agent is unknown to the server the create call fails
+  and no session starts (a retry without the agent now papers over that case,
+  but failures still surface only as a session-error alert). We need a
+  first-class "new conversation" action that cannot fail silently and that
+  resets the composer, queue, and in-flight state up front.

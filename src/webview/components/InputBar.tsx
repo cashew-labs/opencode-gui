@@ -29,6 +29,12 @@ interface InputBarProps {
   onDropImages: (event: DragEvent) => void;
   onFileMentionClick?: (filePath: string) => void;
   editorRef?: (methods: TiptapEditorMethods) => void;
+  /**
+   * Processing duration shown right above the textarea while a turn runs:
+   * "waiting on Splash" until the first assistant activity, then "working",
+   * with an elapsed clock so the user can see the turn is still alive.
+   */
+  processing?: { phase: "waiting" | "working"; elapsedMs: number } | null;
 }
 
 interface InputAttachment {
@@ -150,8 +156,30 @@ export function InputBar(props: InputBarProps) {
   const showSubmitButton = () => !props.isThinking || hasText();
   const showStopButton = () => props.isThinking && !hasText();
 
+  const formatElapsed = (ms: number) => {
+    const total = Math.max(0, Math.floor(ms / 1000));
+    const minutes = Math.floor(total / 60);
+    const seconds = total % 60;
+    return `${minutes}:${seconds.toString().padStart(2, "0")}`;
+  };
+
   return (
     <div class="input-bar-wrapper">
+      <Show when={props.processing}>
+        {(processing) => (
+          <div class="processing-indicator" role="status" aria-live="polite">
+            <span
+              class={`processing-indicator__dot processing-indicator__dot--${processing().phase}`}
+            />
+            <span class="processing-indicator__label">
+              {processing().phase === "waiting" ? "waiting on Splash" : "working"}
+            </span>
+            <span class="processing-indicator__time">
+              {formatElapsed(processing().elapsedMs)}
+            </span>
+          </div>
+        )}
+      </Show>
       <Show when={props.queuedMessages.length > 0}>
         <div class="queued-messages">
           <For each={props.queuedMessages}>
