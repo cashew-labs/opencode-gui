@@ -782,6 +782,15 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
       const requestHeaders: Record<string, string> = {
         ...(init?.headers ?? {}),
       };
+      // The webview serializes its Headers via forEach, which lowercases keys,
+      // so a webview-attached Authorization arrives as "authorization". The
+      // host then adds its own "Authorization". node/Electron fetch sends BOTH
+      // and the OpenCode server rejects a request carrying two Authorization
+      // headers (even with identical values) with 401. Strip any incoming
+      // authorization header (any case) so exactly one survives.
+      for (const key of Object.keys(requestHeaders)) {
+        if (key.toLowerCase() === "authorization") delete requestHeaders[key];
+      }
       const auth = opencodeAuthHeader();
       if (auth) requestHeaders["Authorization"] = auth;
       // MessageId retry protocol: when the request body carries a message_id

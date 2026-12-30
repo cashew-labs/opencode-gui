@@ -106,6 +106,12 @@ export async function proxyFetch(
     } else if (reqHeaders) {
       Object.assign(headers, reqHeaders as Record<string, string>);
     }
+    // The host proxy attaches its own Authorization header. Drop any
+    // webview-attached one (any case) so the request never carries two
+    // Authorization headers — the OpenCode server rejects duplicates with 401.
+    for (const key of Object.keys(headers)) {
+      if (key.toLowerCase() === "authorization") delete headers[key];
+    }
 
     vscode.postMessage({
       type: "proxyFetch",
