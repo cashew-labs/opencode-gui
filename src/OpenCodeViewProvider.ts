@@ -24,6 +24,7 @@ import {
 } from "./transport/SseClient";
 
 const LAST_AGENT_KEY = "opencode.lastUsedAgent";
+const DRAFTS_KEY = "opencode.chatDrafts";
 const LAST_SESSION_KEY_PREFIX = "opencode.lastSessionId.";
 
 function sessionKey(workspaceRoot: string | undefined): string {
@@ -215,6 +216,32 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
             );
           }
         }
+        break;
+      }
+      case "draft-request": {
+        const record =
+          this._globalState.get<Record<string, { text: string; content?: unknown }>>(DRAFTS_KEY) ?? {};
+        const entry = record[message.key];
+        this.sendHostMessage({
+          type: "draft",
+          key: message.key,
+          text: entry?.text ?? "",
+          content: entry?.content,
+        });
+        break;
+      }
+      case "draft-save": {
+        const record =
+          this._globalState.get<Record<string, { text: string; content?: unknown }>>(DRAFTS_KEY) ?? {};
+        record[message.key] = { text: message.text, content: message.content };
+        await this._globalState.update(DRAFTS_KEY, record);
+        break;
+      }
+      case "draft-clear": {
+        const record =
+          this._globalState.get<Record<string, { text: string; content?: unknown }>>(DRAFTS_KEY) ?? {};
+        delete record[message.key];
+        await this._globalState.update(DRAFTS_KEY, record);
         break;
       }
       case "message-track":

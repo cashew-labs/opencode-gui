@@ -310,6 +310,13 @@ export const HostMessageSchema = z.discriminatedUnion("type", [
     type: z.literal("opencode-config"),
     questionsSection: z.boolean(),
   }),
+  // A persisted composer draft for a session key (host → webview).
+  z.object({
+    type: z.literal("draft"),
+    key: z.string(),
+    text: z.string(),
+    content: z.unknown().optional(),
+  }),
 ]);
 export type HostMessage = z.infer<typeof HostMessageSchema>;
 
@@ -357,6 +364,23 @@ export const WebviewMessageSchema = z.discriminatedUnion("type", [
     requestId: z.string(),
     decision: z.enum(["respond", "cancel", "quit"]),
     answers: z.array(z.array(z.string())).optional(),
+  }),
+  // Composer draft persistence: the webview saves/clears/requests the
+  // per-session draft text + editor JSON through the extension host so it
+  // survives conversation switches, webview reloads, and VS Code restarts.
+  z.object({
+    type: z.literal("draft-save"),
+    key: z.string(),
+    text: z.string(),
+    content: z.unknown().optional(),
+  }),
+  z.object({
+    type: z.literal("draft-clear"),
+    key: z.string(),
+  }),
+  z.object({
+    type: z.literal("draft-request"),
+    key: z.string(),
   }),
   // MessageId retry protocol: register/refresh a messageId with QuestionGate
   // so timeouts can be retried with cached partial events instead of

@@ -139,6 +139,26 @@ function App() {
   const [defaultAgent, setDefaultAgent] = createSignal<string | null>(null);
   const [drafts, setDrafts] = createSignal<Map<string, string>>(new Map());
   const [draftContents, setDraftContents] = createSignal<Map<string, any>>(new Map()); // TipTap JSON content
+  // Debounced host-side draft persistence so the composer text survives
+  // conversation switches, webview reloads, and VS Code restarts. Empty text
+  // clears the saved draft (successful submissions clear via setInput("")).
+  let draftSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  const persistDraft = (key: string, text: string) => {
+    if (draftSaveTimer) clearTimeout(draftSaveTimer);
+    draftSaveTimer = setTimeout(() => {
+      draftSaveTimer = null;
+      if (text.length === 0) {
+        vscode.postMessage({ type: "draft-clear", key });
+      } else {
+        vscode.postMessage({
+          type: "draft-save",
+          key,
+          text,
+          content: draftContents().get(key),
+        });
+      }
+    }, 250);
+  };
   const [sessionAgents, setSessionAgents] = createSignal<Map<string, string>>(new Map());
   const [selectionAttachmentsBySession, setSelectionAttachmentsBySession] = createSignal<
     Map<string, SelectionAttachment[]>
@@ -192,6 +212,14 @@ function App() {
 
   // Get the current session key for drafts/agents
   const sessionKey = () => sync.currentSessionId() || NEW_SESSION_KEY;
+
+  // Request the persisted draft for the current session when the view becomes
+  // ready or the session changes (conversation switch / webview reload), so
+  // the composer text is restored from the host's globalState.
+  createEffect(() => {
+    if (!sync.isReady()) return;
+    vscode.postMessage({ type: "draft-request", key: sessionKey() });
+  });
 
   const getSdkErrorMessage = (error: unknown): string => {
     if (typeof error === "string" && error.length > 0) return error;
@@ -302,6 +330,7 @@ function App() {
         // Editor might not be ready yet
       }
     }
+    persistDraft(key, value);
   };
 
   // Current agent for the active session.
@@ -889,6 +918,26 @@ function App() {
     };
     window.addEventListener("message", handleMcpQuestions);
     onCleanup(() => window.removeEventListener("message", handleMcpQuestions));
+
+    // Persisted composer drafts restored from the host's globalState.
+    const handleDraftMessage = (event: MessageEvent) => {
+      const parsed = parseHostMessage(event.data);
+      if (!parsed || parsed.type !== "draft") return;
+      setDrafts((prev) => {
+        const next = new Map(prev);
+        next.set(parsed.key, parsed.text);
+        return next;
+      });
+      if (parsed.content !== undefined) {
+        setDraftContents((prev) => {
+          const next = new Map(prev);
+          next.set(parsed.key, parsed.content);
+          return next;
+        });
+      }
+    };
+    window.addEventListener("message", handleDraftMessage);
+    onCleanup(() => window.removeEventListener("message", handleDraftMessage));
   });
 
   // Automatic retry: when the in-flight message has had no activity for
