@@ -89,11 +89,20 @@ function createSync() {
         messageToSession.delete(msg.id);
       }
     }
+    const changed = prevId !== id;
     setCurrentSessionIdInternal(id);
     // Persist the active session so the conversation survives webview reloads
     // (e.g. when toggling focus away from the OpenCode view and back).
     if (hasVscodeApi) {
       vscode.postMessage({ type: "session-changed", sessionId: id });
+    }
+    // Reload the historical conversation for the newly selected session: the
+    // store only ever holds the active session's messages (the previous ones
+    // were just deleted above), so without this the switcher would show an
+    // empty conversation until the next SSE event or bootstrap. bootstrap()
+    // reads currentSessionId() synchronously, so it must run after the set.
+    if (changed && sdk.isReady()) {
+      void bootstrap();
     }
   }
 
@@ -251,9 +260,18 @@ function createSync() {
         });
 
         if (thisToken !== bootstrapToken) {
+          logger.info("[Sync] Bootstrap commit dropped: superseded by a newer bootstrap", {
+            sessionId,
+            thisToken,
+            currentToken: bootstrapToken,
+          });
           return;
         }
         if (startedForSession && startedForSession !== currentSessionId()) {
+          logger.info("[Sync] Bootstrap commit dropped: session changed mid-fetch", {
+            startedForSession,
+            currentSessionId: currentSessionId(),
+          });
           return;
         }
 

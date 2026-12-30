@@ -1271,8 +1271,21 @@ function App() {
     setEditingText("");
     
     // Set session and bootstrap to load messages
+    logger.info("[App] session select: reloading conversation history", { sessionId });
     sync.setCurrentSessionId(sessionId);
     await sync.bootstrap();
+    const loaded = sync.messages().length;
+    logger.info("[App] session select: history reload finished", {
+      sessionId,
+      currentSessionId: sync.currentSessionId(),
+      loadedMessages: loaded,
+    });
+    if (loaded === 0) {
+      logger.warn("[App] session select: loaded history is empty for the selected session", {
+        sessionId,
+        hint: "check [Bootstrap] Fetched messages / Failed to load session messages lines above",
+      });
+    }
   };
 
   const handleNewSession = async () => {
