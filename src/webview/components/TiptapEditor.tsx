@@ -3,6 +3,7 @@ import { createEditor, EditorContent } from "tiptap-solid";
 import Document from "@tiptap/extension-document";
 import Paragraph from "@tiptap/extension-paragraph";
 import Text from "@tiptap/extension-text";
+import HardBreak from "@tiptap/extension-hard-break";
 import type { JSONContent } from "@tiptap/core";
 import { FileMention } from "../extensions/FileMention";
 import { createFileMentionSuggestion, type MentionSources } from "../utils/mentionSuggestion";
@@ -49,6 +50,7 @@ export function TiptapEditor(props: TiptapEditorProps) {
       Document,
       Paragraph,
       Text,
+      HardBreak,
       FileMention.configure({
         suggestion: (() => {
           const baseSuggestion = createFileMentionSuggestion({
@@ -106,13 +108,13 @@ export function TiptapEditor(props: TiptapEditorProps) {
         // Shift+Enter always inserts a hard break (newline), regardless of
         // keymap or suggestion state.
         if (event.key === "Enter" && event.shiftKey && !event.metaKey && !event.ctrlKey) {
+          // Shift+Enter inserts a hard break (newline) via the HardBreak
+          // extension's node; the plain-Enter branch above handles submit.
           event.preventDefault();
           const { state, dispatch } = view;
           const hardBreak = state.schema.nodes.hardBreak;
           if (hardBreak) {
             dispatch(state.tr.replaceSelectionWith(hardBreak.create()));
-          } else {
-            dispatch(state.tr.replaceSelectionWith(state.schema.nodes.text("\n")));
           }
           return true;
         }
