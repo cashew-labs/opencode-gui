@@ -79,11 +79,9 @@ function reasonChip(reason: IdleReason): { label: string; title: string; class: 
         class: "session-reason session-reason--waiting",
       };
     case "retrying":
-      return {
-        label: `retry ${reason.attempt}`,
-        title: `Retrying: ${reason.message}`,
-        class: "session-reason session-reason--retry",
-      };
+      // Hidden on purpose: the retry status line kept stealing focus during
+      // long turns; the retry button in the loading indicator remains.
+      return null;
     case "error":
       return {
         label: "error",

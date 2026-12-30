@@ -47,11 +47,6 @@ export function ThinkingIndicator(props: ThinkingIndicatorProps) {
         <Show when={retryInfo()}>
           {(info) => (
             <span class="retry-indicator">
-              <span class="retry-indicator-text">
-                {info().attempts > 0
-                  ? `retrying (attempt ${info().attempts}) — auto-retry in ${info().secondsToAuto}s`
-                  : `waiting on model — auto-retry in ${info().secondsToAuto}s`}
-              </span>
               <button
                 type="button"
                 class="retry-button"

@@ -125,7 +125,7 @@ export function respondToCopilotRequest(
   directory: string,
   requestId: string,
   decision: "respond" | "cancel" | "quit",
-  answers?: string[]
+  answers?: string[] | string[][],
 ): void {
   const id = requestId.startsWith("mcp:") ? requestId.slice(4) : "";
   if (!requestIdPattern.test(id)) throw new Error("Invalid Copilot MCP request ID.");
@@ -138,12 +138,19 @@ export function respondToCopilotRequest(
     }
     throw error;
   }
+  // The Questions view and inline cards send one answer array per question
+  // (string[][]); the MCP response schema expects a flat string[]. Flatten a
+  // single level so both surfaces validate.
+  const flat =
+    Array.isArray(answers) && answers.some((a) => Array.isArray(a))
+      ? (answers as unknown as string[][]).flat()
+      : answers;
   const responseDirectory = path.join(root, "responses");
   fs.mkdirSync(responseDirectory, { recursive: true, mode: 0o700 });
   const destination = path.join(responseDirectory, `${id}.json`);
   const temp = path.join(responseDirectory, `${id}.${crypto.randomUUID()}.tmp`);
   try {
-    fs.writeFileSync(temp, JSON.stringify({ id, decision, ...(answers ? { answers } : {}) }), { flag: "wx", mode: 0o600 });
+    fs.writeFileSync(temp, JSON.stringify({ id, decision, ...(flat ? { answers: flat } : {}) }), { flag: "wx", mode: 0o600 });
     fs.linkSync(temp, destination);
   } finally {
     if (fs.existsSync(temp)) fs.unlinkSync(temp);

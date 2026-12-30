@@ -32,7 +32,12 @@ export const askInputSchema = questionSchema.extend({
 const responseSchema = z.object({
   id: z.string().uuid(),
   decision: z.enum(["respond", "cancel", "quit"]),
-  answers: z.array(z.string()).optional()
+  // Surfaces that answer per-question send string[][]; accept both and
+  // normalize to the flat string[] the rest of the protocol uses.
+  answers: z
+    .array(z.union([z.string(), z.array(z.string())]))
+    .optional()
+    .transform((answers) => (answers ? (answers.flat() as string[]) : answers)),
 }).strict();
 
 export type AskInput = z.infer<typeof askInputSchema>;
@@ -153,7 +158,12 @@ export async function writeResponse(workspace: string, response: QuestionGateRes
 
 export function validateResponse(response: QuestionGateResponse, question: QuestionGateRequest["question"]): void {
   if (response.decision !== "respond") return;
-  const answers = response.answers;
+  // Surfaces that answer per-question send string[][]; normalize to the flat
+  // string[] the schema expects before validating.
+  const answers =
+    Array.isArray(response.answers) && response.answers.some((a) => Array.isArray(a))
+      ? (response.answers as unknown as string[][]).flat()
+      : response.answers;
   if (!answers?.length || answers.some((answer) => !answer.trim())) {
     throw new Error("A response must contain at least one non-blank answer");
   }
