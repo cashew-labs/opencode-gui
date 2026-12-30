@@ -99,36 +99,21 @@ export function createOpenCode() {
   logger.info("[createOpenCode] hook initialized", { hasVscodeApi, isReady: isReady() });
 
   onMount(() => {
-    // Check for standalone config (for E2E tests / web app)
-    const globalConfig = (window as { OPENCODE_CONFIG?: GlobalConfig }).OPENCODE_CONFIG;
-    logger.info("[createOpenCode] onMount", { hasGlobalConfig: !!globalConfig?.serverUrl, globalConfigServerUrl: globalConfig?.serverUrl });
-    if (globalConfig?.serverUrl) {
-      const opencodeClient = createOpencodeClient({
-        baseUrl: globalConfig.serverUrl,
-        fetch: authorizedFetch(globalConfig.serverPassword, proxyFetch),
-        directory: globalConfig.workspaceRoot,
-      });
-      setClient(opencodeClient);
-      setServerUrl(globalConfig.serverUrl);
-      setServerPassword(globalConfig.serverPassword);
-      setIsReady(true);
-      if (globalConfig.workspaceRoot) {
-        setWorkspaceRoot(globalConfig.workspaceRoot);
-      }
-      return; // Skip VSCode handshake
-    }
-
+    // Register the host-message listener before the standalone early return
+    // so the harness (and tests) can drive the same init/host messages the
+    // extension sends inside VS Code; standalone pages otherwise never see
+    // them because the globalConfig branch below returns early.
     const handleMessage = (e: MessageEvent) => {
       const data = e.data;
       logger.info("[createOpenCode] message received", { type: data?.type, keys: data ? Object.keys(data) : [] });
-      
+
       // Handle error messages from host
       if (data?.type === "error") {
         logger.error("[OpenCode] Host error received", { message: data?.message });
         setHostError(data.message ?? "An unknown error occurred");
         return;
       }
-      
+
       // Support both legacy 'init' and future 'server-url' message types
       if (data?.type === "init" || data?.type === "server-url") {
         const url = data.serverUrl ?? data.url;
@@ -174,15 +159,36 @@ export function createOpenCode() {
       }
     };
 
-    window.addEventListener("message", handleMessage);
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("message", handleMessage);
+      onCleanup(() => {
+        window.removeEventListener("message", handleMessage);
+      });
+    }
+
+    // Check for standalone config (for E2E tests / web app)
+    const globalConfig = (window as { OPENCODE_CONFIG?: GlobalConfig }).OPENCODE_CONFIG;
+    logger.info("[createOpenCode] onMount", { hasGlobalConfig: !!globalConfig?.serverUrl, globalConfigServerUrl: globalConfig?.serverUrl });
+    if (globalConfig?.serverUrl) {
+      const opencodeClient = createOpencodeClient({
+        baseUrl: globalConfig.serverUrl,
+        fetch: authorizedFetch(globalConfig.serverPassword, proxyFetch),
+        directory: globalConfig.workspaceRoot,
+      });
+      setClient(opencodeClient);
+      setServerUrl(globalConfig.serverUrl);
+      setServerPassword(globalConfig.serverPassword);
+      setIsReady(true);
+      if (globalConfig.workspaceRoot) {
+        setWorkspaceRoot(globalConfig.workspaceRoot);
+      }
+      return; // Skip VSCode handshake
+    }
+
     logger.info("[createOpenCode] message listener registered, sending ready", { hasVscodeApi });
     if (hasVscodeApi) {
       vscode.postMessage({ type: "ready" });
     }
-
-    onCleanup(() => {
-      window.removeEventListener("message", handleMessage);
-    });
   });
 
   // High-level helper to send a prompt.

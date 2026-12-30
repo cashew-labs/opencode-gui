@@ -105,10 +105,56 @@ function resolveMessageText(parts: MessagePart[] | undefined, fallbackText: stri
   return extracted.length > 0 ? extracted : (fallbackText ?? "");
 }
 
+/**
+ * v2 server execution lifecycle: succeeded/failed/interrupted all mean
+ * the run finished, so clear thinking for the session (session.idle is
+ * the primary signal; these are belt-and-braces for missed events).
+ * These types are not in the SDK's Event union, so match on the raw type.
+ * They read `data`, not `properties`, so they also run for raw v2 envelopes
+ * that carry no properties.
+ */
+function applyExecutionLifecycle(event: Event, ctx: EventHandlerContext): void {
+  const { setStore, currentSessionId, sessionIdleCallbacks } = ctx;
+  const rawType = (event as { type?: string }).type;
+  if (
+    rawType !== "session.execution.succeeded" &&
+    rawType !== "session.execution.failed" &&
+    rawType !== "session.execution.interrupted"
+  ) {
+    return;
+  }
+  const data = (event as { data?: { sessionID?: string; error?: { message?: string; data?: { message?: string } } } }).data;
+  const sessionID = data?.sessionID ?? currentSessionId();
+  if (!sessionID) return;
+  logger.info("Session execution finished", {
+    type: rawType,
+    sessionID,
+    error: rawType === "session.execution.failed"
+      ? (data?.error?.message ?? data?.error?.data?.message ?? "unknown")
+      : undefined,
+  });
+  for (const callback of sessionIdleCallbacks) {
+    callback(sessionID);
+  }
+  setStore("thinking", sessionID, false);
+}
+
 export function applyEvent(event: Event, ctx: EventHandlerContext): void {
   const { store, setStore, currentSessionId, messageToSession, sessionIdleCallbacks } = ctx;
   
   logger.debug("Applying event", { type: event.type });
+
+  // v2 server envelopes arrive as { id, created, type, data } with no
+  // `properties`; every case in the switch below reads `properties`, so for
+  // those only the execution-lifecycle types (which read `data`) apply.
+  // Without this guard a colliding raw type (e.g. "message.updated") throws
+  // "Cannot read properties of undefined (reading 'info')" and rejects the
+  // whole event flush.
+  const properties = (event as { properties?: unknown }).properties;
+  if (properties === undefined || properties === null) {
+    applyExecutionLifecycle(event, ctx);
+    return;
+  }
 
   switch (event.type) {
     case "message.updated": {
@@ -677,35 +723,11 @@ export function applyEvent(event: Event, ctx: EventHandlerContext): void {
       break;
     }
 
-    // v2 server execution lifecycle: succeeded/failed/interrupted all mean
-    // the run finished, so clear thinking for the session (session.idle is
-    // the primary signal; these are belt-and-braces for missed events).
-    // These types are not in the SDK's Event union, so match on the raw type.
-    default: {
-      const rawType = (event as { type?: string }).type;
-      if (
-        rawType === "session.execution.succeeded" ||
-        rawType === "session.execution.failed" ||
-        rawType === "session.execution.interrupted"
-      ) {
-        const data = (event as { data?: { sessionID?: string; error?: { message?: string; data?: { message?: string } } } }).data;
-        const sessionID = data?.sessionID ?? currentSessionId();
-        if (sessionID) {
-          logger.info("Session execution finished", {
-            type: rawType,
-            sessionID,
-            error: rawType === "session.execution.failed"
-              ? (data?.error?.message ?? data?.error?.data?.message ?? "unknown")
-              : undefined,
-          });
-          for (const callback of sessionIdleCallbacks) {
-            callback(sessionID);
-          }
-          setStore("thinking", sessionID, false);
-        }
-      }
+    // v2 execution lifecycle types are not in the SDK's Event union; they
+    // are matched on the raw type inside applyExecutionLifecycle.
+    default:
+      applyExecutionLifecycle(event, ctx);
       break;
-    }
 
     case "server.instance.disposed":
       // Handled by sync.tsx separately

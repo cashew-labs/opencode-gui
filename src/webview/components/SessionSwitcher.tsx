@@ -192,6 +192,7 @@ export function SessionSwitcher(props: SessionSwitcherProps) {
         class={`session-item ${isChild ? "session-item--child" : ""} ${
           session.id === props.currentSessionId ? "current" : ""
         }`}
+        data-session-id={session.id}
         onClick={() => handleSessionClick(session.id)}
         title={chip()?.title}
       >

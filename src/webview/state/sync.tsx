@@ -12,6 +12,7 @@ import {
   batch,
   createContext,
   useContext,
+  untrack,
   type ParentProps,
 } from "solid-js";
 import { createStore, produce } from "solid-js/store";
@@ -384,26 +385,35 @@ function createSync() {
     startSSE();
   });
 
-  // Bootstrap on count change
+  // Bootstrap on count change. untrack: bootstrap() reads currentSessionId()
+  // and store.status synchronously; tracking them would re-run this effect on
+  // every session switch / status change and fire redundant bootstraps.
   createEffect(async () => {
     const count = bootstrapCount();
     if (count === 0) return;
     if (!sdk.isReady()) return;
-    await bootstrap();
+    await untrack(() => bootstrap());
   });
 
-  // Initialize from SDK init data
+  // Initialize from SDK init data. untrack is load-bearing: bootstrap() reads
+  // currentSessionId() and store.status synchronously, so without it this
+  // effect would depend on the current session and re-run on every switch —
+  // re-applying the stale initData session id and undoing the user's selection
+  // (the tab would keep showing the previous conversation). With untrack the
+  // effect only re-runs when a fresh init message arrives.
   createEffect(() => {
     const init = sdk.initData();
     if (!init) return;
-    if (init.currentSessionId) {
-      setCurrentSessionIdInternal(init.currentSessionId);
-      // Load the restored conversation. The host already fetched the session's
-      // messages for the init handshake, but the store is empty until a
-      // bootstrap runs, so trigger one to repopulate messages/parts/permissions
-      // for the restored session.
-      void bootstrap();
-    }
+    untrack(() => {
+      if (init.currentSessionId) {
+        setCurrentSessionIdInternal(init.currentSessionId);
+        // Load the restored conversation. The host already fetched the session's
+        // messages for the init handshake, but the store is empty until a
+        // bootstrap runs, so trigger one to repopulate messages/parts/permissions
+        // for the restored session.
+        void bootstrap();
+      }
+    });
   });
 
   onCleanup(() => {
