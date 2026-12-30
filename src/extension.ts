@@ -8,7 +8,7 @@ import { SimpleChatViewProvider } from "./SimpleChatViewProvider";
 import { QuestionViewProvider } from "./QuestionViewProvider";
 import { QuestionGateHealthStatus } from "./questionGateHealth";
 import { readCopilotRequests } from "./copilot-bridge";
-import type { HostMessage } from "./shared/messages";
+import type { HostMessage, Question } from "./shared/messages";
 import { registerPlugin, deregisterPlugin } from "./plugin-install";
 import { searchWorkItems, createWorkItem, WorkItem } from "./workitems";
 import { prepareWorkItemWorktree } from "./worktree";
@@ -190,6 +190,37 @@ export async function activate(context: vscode.ExtensionContext) {
       questionProvider.setCopilotQuestions(result.questions, result.sessions);
     } catch {
       // Non-fatal: bridge directory may not exist yet.
+    }
+
+    // Host-side poll of the OpenCode server for pending runtime questions
+    // (the `question` tool): the Questions pane, badge, and notification
+    // cover them even when no chat webview is forwarding SSE state. Merged
+    // with whatever the webview forwarded so neither source loses entries.
+    const client = openCodeService.getClient();
+    if (client?.question?.list) {
+      void client
+        .question.list()
+        .then((res) => {
+          const list = Array.isArray(res?.data) ? res.data : [];
+          const merged = new Map<string, Question>();
+          for (const q of list) {
+            merged.set(q.id, {
+              id: q.id,
+              sessionID: q.sessionID,
+              questions: q.questions,
+              tool: q.tool,
+            });
+          }
+          for (const [id, q] of questionProvider.getOpenCodeQuestions()) {
+            if (!merged.has(id)) merged.set(id, q);
+          }
+          questionProvider.setOpenCodeQuestions(merged);
+        })
+        .catch((error: unknown) => {
+          logger.info(
+            `[questions] runtime poll failed: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        });
     }
   }, 1500);
   bridgeTimer.unref();

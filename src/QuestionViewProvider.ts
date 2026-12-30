@@ -125,6 +125,11 @@ export class QuestionViewProvider implements vscode.WebviewViewProvider {
     this._push();
   }
 
+  /** Current runtime questions, for the host-side merge poll in extension.ts. */
+  getOpenCodeQuestions(): Map<string, Question> {
+    return this.opencodeQuestions;
+  }
+
   /** Update the currently open chat conversation so the filter can match. */
   setCurrentSession(sessionId: string | null) {
     this.currentSessionId = sessionId;
