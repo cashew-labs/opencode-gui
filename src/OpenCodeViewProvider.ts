@@ -801,14 +801,6 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
       if (messageId && !requestHeaders["x-request-id"]) {
         requestHeaders["x-request-id"] = messageId;
       }
-      logger.info("[ViewProvider] proxyFetch request headers", {
-        id,
-        method: init?.method ?? "GET",
-        url,
-        hasAuth: Boolean(requestHeaders["Authorization"]),
-        authPrefix: requestHeaders["Authorization"]?.slice(0, 12),
-        headerNames: Object.keys(requestHeaders),
-      });
       const res = await fetch(url, {
         method: init?.method,
         headers: requestHeaders,
