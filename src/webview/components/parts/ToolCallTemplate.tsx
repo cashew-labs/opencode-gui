@@ -2,13 +2,16 @@ import {
   Match,
   Show,
   Switch,
+  For,
   createEffect,
+  createMemo,
   createSignal,
   type Component,
   type JSX,
 } from "solid-js";
 import type { Permission } from "../../types";
 import { ChevronDownIcon, EnterIcon } from "./ToolCallIcons";
+import { logger } from "../../utils/logger";
 
 export interface ToolCallTemplateProps {
   icon: Component;
@@ -51,6 +54,7 @@ function formatPermissionMessage(perm: Permission): string {
 
 function PermissionButtons(props: {
   onResponse: (response: "once" | "always" | "reject") => void;
+  onExplain?: () => void;
 }): JSX.Element {
   return (
     <div
@@ -58,6 +62,18 @@ function PermissionButtons(props: {
       role="group"
       aria-label="Permission request"
     >
+      <Show when={props.onExplain}>
+        <button
+          class="permission-button permission-button--quiet"
+          onClick={(e) => {
+            e.stopPropagation();
+            props.onExplain?.();
+          }}
+          aria-label="Explain this request"
+        >
+          explain
+        </button>
+      </Show>
       <button
         class="permission-button permission-button--quiet"
         onClick={(e) => {
@@ -99,6 +115,37 @@ export function ToolCallTemplate(props: ToolCallTemplateProps) {
   const [toolCallRef, setToolCallRef] = createSignal<HTMLDivElement | null>(
     null,
   );
+  // Permission prompt extras: an Explain toggle (why is this being asked) and
+  // a feedback field whose text is logged with the decision so the approval
+  // system can learn from it.
+  const [showExplain, setShowExplain] = createSignal(false);
+  const [feedback, setFeedback] = createSignal("");
+
+  const explainLines = createMemo(() => {
+    const perm = props.permission;
+    if (!perm) return [];
+    const meta = (perm.metadata ?? {}) as Record<string, unknown>;
+    const lines: string[] = [`Type: ${perm.permission}`];
+    const patterns = meta.patterns as string[] | undefined;
+    const command = meta.command ?? patterns?.[0];
+    if (typeof command === "string") lines.push(`Command: ${command}`);
+    if (typeof meta.filepath === "string") lines.push(`File: ${meta.filepath}`);
+    if (patterns?.length) lines.push(`Patterns: ${patterns.join(", ")}`);
+    if (typeof meta.description === "string") lines.push(meta.description);
+    return lines;
+  });
+
+  const respondWithFeedback = (response: "once" | "always" | "reject") => {
+    const text = feedback().trim();
+    if (text) {
+      logger.info("[Permission] feedback with decision", {
+        permissionId: props.permission?.id,
+        response,
+        feedback: text,
+      });
+    }
+    handlePermissionResponse(response);
+  };
 
   const hasOutput = () => !!props.output;
   // The card is expandable once there is output OR while the tool runs, so a
@@ -172,7 +219,27 @@ export function ToolCallTemplate(props: ToolCallTemplateProps) {
               <div class="tool-permission-message">
                 {formatPermissionMessage(props.permission!)}
               </div>
-              <PermissionButtons onResponse={handlePermissionResponse} />
+              <Show when={showExplain()}>
+                <div class="tool-permission-explain">
+                  <For each={explainLines()}>
+                    {(line) => (
+                      <div class="tool-permission-explain__line">{line}</div>
+                    )}
+                  </For>
+                </div>
+              </Show>
+              <input
+                class="tool-permission-feedback"
+                type="text"
+                placeholder="What should the approval system have understood?"
+                value={feedback()}
+                onInput={(e) => setFeedback(e.currentTarget.value)}
+                aria-label="Feedback for the approval system"
+              />
+              <PermissionButtons
+                onResponse={respondWithFeedback}
+                onExplain={() => setShowExplain((v) => !v)}
+              />
             </div>
           </Show>
 

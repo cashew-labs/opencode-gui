@@ -1608,6 +1608,40 @@ function App() {
     // Permission removal is handled by store via SSE events
   };
 
+  /** Answer every pending confirmation with "once" (the batch-bar button). */
+  const handleAllowAllPermissions = async () => {
+    const perms = Array.from(pendingPermissions().values());
+    logger.info("[App] allowing all pending permissions", { count: perms.length });
+    for (const perm of perms) {
+      await handlePermissionResponse(perm.id, "once");
+    }
+  };
+
+  // Changed-files bar: Keep acknowledges the current change set; Undo stages
+  // a revert of the last assistant message and reloads the session.
+  const [changesAckSnapshot, setChangesAckSnapshot] = createSignal<string | null>(null);
+  const changesSnapshot = createMemo(() => {
+    const fc = fileChanges();
+    if (!fc || fc.fileCount <= 0) return null;
+    return `${fc.fileCount}:${fc.additions}:${fc.deletions}`;
+  });
+  const showChangesBar = createMemo(
+    () => changesSnapshot() !== null && changesSnapshot() !== changesAckSnapshot(),
+  );
+  const handleKeepChanges = () => setChangesAckSnapshot(changesSnapshot());
+  const handleUndoChanges = async () => {
+    const sessionId = sync.currentSessionId();
+    const lastAssistant = [...messages()].reverse().find((m) => m.type === "assistant");
+    if (!sessionId || !lastAssistant || !sync.isReady()) return;
+    logger.info("[App] undoing changed files via revert", {
+      sessionId,
+      messageId: lastAssistant.id,
+    });
+    await revertToMessage(sessionId, lastAssistant.id);
+    await sync.bootstrap();
+    setChangesAckSnapshot(changesSnapshot());
+  };
+
   const handleQuestionRespond = async (requestId: string, answers: string[][]) => {
     const sessionId = sync.currentSessionId();
     logger.info("[App] responding to question", { requestId, sessionId, answers });
@@ -1763,6 +1797,17 @@ function App() {
         )}
       </Show>
 
+      <Show when={pendingPermissions().size > 1}>
+        <div class="permission-batch-bar" role="group" aria-label="Pending confirmations">
+          <span class="permission-batch-bar__text">
+            {pendingPermissions().size} confirmations pending
+          </span>
+          <button type="button" onClick={() => void handleAllowAllPermissions()}>
+            Allow all
+          </button>
+        </div>
+      </Show>
+
       <MessageList
         messages={messages()}
         isThinking={isThinking()}
@@ -1818,6 +1863,20 @@ function App() {
       </Show>
 
       <Show when={hasMessages()}>
+        <Show when={showChangesBar()}>
+          <div class="changes-bar" role="group" aria-label="Changed files">
+            <span class="changes-bar__text">{fileChanges()?.fileCount} files changed</span>
+            <Show when={(fileChanges()?.additions ?? 0) > 0}>
+              <span class="changes-bar__add">+{fileChanges()?.additions}</span>
+            </Show>
+            <Show when={(fileChanges()?.deletions ?? 0) > 0}>
+              <span class="changes-bar__del">-{fileChanges()?.deletions}</span>
+            </Show>
+            <div class="changes-bar__spacer" />
+            <button type="button" onClick={handleKeepChanges}>Keep</button>
+            <button type="button" onClick={() => void handleUndoChanges()}>Undo</button>
+          </div>
+        </Show>
         <div class="input-divider" />
         <div class="input-status-row">
           <FileChangesSummary fileChanges={fileChanges()} />

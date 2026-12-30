@@ -912,6 +912,101 @@ body {
   text-overflow: ellipsis;
 }
 
+/* Batch bar for multiple pending confirmations (Allow all). */
+.permission-batch-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-sm);
+  margin: 0 var(--spacing-md);
+  padding: var(--spacing-xs) var(--spacing-sm);
+  border: 1px solid light-dark(rgba(255, 165, 0, 0.35), rgba(255, 165, 0, 0.3));
+  border-radius: 4px;
+  background-color: var(--input-background-muted);
+  font-size: var(--font-size-small);
+}
+
+.permission-batch-bar__text {
+  color: var(--description-foreground);
+}
+
+.permission-batch-bar button {
+  margin-left: auto;
+  padding: 2px 10px;
+  border: 1px solid var(--border-color-muted);
+  border-radius: 4px;
+  background: var(--button-secondary-background);
+  color: var(--button-secondary-foreground);
+  cursor: pointer;
+}
+
+/* Explain block + feedback field on the permission prompt. */
+.tool-permission-explain {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--spacing-xs) var(--spacing-md);
+  border-top: 1px solid var(--border-color-muted);
+  font-size: var(--font-size-small);
+  color: var(--description-foreground);
+}
+
+.tool-permission-feedback {
+  width: 100%;
+  padding: 4px var(--spacing-md);
+  border: none;
+  border-top: 1px solid var(--border-color-muted);
+  background: transparent;
+  color: var(--foreground);
+  font-size: var(--font-size-small);
+}
+
+.tool-permission-feedback::placeholder {
+  color: var(--input-placeholder-foreground);
+}
+
+.tool-permission-feedback:focus {
+  outline: none;
+  border-top-color: var(--focus-border-color);
+}
+
+/* Changed-files bar with Keep / Undo. */
+.changes-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-sm);
+  margin: 0 var(--spacing-md);
+  padding: var(--spacing-xs) var(--spacing-sm);
+  border: 1px solid var(--border-color-muted);
+  border-radius: 4px;
+  background-color: var(--input-background-muted);
+  font-size: var(--font-size-small);
+}
+
+.changes-bar__text {
+  color: var(--description-foreground);
+}
+
+.changes-bar__add {
+  color: var(--description-foreground);
+}
+
+.changes-bar__del {
+  color: var(--error-foreground);
+}
+
+.changes-bar__spacer {
+  margin-left: auto;
+}
+
+.changes-bar button {
+  padding: 2px 10px;
+  border: 1px solid var(--border-color-muted);
+  border-radius: 4px;
+  background: var(--button-secondary-background);
+  color: var(--button-secondary-foreground);
+  cursor: pointer;
+}
+
 .tool-footer {
   padding: var(--spacing-xs) var(--spacing-md);
   font-size: var(--font-size-base);

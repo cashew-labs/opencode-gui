@@ -31,17 +31,22 @@ describe("OpenCode agent selection", () => {
   it("switches the session agent before sending the prompt", async () => {
     fetchMock
       .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
       .mockResolvedValueOnce(new Response(JSON.stringify({ data: { id: "msg_1" } })));
     const client = createOpenCode();
 
     await client.sendPrompt("ses_1", "hello", "main", [], "msg_1");
 
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
     expect(fetchMock).toHaveBeenNthCalledWith(1, "http://localhost:4196/api/session/ses_1/agent", expect.objectContaining({
       method: "POST",
       body: JSON.stringify({ agent: "main" }),
     }));
-    expect(fetchMock).toHaveBeenNthCalledWith(2, "http://localhost:4196/api/session/ses_1/prompt", expect.objectContaining({
+    expect(fetchMock).toHaveBeenNthCalledWith(2, "http://localhost:4196/api/session/ses_1/model", expect.objectContaining({
+      method: "POST",
+      body: JSON.stringify({ model: { providerID: "splash", id: "local/qwen-4-35b-a3b-splash" } }),
+    }));
+    expect(fetchMock).toHaveBeenNthCalledWith(3, "http://localhost:4196/api/session/ses_1/prompt", expect.objectContaining({
       body: JSON.stringify({ text: "hello", id: "msg_1" }),
     }));
   });
@@ -67,12 +72,15 @@ describe("OpenCode agent selection", () => {
   });
 
   it("sends without changing the agent when none is selected", async () => {
-    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ data: { id: "msg_1" } })));
+    fetchMock
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ data: { id: "msg_1" } })));
     const client = createOpenCode();
 
     await client.sendPrompt("ses_1", "hello");
 
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(fetchMock.mock.calls[0][0]).toBe("http://localhost:4196/api/session/ses_1/prompt");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[0][0]).toBe("http://localhost:4196/api/session/ses_1/model");
+    expect(fetchMock.mock.calls[1][0]).toBe("http://localhost:4196/api/session/ses_1/prompt");
   });
 });
