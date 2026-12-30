@@ -103,6 +103,20 @@ export function TiptapEditor(props: TiptapEditorProps) {
           return false; // Let Tiptap handle it
         }
 
+        // Shift+Enter always inserts a hard break (newline), regardless of
+        // keymap or suggestion state.
+        if (event.key === "Enter" && event.shiftKey && !event.metaKey && !event.ctrlKey) {
+          event.preventDefault();
+          const { state, dispatch } = view;
+          const hardBreak = state.schema.nodes.hardBreak;
+          if (hardBreak) {
+            dispatch(state.tr.replaceSelectionWith(hardBreak.create()));
+          } else {
+            dispatch(state.tr.replaceSelectionWith(state.schema.nodes.text("\n")));
+          }
+          return true;
+        }
+
         // Cmd/Ctrl + Enter to submit; Shift+Cmd+Enter queues (the host
         // decides what queuing means while a turn runs).
         if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
