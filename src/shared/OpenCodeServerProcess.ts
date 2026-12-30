@@ -45,7 +45,7 @@ export class OpenCodeServerProcess {
         `${getOpenCodeServerOrigin()}/api/session`,
         {
           method: "GET",
-          headers: { Authorization: opencodeAuthHeader() },
+          headers: { Authorization: opencodeAuthHeader() ?? "" },
           timeout: 1500,
         },
         (res) => {
@@ -135,11 +135,24 @@ export class OpenCodeServerProcess {
     }
 
     this.log(`Starting OpenCode server on port ${getOpenCodeServerPort()}...`);
+    // Strip any inherited OPENCODE_PASSWORD / OPENCODE_SERVER_PASSWORD so the
+    // server uses exactly the password we pin below. `opencode serve` ignores
+    // an empty OPENCODE_PASSWORD and generates a random one, which would make
+    // every client call fail with 401; deleting the keys guarantees the server
+    // picks up getOpenCodeServerPassword() and nothing else.
+    const serverEnv: NodeJS.ProcessEnv = { ...process.env };
+    delete serverEnv.OPENCODE_PASSWORD;
+    delete serverEnv.OPENCODE_SERVER_PASSWORD;
+    // Always pin the password we authenticate with. `opencode serve` ignores
+    // an empty OPENCODE_PASSWORD and generates a random one, which would make
+    // every client call fail with 401, so we never pass an empty value.
+    const password = getOpenCodeServerPassword();
+    if (password) serverEnv.OPENCODE_PASSWORD = password;
     const proc = childProcess.spawn(
       "opencode",
       ["serve", "--hostname=127.0.0.1", `--port=${getOpenCodeServerPort()}`],
       {
-        env: { ...process.env, OPENCODE_PASSWORD: getOpenCodeServerPassword() },
+        env: serverEnv,
         stdio: ["ignore", "pipe", "pipe"],
       }
     );

@@ -2,7 +2,7 @@
   "name": "opencode-vscode",
   "displayName": "OpenCode GUI",
   "description": "OpenCode AI coding agent for VSCode GUI extension",
-  "version": "0.4.4",
+  "version": "0.4.5",
   "publisher": "TanishqKancharla",
   "icon": "media/logo.png",
   "repository": {

@@ -114,7 +114,7 @@ export class OpenCodeService {
       const auth = opencodeAuthHeader();
       const client = createOpencodeClient({
         baseUrl: serverUrl,
-        headers: { Authorization: auth },
+        headers: auth ? { Authorization: auth } : undefined,
         directory: workspaceRoot,
       });
 
@@ -163,7 +163,7 @@ export class OpenCodeService {
       const up = await new Promise<boolean>((resolve) => {
         const req = require("http").request(
           `${url}/session`,
-          { method: "GET", headers: { Authorization: auth }, timeout: 1500 },
+          { method: "GET", headers: { Authorization: auth ?? "" }, timeout: 1500 },
           (res: import("http").IncomingMessage) => {
             res.resume();
             resolve(res.statusCode === 200);

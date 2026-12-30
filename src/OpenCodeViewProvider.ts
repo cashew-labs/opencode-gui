@@ -611,9 +611,9 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
 
     // Build headers including x-opencode-directory and Basic auth for the
     // shared server QuestionGate owns.
-    const headers: Record<string, string> = {
-      Authorization: opencodeAuthHeader(),
-    };
+    const headers: Record<string, string> = {};
+    const auth = opencodeAuthHeader();
+    if (auth) headers["Authorization"] = auth;
     const workspaceRoot = this._openCodeService.getWorkspaceRoot();
     if (workspaceRoot) {
       // Encode directory as per SDK client (percent-encode non-ASCII)
@@ -781,8 +781,9 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
     try {
       const requestHeaders: Record<string, string> = {
         ...(init?.headers ?? {}),
-        Authorization: opencodeAuthHeader()
       };
+      const auth = opencodeAuthHeader();
+      if (auth) requestHeaders["Authorization"] = auth;
       // MessageId retry protocol: when the request body carries a message_id
       // (the SDK prompt body includes the client-generated messageID), mirror
       // it as x-request-id so the Splash router dedups retries of the same
