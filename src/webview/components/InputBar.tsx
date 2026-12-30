@@ -117,13 +117,18 @@ export function InputBar(props: InputBarProps) {
     props.onPasteImages(event);
   };
 
-  const handleSubmit = (e: Event) => {
+  const handleSubmit = (e: Event, queue = false) => {
     e.preventDefault();
     if (props.isThinking && !props.value.trim()) {
       props.onCancel();
       return;
     }
     if (!props.value.trim() || props.disabled) {
+      return;
+    }
+    // ⇧⌘⏎ while thinking queues the message instead of steering.
+    if (queue && props.isThinking) {
+      props.onQueue();
       return;
     }
     props.onSubmit();
@@ -230,7 +235,9 @@ export function InputBar(props: InputBarProps) {
         <TiptapEditor
           value={props.value}
           onInput={props.onInput}
-          onSubmit={() => handleSubmit(new Event("submit"))}
+          onSubmit={(modifiers) =>
+            handleSubmit(new Event("submit"), modifiers?.shiftKey === true)
+          }
           disabled={props.disabled}
           searchFiles={searchFiles}
           onFileMentionClick={props.onFileMentionClick}

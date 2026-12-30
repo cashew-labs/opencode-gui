@@ -30,12 +30,26 @@ export interface FakeServer {
   bridgeUrl: string;
   /** Replace the chunks the next /v1/chat/completions call emits. */
   setCompletion(chunks: string[]): void;
+  /**
+   * Hold every completion's stream open (after writing its chunks) until
+   * `release()` is called, so a test can interact mid-turn. Each call arms a
+   * fresh hold; only requests arriving while it is armed wait, and they end
+   * as soon as `release()` runs.
+   */
+  holdStreams(): { release(): void; __pending: Array<() => void> };
   /** Queue per-call scripts; the last `setCompletion` script is the fallback. */
   queueCompletions(scripts: string[][]): void;
   /** Queue scripts keyed by the `message_id` they should answer. */
   queueCompletionsFor(messageId: string, scripts: string[][]): void;
   /** Make completions for `messageId` fail with this status/body. */
   failCompletionsFor(messageId: string, status: number, body: string): void;
+  /**
+   * Delay each chunk of every completion by `ms` before writing it. The
+   * default is 0 (all chunks written at once), which lets a whole turn finish
+   * before a test can interact mid-stream; queue tests use this to hold the
+   * stream open long enough to queue messages.
+   */
+  setChunkDelay(ms: number): void;
   /** Every request seen by either fake server, oldest first. */
   requests(): RecordedRequest[];
   /** Only the router's /v1/chat/completions bodies. */
@@ -193,6 +207,13 @@ async function startFakeServers(): Promise<FakeServer> {
   const failures = new Map<string, { status: number; body: string }>();
   const attemptsByKey = new Map<string, number>();
   const requests: RecordedRequest[] = [];
+  /** Per-chunk write delay for completions (0 = chunks written instantly). */
+  let chunkDelayMs = 0;
+  /**
+   * When set, each completion stream stays open (chunks already written)
+   * until its release callback runs, so tests can interact mid-turn.
+   */
+  let streamHold: { release(): void; __pending: Array<() => void> } | null = null;
 
   const router = http.createServer(async (req, res) => {
     const body = await readBody(req);
@@ -237,8 +258,27 @@ async function startFakeServers(): Promise<FakeServer> {
       }
       if (!chunks && completionQueue.length > 0) chunks = completionQueue.shift()!;
       if (!chunks) chunks = completionChunks;
-      for (const chunk of chunks) res.write(chunk);
+      for (const chunk of chunks) {
+        res.write(chunk);
+        if (chunkDelayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, chunkDelayMs));
+        }
+      }
+      // With a hold active, keep the response open so the client sees the
+      // turn as still streaming until the test releases it.
+      const hold = streamHold;
+      if (process.env.SIMPLECHAT_DEBUG) console.log("[fake-router] completions seen, hold?", !!hold);
+      if (hold) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(resolve, 30000);
+          hold.__pending.push(() => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+      }
       res.end();
+      if (process.env.SIMPLECHAT_DEBUG) console.log("[fake-router] response ended");
       return;
     }
 
@@ -395,6 +435,21 @@ async function startFakeServers(): Promise<FakeServer> {
     },
     failCompletionsFor(messageId, status, body) {
       failures.set(messageId, { status, body });
+    },
+    setChunkDelay(ms) {
+      chunkDelayMs = ms;
+    },
+    holdStreams() {
+      const pending: Array<() => void> = [];
+      const hold = {
+        release() {
+          const waiters = pending.splice(0);
+          for (const done of waiters) done();
+        },
+        __pending: pending,
+      };
+      streamHold = hold;
+      return hold;
     },
     requests: () => requests,
     completions: () =>

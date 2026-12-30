@@ -23,7 +23,12 @@ export interface TiptapEditorMethods {
 export interface TiptapEditorProps {
   value: string;
   onInput: (text: string) => void;
-  onSubmit: () => void;
+  /**
+   * Submit gesture. `modifiers` carries the keyboard state when the submit
+   * came from a shortcut (e.g. Shift+Cmd+Enter queues instead of steering);
+   * button/form submits pass no modifiers.
+   */
+  onSubmit: (modifiers?: { shiftKey?: boolean; metaKey?: boolean; ctrlKey?: boolean }) => void;
   placeholder?: string;
   disabled?: boolean;
   searchFiles: (query: string) => Promise<string[]>;
@@ -98,10 +103,15 @@ export function TiptapEditor(props: TiptapEditorProps) {
           return false; // Let Tiptap handle it
         }
 
-        // Cmd/Ctrl + Enter to submit
+        // Cmd/Ctrl + Enter to submit; Shift+Cmd+Enter queues (the host
+        // decides what queuing means while a turn runs).
         if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
           event.preventDefault();
-          props.onSubmit();
+          props.onSubmit({
+            shiftKey: event.shiftKey,
+            metaKey: event.metaKey,
+            ctrlKey: event.ctrlKey,
+          });
           return true; // Handled
         }
 

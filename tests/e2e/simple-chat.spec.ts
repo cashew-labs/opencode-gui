@@ -1016,3 +1016,267 @@ test.describe("SimpleChat batch: cards, diffs, rename, remember, todos, verbosit
     await expect(page.locator(".input-image__name").nth(1)).toContainText("dropped.png");
   });
 });
+
+test.describe("SimpleChat message queue", () => {
+  /**
+   * The fake router writes every chunk of a completion at once, so a turn
+   * would finish before the test can queue anything. `holdStreams()` keeps
+   * each completion's response open after its chunks are written, which
+   * leaves the UI mid-stream until `release()` runs.
+   */
+  test("queues a single message while generating and drains it when the turn ends", async ({
+    openSimpleChat,
+    fakeServers,
+  }) => {
+    const page = await openSimpleChat({
+      completionChunks: textCompletion("alpha", " beta"),
+    });
+    const hold = fakeServers.holdStreams();
+
+    await send(page, "prompt A", "msg_queue_a");
+    await expect.poll(() => hold.__pending.length).toBeGreaterThan(0);
+    await expect(page.locator('[role="article"][aria-label="assistant message"]')).toBeVisible();
+
+    // Queue B via the Queue button while A streams.
+    const input = messageInput(page);
+    await input.fill("prompt B");
+    await page.getByRole("button", { name: "Queue message" }).click();
+    await expect(page.locator(".queued-message")).toHaveCount(1);
+    await expect(page.locator(".queued-message__text")).toHaveText("prompt B");
+    // No second completion has been sent yet.
+    expect(fakeServers.completions().length).toBe(1);
+
+    // Releasing the held stream ends A's turn; B drains automatically.
+    hold.release();
+    await expect(page.locator(".queued-message")).toHaveCount(0);
+    await expect
+      .poll(() => fakeServers.completions().length, { timeout: 10000 })
+      .toBe(2);
+    const second = fakeServers.completions()[1];
+    expect(second.messages.some((m: any) => m.role === "user" && m.content === "prompt B")).toBe(true);
+    await expect(page.locator('[role="article"][aria-label="assistant message"]').last()).toContainText("beta");
+  });
+
+  test("queues multiple messages and drains them in order", async ({
+    openSimpleChat,
+    fakeServers,
+  }) => {
+    const page = await openSimpleChat({
+      completionChunks: textCompletion("alpha", " beta"),
+    });
+    const hold = fakeServers.holdStreams();
+
+    await send(page, "prompt A", "msg_queue_multi_a");
+    await expect.poll(() => hold.__pending.length).toBeGreaterThan(0);
+
+    // Queue B and C with ⇧⌘⏎ in the editor.
+    const input = messageInput(page);
+    await input.fill("prompt B");
+    await input.press("Meta+Shift+Enter");
+    await input.fill("prompt C");
+    await input.press("Meta+Shift+Enter");
+    await expect(page.locator(".queued-message")).toHaveCount(2);
+    await expect(page.locator(".queued-message__text").nth(0)).toHaveText("prompt B");
+    await expect(page.locator(".queued-message__text").nth(1)).toHaveText("prompt C");
+    expect(fakeServers.completions().length).toBe(1);
+
+    // A ends; B drains first, and C follows once B's turn ends.
+    hold.release();
+    await expect
+      .poll(() => fakeServers.completions().length, { timeout: 10000 })
+      .toBe(2);
+    const second = fakeServers.completions()[1];
+    expect(second.messages.some((m: any) => m.role === "user" && m.content === "prompt B")).toBe(true);
+    await expect(page.locator(".queued-message__text").nth(0)).toHaveText("prompt C");
+    await expect
+      .poll(() => fakeServers.completions().length, { timeout: 10000 })
+      .toBe(3);
+    const third = fakeServers.completions()[2];
+    expect(third.messages.some((m: any) => m.role === "user" && m.content === "prompt C")).toBe(true);
+    await expect(page.locator(".queued-message")).toHaveCount(0);
+  });
+
+  test("removes a message from the middle of the queue", async ({
+    openSimpleChat,
+    fakeServers,
+  }) => {
+    const page = await openSimpleChat({
+      completionChunks: textCompletion("alpha", " beta"),
+    });
+    const hold = fakeServers.holdStreams();
+
+    await send(page, "prompt A", "msg_queue_mid_a");
+    await expect.poll(() => hold.__pending.length).toBeGreaterThan(0);
+
+    const input = messageInput(page);
+    for (const text of ["prompt B", "prompt C", "prompt D"]) {
+      await input.fill(text);
+      await input.press("Meta+Shift+Enter");
+    }
+    await expect(page.locator(".queued-message")).toHaveCount(3);
+
+    // Remove C (the middle item) via its remove button.
+    await page.getByRole("button", { name: "Remove from queue" }).nth(1).click();
+    await expect(page.locator(".queued-message")).toHaveCount(2);
+    await expect(page.locator(".queued-message__text").nth(0)).toHaveText("prompt B");
+    await expect(page.locator(".queued-message__text").nth(1)).toHaveText("prompt D");
+
+    hold.release();
+    await expect
+      .poll(() => fakeServers.completions().length, { timeout: 10000 })
+      .toBe(2);
+    expect(fakeServers.completions()[1].messages.some((m: any) => m.content === "prompt B")).toBe(true);
+    await expect
+      .poll(() => fakeServers.completions().length, { timeout: 10000 })
+      .toBe(3);
+    expect(fakeServers.completions()[2].messages.some((m: any) => m.content === "prompt D")).toBe(true);
+    await expect(page.locator(".queued-message")).toHaveCount(0);
+  });
+
+  test("clicking a queued message edits it back into the prompt box", async ({
+    openSimpleChat,
+    fakeServers,
+  }) => {
+    const page = await openSimpleChat({
+      completionChunks: textCompletion("alpha", " beta"),
+    });
+    const hold = fakeServers.holdStreams();
+
+    await send(page, "prompt A", "msg_queue_edit_a");
+    await expect.poll(() => hold.__pending.length).toBeGreaterThan(0);
+
+    const input = messageInput(page);
+    await input.fill("prompt B");
+    await input.press("Meta+Shift+Enter");
+    await input.fill("prompt C");
+    await input.press("Meta+Shift+Enter");
+    await expect(page.locator(".queued-message")).toHaveCount(2);
+
+    // Clicking B edits it: B leaves the queue and lands in the editor; C stays.
+    await page.getByRole("button", { name: "Edit queued message: prompt B" }).click();
+    await expect(page.locator(".queued-message")).toHaveCount(1);
+    await expect(page.locator(".queued-message__text").nth(0)).toHaveText("prompt C");
+    await expect(input).toHaveText("prompt B");
+
+    // Re-submitting the edited text runs it (after the held turn ends).
+    await input.press("Meta+Shift+Enter");
+    await expect(page.locator(".queued-message__text").nth(0)).toHaveText("prompt B");
+    await expect(page.locator(".queued-message__text").nth(1)).toHaveText("prompt C");
+    hold.release();
+    await expect
+      .poll(() => fakeServers.completions().length, { timeout: 10000 })
+      .toBe(2);
+    expect(fakeServers.completions()[1].messages.some((m: any) => m.content === "prompt B")).toBe(true);
+  });
+
+  test("queue processes automatically when generation ends and reaches the router", async ({
+    openSimpleChat,
+    fakeServers,
+  }) => {
+    const page = await openSimpleChat({
+      completionChunks: textCompletion("alpha", " beta"),
+    });
+    const hold = fakeServers.holdStreams();
+
+    await send(page, "prompt A", "msg_queue_auto_a");
+    await expect.poll(() => hold.__pending.length).toBeGreaterThan(0);
+
+    const input = messageInput(page);
+    await input.fill("prompt B auto");
+    await input.press("Meta+Shift+Enter");
+    await expect(page.locator(".queued-message")).toHaveCount(1);
+
+    hold.release();
+    // B's completion reaches the fake router and B renders as a user message.
+    await expect
+      .poll(() =>
+        fakeServers
+          .completions()
+          .some((c) => (c.messages ?? []).some((m: any) => m.content === "prompt B auto")),
+        { timeout: 10000 },
+      )
+      .toBe(true);
+    await expect(
+      page.locator('[role="article"][aria-label="user message"]', { hasText: "prompt B auto" }),
+    ).toBeVisible();
+  });
+
+  test("session switch clears the queue", async ({
+    openSimpleChat,
+    fakeServers,
+  }) => {
+    const page = await openSimpleChat({
+      completionChunks: textCompletion("alpha", " beta"),
+    });
+    const hold = fakeServers.holdStreams();
+
+    await send(page, "prompt A", "msg_queue_new_a");
+    await expect.poll(() => hold.__pending.length).toBeGreaterThan(0);
+
+    const input = messageInput(page);
+    await input.fill("prompt B dropped");
+    await input.press("Meta+Shift+Enter");
+    await expect(page.locator(".queued-message")).toHaveCount(1);
+
+    // New chat drops the queued message; B never reaches the router.
+    await page.getByRole("button", { name: "New chat" }).click();
+    await expect(page.locator(".queued-message")).toHaveCount(0);
+    hold.release();
+    await expect(page.locator('[role="article"][aria-label="assistant message"]').last()).toContainText("beta");
+    expect(
+      fakeServers.completions().some((c) => (c.messages ?? []).some((m: any) => m.content === "prompt B dropped")),
+    ).toBe(false);
+    expect(fakeServers.completions().length).toBe(1);
+  });
+
+  test("Shift+Cmd+Enter shows the Queue button while streaming with text", async ({
+    openSimpleChat,
+    fakeServers,
+  }) => {
+    const page = await openSimpleChat({
+      completionChunks: textCompletion("alpha", " beta"),
+    });
+    const hold = fakeServers.holdStreams();
+
+    await send(page, "prompt A", "msg_queue_btn_a");
+    await expect.poll(() => hold.__pending.length).toBeGreaterThan(0);
+
+    const input = messageInput(page);
+    await input.fill("typing now");
+    const queueButton = page.getByRole("button", { name: "Queue message" });
+    // While streaming with text the Queue button is visible…
+    await expect(queueButton).toBeVisible();
+    // …and Shift+Enter in the editor queues instead of steering.
+    await input.press("Meta+Shift+Enter");
+    await expect(page.locator(".queued-message__text")).toHaveText("typing now");
+    await expect(queueButton).toBeHidden();
+
+    hold.release();
+    await expect(page.locator('[role="article"][aria-label="assistant message"]').last()).toContainText("beta");
+  });
+
+  test("Cmd+Enter without Shift steers instead of queueing", async ({
+    openSimpleChat,
+    fakeServers,
+  }) => {
+    const page = await openSimpleChat({
+      completionChunks: textCompletion("alpha", " beta"),
+    });
+    const hold = fakeServers.holdStreams();
+
+    await send(page, "prompt A", "msg_queue_steer_a");
+    await expect.poll(() => hold.__pending.length).toBeGreaterThan(0);
+    await expect(page.locator('[role="article"][aria-label="assistant message"]')).toBeVisible();
+
+    // With text typed while streaming, Meta+Enter (Ctrl+Enter on Linux)
+    // steers into the running turn instead of queueing.
+    const input = messageInput(page);
+    await input.fill("a mid-stream note");
+    await input.press(process.platform === "linux" ? "Control+Enter" : "Meta+Enter");
+    await expect(page.locator('[role="article"][aria-label="user message"]')).toHaveCount(2);
+    await expect(page.locator(".queued-message")).toHaveCount(0);
+
+    hold.release();
+    await expect(page.locator('[role="article"][aria-label="assistant message"]').last()).toContainText("beta");
+  });
+});

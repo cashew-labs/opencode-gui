@@ -126,8 +126,9 @@ interface ChatState {
   currentConversationId: () => string | null;
   status: () => "idle" | "streaming" | "waiting-permission";
   setInput: (text: string) => void;
-  setImages: (update: (prev: ChatImage[]) => ChatImage[]) => void;
+  setImages: (update: ((prev: ChatImage[]) => ChatImage[]) | ChatImage[]) => void;
   setMentions: (mentions: MentionData) => void;
+  setQueued: (update: ((prev: QueuedPrompt[]) => QueuedPrompt[]) | QueuedPrompt[]) => void;
 }
 
 /** @-mention candidate lists fed by the host (`sc-mentions`). */
@@ -167,6 +168,8 @@ function applyHostMessage(msg: HostMessage, state: ChatState) {
       // it here; clear any in-flight draft state that belongs to the old tab.
       state.setInput("");
       state.setImages([]);
+      // A conversation switch also drops anything waiting in the queue.
+      state.setQueued([]);
       break;
     case "sc-conversations":
       state.setConversations(() => msg.conversations);
@@ -336,6 +339,13 @@ function nextId(prefix: string): string {
   return `${prefix}_${Date.now().toString(36)}_${idCounter.toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
 }
 
+/** A message queued while a turn streams; drains when the session goes idle. */
+export interface QueuedPrompt {
+  id: string;
+  text: string;
+  images: ChatImage[];
+}
+
 let progressCounter = 0;
 
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
@@ -393,6 +403,13 @@ function App() {
   const [promptVerbosity, setPromptVerbosity] = createSignal<ChatVerbosity | null>(null);
   /** Prompt-box input mode: chat, slash-command autocomplete, or shell (!). */
   const [inputMode, setInputMode] = createSignal<"chat" | "slash" | "shell">("chat");
+  /**
+   * Messages queued while a turn streams (⇧⌘⏎). Each entry drains through
+   * the host as a fresh prompt once the session goes idle.
+   */
+  const [queued, setQueued] = createSignal<QueuedPrompt[]>([]);
+  /** Held so the idle transition can enqueue the next queued message. */
+  const wasStreamingRef = { current: false };
   /** @-mention candidates (skills, slash commands, sub-agents) from the host. */
   const [mentions, setMentions] = createSignal<MentionData>({ skills: [], commands: [], subAgents: [] });
   let editorMethods: TiptapEditorMethods | null = null;
@@ -520,6 +537,7 @@ function App() {
       setMentions,
       setInput,
       setImages,
+      setQueued,
       currentConversationId,
       status,
     };
@@ -648,10 +666,16 @@ function App() {
 
   // -- actions --------------------------------------------------------------
 
-  const submit = () => {
+  const submit = (options?: { queue?: boolean }) => {
     const text = input().trim();
     const attached = images();
     if (!text && attached.length === 0) return;
+    // ⇧⌘⏎ (or the Queue button) while a turn runs parks the message instead
+    // of steering; it drains when the session goes idle.
+    if (options?.queue && isStreaming()) {
+      queueMessage();
+      return;
+    }
     // Prompt-level verbosity rides along with the prompt so the host can send
     // the matching directive to Splash and mirror events at that detail level.
     const turnVerbosity = promptVerbosity() ?? undefined;
@@ -714,6 +738,76 @@ function App() {
     setStatus("idle");
   };
 
+  /**
+   * Queue the prompt box's text (and images) to run after the current turn.
+   * ⇧⌘⏎ in the editor, the Queue button, and the form's shift-modified
+   * submit all land here.
+   */
+  const queueMessage = () => {
+    const text = input().trim();
+    const attached = images();
+    if (!text && attached.length === 0) return;
+    setQueued((prev) => [
+      ...prev,
+      { id: nextId("queued"), text, images: attached },
+    ]);
+    setInput("");
+    editorMethods?.clear();
+    setImages([]);
+    stopSpeech();
+  };
+
+  const removeQueued = (id: string) => {
+    setQueued((prev) => prev.filter((q) => q.id !== id));
+  };
+
+  /**
+   * Clicking a queued message edits it: the message and everything after it
+   * return to the prompt box so the user can fix and re-submit (or re-queue).
+   */
+  const editQueued = (id: string) => {
+    const list = queued();
+    const index = list.findIndex((q) => q.id === id);
+    if (index === -1) return;
+    const message = list[index]!;
+    setQueued(list.slice(0, index));
+    setInput(message.text);
+    editorMethods?.setContent(message.text);
+    if (message.images.length > 0) {
+      setImages((prev) => [...prev, ...message.images]);
+    }
+  };
+
+  // Drain the queue on the streaming -> idle transition: the first queued
+  // message becomes a fresh prompt with its own messageId.
+  createEffect(() => {
+    const streaming = isStreaming();
+    const previous = wasStreamingRef.current;
+    wasStreamingRef.current = streaming;
+    // Read the queue so the effect re-runs when the transition happens while
+    // the queue is still empty, and again when an item is added after it.
+    const list = queued();
+    console.log("[queue-effect]", { streaming, previous, queued: list.length, cond: !streaming || previous || list.length === 0 });
+    if (!streaming || previous || list.length === 0) return;
+    const [next, ...rest] = list;
+    console.log("[queue-pre-set]", { nextId: next.id, restLen: rest.length });
+    setQueued(rest);
+    console.log("[queue-post-set]", { queuedNow: queued().map((q) => q.id) });
+    const conversationId = currentConversationId() ?? "";
+    const messageId = nextId("msg");
+    console.log("[queue-drain]", { conversationId, messageId, text: next.text });
+    send({
+      type: "sc-prompt",
+      conversationId,
+      messageId,
+      text: next.text,
+      images: next.images.length > 0 ? next.images : undefined,
+      verbosity: promptVerbosity() ?? undefined,
+      inputMode: inputMode() === "chat" ? undefined : inputMode(),
+    });
+    setStatus("streaming");
+  });
+
   const retry = (messageId: string) => {
     const conversationId = currentConversationId();
     if (!conversationId) return;
@@ -734,6 +828,8 @@ function App() {
   const selectConversation = (id: string) => {
     setDropdownOpen(false);
     setCurrentConversationId(id);
+    // Switching conversations drops anything waiting in the queue.
+    setQueued([]);
     send({ type: "sc-select", conversationId: id });
   };
 
@@ -741,6 +837,8 @@ function App() {
     send({ type: "sc-delete", conversationId: id });
     setConversations((prev) => prev.filter((c) => c.id !== id));
     if (currentConversationId() === id) {
+      // The queue belongs to the deleted conversation; drop it with it.
+      setQueued([]);
       const next = conversations().find((c) => c.id !== id);
       setCurrentConversationId(next?.id ?? null);
     }
@@ -1185,6 +1283,7 @@ function App() {
           class="new-session-button"
           onClick={() => {
             setDropdownOpen(false);
+            setQueued([]);
             send({ type: "sc-new" });
           }}
           aria-label="New chat"
@@ -1612,11 +1711,54 @@ function App() {
           </div>
         </Show>
 
+        <Show when={queued().length > 0}>
+          <div class="queued-messages" aria-label="Queued messages">
+            <For each={queued()}>
+              {(item) => (
+                <div
+                  class="queued-message"
+                  role="button"
+                  tabIndex={0}
+                  aria-label={`Edit queued message: ${item.text}`}
+                  title="Click to edit — removes this message and any after it"
+                  onClick={() => editQueued(item.id)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" || event.key === " ") {
+                      event.preventDefault();
+                      editQueued(item.id);
+                    }
+                  }}
+                >
+                  <span class="queued-message__text">{item.text}</span>
+                  <Show when={item.images.length > 0}>
+                    <span class="queued-message__images" title={`${item.images.length} image(s)`}>
+                      📎{item.images.length}
+                    </span>
+                  </Show>
+                  <button
+                    type="button"
+                    class="queued-message__remove"
+                    aria-label="Remove from queue"
+                    title="Remove from queue"
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      removeQueued(item.id);
+                    }}
+                  >
+                    ×
+                  </button>
+                </div>
+              )}
+            </For>
+          </div>
+        </Show>
+
         <form
           class={`input-container${dragOver() ? " input-container--dragover" : ""}`}
           onSubmit={(e) => {
             e.preventDefault();
-            submit();
+            const keyboard = (e as unknown as { shiftKey?: boolean }).shiftKey === true;
+            submit({ queue: keyboard });
           }}
           onDragOver={(e) => {
             if (!e.dataTransfer?.types.includes("Files")) return;
@@ -1645,7 +1787,7 @@ function App() {
               setInput(text);
               handleInputModeChange(text);
             }}
-            onSubmit={submit}
+            onSubmit={(modifiers) => submit({ queue: modifiers?.shiftKey === true })}
             disabled={false}
             placeholder={
               inputMode() === "shell"
@@ -1711,6 +1853,18 @@ function App() {
                 <svg viewBox="0 0 10 10" fill="currentColor">
                   <rect width="10" height="10" rx="2" />
                 </svg>
+              </button>
+            </Show>
+            <Show when={isStreaming() && (input().trim().length > 0 || images().length > 0)}>
+              <button
+                type="button"
+                class="shortcut-button shortcut-button--queue"
+                onClick={() => queueMessage()}
+                aria-label="Queue message"
+                title="Queue this message to run after the current turn (⇧⌘⏎)"
+              >
+                <span>⇧⌘⏎</span>
+                <span class="queue-label">Queue</span>
               </button>
             </Show>
             <Show when={!isStreaming() || input().trim().length > 0 || images().length > 0}>
