@@ -2037,6 +2037,12 @@ body.vscode-high-contrast {
   font-size: var(--font-size-base);
 }
 .question-prompt__custom::placeholder { color: var(--input-placeholder-foreground); }
+textarea.question-prompt__custom {
+  width: 100%;
+  resize: vertical;
+  min-height: 34px;
+  line-height: 1.4;
+}
 .question-prompt__actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .question-prompt__pager { display: flex; align-items: center; gap: 6px; }
 .question-prompt__count { font-size: var(--font-size-small); color: var(--description-foreground); }

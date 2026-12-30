@@ -351,6 +351,13 @@ export class QuestionViewProvider implements vscode.WebviewViewProvider {
     padding: 3px 6px;
     font-size: var(--vscode-font-size);
   }
+  textarea.qg-custom {
+    width: 100%;
+    resize: vertical;
+    min-height: 40px;
+    font-family: inherit;
+    line-height: 1.4;
+  }
   .qg-actions { display: flex; gap: 6px; align-items: center; }
   .qg-btn {
     background: var(--vscode-button-secondaryBackground);
@@ -562,12 +569,18 @@ export class QuestionViewProvider implements vscode.WebviewViewProvider {
       block.appendChild(options);
 
       if (qi.custom !== false) {
-        const custom = document.createElement("input");
+        const custom = document.createElement("textarea");
         custom.className = "qg-custom";
-        custom.type = "text";
-        custom.placeholder = "Additional response (optional)";
+        custom.rows = 2;
+        custom.placeholder = "Additional response (optional) — Enter responds, Shift+Enter adds a line";
         custom.value = form.custom;
         custom.addEventListener("input", () => { form.custom = custom.value; updatePrimary(); });
+        custom.addEventListener("keydown", (e) => {
+          if (e.key === "Enter" && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
+            e.preventDefault();
+            primary.click();
+          }
+        });
         block.appendChild(custom);
       }
       card.appendChild(block);

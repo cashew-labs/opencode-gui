@@ -110,12 +110,18 @@ export function QuestionPrompt(props: QuestionPromptProps) {
         </div>
 
         <Show when={current().custom !== false}>
-          <input
+          <textarea
             class="question-prompt__custom"
-            type="text"
-            placeholder="Custom answer (optional)"
+            rows={2}
+            placeholder="Custom answer (optional) — Enter responds, Shift+Enter adds a line"
             value={curForm().custom}
             onInput={(e) => updateForm(index(), { custom: e.currentTarget.value })}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
+                e.preventDefault();
+                submit();
+              }
+            }}
           />
         </Show>
       </div>}
