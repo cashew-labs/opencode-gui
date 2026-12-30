@@ -26,7 +26,7 @@ description: |
   3. Use the query as if you were talking to another engineer. Bad: "logger impl" Good: "where is the logger implemented, we're trying to find out how to log to files"
   4. Make sure to formulate the query in such a way that the agent knows when it's done or has found the result.
 mode: subagent
-model: anthropic/claude-sonnet-4-5-20250929
+model: splash/local/qwen-4-35b-a3b-splash
 temperature: 0.1
 tools:
   read: true

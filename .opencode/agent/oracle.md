@@ -48,7 +48,7 @@ description: |
   ```
 
 mode: subagent
-model: openai/gpt-5
+model: splash/local/qwen-4-35b-a3b-splash
 temperature: 0.1
 reasoningEffort: high
 store: false

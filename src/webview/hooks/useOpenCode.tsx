@@ -68,6 +68,11 @@ function authorizedFetch(
   };
 }
 
+const SPLASH_MODEL = {
+  providerID: "splash",
+  id: "local/qwen-4-35b-a3b-splash",
+};
+
 export interface InitData {
   currentSessionId?: string | null;
   currentSessionTitle?: string;
@@ -219,6 +224,15 @@ export function createOpenCode() {
         const detail = await switchResponse.text();
         throw new Error(`Failed to switch agent to ${agent}: HTTP ${switchResponse.status}${detail ? `: ${detail.slice(0, 200)}` : ""}`);
       }
+    }
+    const modelResponse = await authedFetch(`${baseUrl}/session/${sessionId}/model`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: SPLASH_MODEL }),
+    });
+    if (!modelResponse.ok) {
+      const detail = await modelResponse.text();
+      throw new Error(`Failed to switch model to Splash: HTTP ${modelResponse.status}${detail ? `: ${detail.slice(0, 200)}` : ""}`);
     }
     const url = `${baseUrl}/session/${sessionId}/prompt`;
 
