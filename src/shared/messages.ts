@@ -304,6 +304,12 @@ export const HostMessageSchema = z.discriminatedUnion("type", [
     type: z.literal("select-session"),
     sessionId: z.string(),
   }),
+  // QuestionGate section configuration: the chat webview renders questions
+  // inline (copilot-style card) while the Questions section is disabled.
+  z.object({
+    type: z.literal("opencode-config"),
+    questionsSection: z.boolean(),
+  }),
 ]);
 export type HostMessage = z.infer<typeof HostMessageSchema>;
 

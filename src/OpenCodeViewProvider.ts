@@ -58,6 +58,15 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
 
   /** Optional sink for forwarding chat questions to the Questions sidebar. */
   private _questionSink?: QuestionViewProvider;
+  private _configListener?: vscode.Disposable;
+
+  /** Tell the webview whether the QuestionGate Questions section is enabled. */
+  private _pushQuestionsSectionConfig() {
+    const enabled = vscode.workspace
+      .getConfiguration("opencode")
+      .get<boolean>("questionsSection", false);
+    this.sendHostMessage({ type: "opencode-config", questionsSection: enabled });
+  }
 
   public setQuestionSink(sink: QuestionViewProvider) {
     this._questionSink = sink;
@@ -94,6 +103,17 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
     const html = this._getHtmlForWebview(webviewView.webview, devServerConfig);
     logger.info("Generated webview HTML length:", html.length);
     webviewView.webview.html = html;
+
+    // Push the QuestionGate-section config so the webview knows whether to
+    // render questions inline (section disabled) or defer to the pane.
+    this._pushQuestionsSectionConfig();
+    if (!this._configListener) {
+      this._configListener = vscode.workspace.onDidChangeConfiguration((e) => {
+        if (e.affectsConfiguration("opencode.questionsSection")) {
+          this._pushQuestionsSectionConfig();
+        }
+      });
+    }
 
     webviewView.webview.onDidReceiveMessage(async (data: unknown) => {
       // Handle proxy messages directly (they don't go through parseWebviewMessage)

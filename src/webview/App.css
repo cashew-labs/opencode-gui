@@ -2054,3 +2054,11 @@ body.vscode-high-contrast {
 .question-prompt__btn--primary { background: var(--primary); color: var(--foreground); border-color: var(--primary); }
 .question-prompt__btn--primary:hover { background: var(--focus-border); }
 .question-prompt__btn--danger { background: var(--input-validation-error-background); color: var(--error-foreground); border-color: var(--input-validation-error-border); }
+
+/* Inline question cards when the QuestionGate section is disabled. */
+.inline-questions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 16px;
+}

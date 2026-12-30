@@ -6,6 +6,7 @@ import { TopBar } from "./components/TopBar";
 import { ContextIndicator } from "./components/ContextIndicator";
 import { FileChangesSummary } from "./components/FileChangesSummary";
 import { PermissionPrompt } from "./components/PermissionPrompt";
+import { QuestionPrompt } from "./components/QuestionPrompt";
 import { useOpenCode, type PromptPartInput } from "./hooks/useOpenCode";
 import { useSync } from "./state/sync";
 import type { FilePartInput } from "@opencode-ai/sdk/v2/client";
@@ -331,6 +332,9 @@ function App() {
   const sessions = sync.sessions;
   const pendingPermissions = sync.aggregatedPermissions;
   const pendingQuestions = sync.aggregatedQuestions;
+  // QuestionGate Questions section enabled? Pushed by the host from
+  // opencode.questionsSection (default false → questions render inline).
+  const [questionsSection, setQuestionsSection] = createSignal(false);
   const contextInfo = sync.contextInfo;
   const fileChanges = sync.fileChanges;
   const isThinking = sync.isThinking;
@@ -848,6 +852,16 @@ function App() {
     };
     window.addEventListener("message", handleHostMessage);
     onCleanup(() => window.removeEventListener("message", handleHostMessage));
+
+    // QuestionGate-section config: when the section is disabled (default),
+    // questions render inline in the conversation instead of the pane.
+    const handleConfigMessage = (event: MessageEvent) => {
+      const parsed = parseHostMessage(event.data);
+      if (!parsed || parsed.type !== "opencode-config") return;
+      setQuestionsSection(parsed.questionsSection === true);
+    };
+    window.addEventListener("message", handleConfigMessage);
+    onCleanup(() => window.removeEventListener("message", handleConfigMessage));
   });
 
   // Automatic retry: when the in-flight message has had no activity for
@@ -1604,6 +1618,23 @@ function App() {
         incomingImages={incomingImages}
         onOpenImage={handleOpenImage}
       />
+
+      {/* QuestionGate section disabled (default): questions render inline in
+          the conversation with the copilot-style card instead of the pane. */}
+      <Show when={!questionsSection() && pendingQuestions().size > 0}>
+        <div class="inline-questions">
+          <For each={Array.from(pendingQuestions().values())}>
+            {(q) => (
+              <QuestionPrompt
+                question={q}
+                onRespond={handleQuestionRespond}
+                onCancel={handleQuestionCancel}
+                onQuit={handleQuestionQuit}
+              />
+            )}
+          </For>
+        </div>
+      </Show>
 
       <Show when={hasMessages()}>
         <div class="input-divider" />

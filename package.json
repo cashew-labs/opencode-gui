@@ -60,6 +60,15 @@
           "type": "boolean",
           "default": false,
           "description": "Require Azure DevOps work items for Todoer tasks (Metrogro workspace)."
+        },
+        "opencode.questionsSection": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show the QuestionGate Questions section/view (sidebar and panel). When disabled (default), questions are asked inline in the OpenCode conversation with the copilot-style question card.",
+          "tags": [
+            "questions",
+            "questiongate"
+          ]
         }
       }
     },
@@ -87,7 +96,8 @@
         {
           "type": "webview",
           "id": "opencode.questionView",
-          "name": "Questions"
+          "name": "Questions",
+          "when": "config.opencode.questionsSection"
         },
         {
           "type": "webview",
