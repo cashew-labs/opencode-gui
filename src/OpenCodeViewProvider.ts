@@ -12,6 +12,7 @@ import type {
   IncomingMessage,
 } from "./shared/messages";
 import { parseWebviewMessage } from "./shared/messages";
+import { respondToCopilotRequest } from "./copilot-bridge";
 import { parseFileReferenceTarget } from "./shared/fileReferences";
 import { getOpenCodeServerPassword, opencodeAuthHeader } from "./shared/opencodeServer";
 import { extractMessageIdFromBody } from "./shared/messageId";
@@ -203,6 +204,19 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
       case "questions-state":
         this._handleQuestionsState(message);
         break;
+      case "mcp-question-resolve": {
+        const dir = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+        if (dir) {
+          try {
+            respondToCopilotRequest(dir, message.requestId, message.decision, message.answers);
+          } catch (e) {
+            getLogger().warn(
+              `[ViewProvider] mcp-question-resolve failed: ${e instanceof Error ? e.message : String(e)}`,
+            );
+          }
+        }
+        break;
+      }
       case "message-track":
         await this._handleMessageTrack(message);
         break;

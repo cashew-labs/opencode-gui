@@ -100,6 +100,21 @@ import { vscode } from "./utils/vscode";
 import { Id } from "./utils/id";
 import { logger } from "./utils/logger";
 import { extractMentions } from "./utils/editorContent";
+
+/** Copilot-bridge question as forwarded by the host for inline cards. */
+type McpGateQuestion = {
+  request: {
+    id: string;
+    sessionID: string;
+    questions: Array<{
+      question: string;
+      header: string;
+      options: Array<{ label: string; description: string }>;
+      multiple?: boolean;
+      custom?: boolean;
+    }>;
+  };
+};
 import {
   encodeFileMentionReference,
   parseFileMentionReference,
@@ -335,6 +350,9 @@ function App() {
   // QuestionGate Questions section enabled? Pushed by the host from
   // opencode.questionsSection (default false → questions render inline).
   const [questionsSection, setQuestionsSection] = createSignal(false);
+  // Copilot-bridge (opencode_ask) questions forwarded by the host for inline
+  // cards while the Questions section is disabled.
+  const [mcpQuestions, setMcpQuestions] = createSignal<McpGateQuestion[]>([]);
   const contextInfo = sync.contextInfo;
   const fileChanges = sync.fileChanges;
   const isThinking = sync.isThinking;
@@ -862,6 +880,15 @@ function App() {
     };
     window.addEventListener("message", handleConfigMessage);
     onCleanup(() => window.removeEventListener("message", handleConfigMessage));
+
+    // Copilot-bridge questions for the inline cards.
+    const handleMcpQuestions = (event: MessageEvent) => {
+      const parsed = parseHostMessage(event.data);
+      if (!parsed || parsed.type !== "mcp-questions") return;
+      setMcpQuestions(parsed.questions as McpGateQuestion[]);
+    };
+    window.addEventListener("message", handleMcpQuestions);
+    onCleanup(() => window.removeEventListener("message", handleMcpQuestions));
   });
 
   // Automatic retry: when the in-flight message has had no activity for
@@ -1478,6 +1505,23 @@ function App() {
     await rejectQuestion(requestId, sessionId);
   };
 
+  // Route an inline-card resolution: bridge questions (mcp: ids) go back over
+  // the webview channel to respondToCopilotRequest; runtime questions use the
+  // SDK reply/cancel/quit handlers.
+  const resolveQuestion = (
+    requestId: string,
+    decision: "respond" | "cancel" | "quit",
+    answers?: string[][],
+  ) => {
+    if (requestId.startsWith("mcp:")) {
+      vscode.postMessage({ type: "mcp-question-resolve", requestId, decision, answers });
+      return;
+    }
+    if (decision === "respond") void handleQuestionRespond(requestId, answers ?? []);
+    else if (decision === "cancel") void handleQuestionCancel(requestId);
+    else void handleQuestionQuit(requestId);
+  };
+
   // Forward question state (and the current conversation) to the extension
   // host so the Questions sidebar view can render the same dropdown list.
   createEffect(() => {
@@ -1621,15 +1665,29 @@ function App() {
 
       {/* QuestionGate section disabled (default): questions render inline in
           the conversation with the copilot-style card instead of the pane. */}
-      <Show when={!questionsSection() && pendingQuestions().size > 0}>
+      <Show when={!questionsSection() && (pendingQuestions().size > 0 || mcpQuestions().length > 0)}>
         <div class="inline-questions">
           <For each={Array.from(pendingQuestions().values())}>
             {(q) => (
               <QuestionPrompt
                 question={q}
-                onRespond={handleQuestionRespond}
-                onCancel={handleQuestionCancel}
-                onQuit={handleQuestionQuit}
+                onRespond={(id, a) => resolveQuestion(id, "respond", a)}
+                onCancel={(id) => resolveQuestion(id, "cancel")}
+                onQuit={(id) => resolveQuestion(id, "quit")}
+              />
+            )}
+          </For>
+          <For each={mcpQuestions()}>
+            {(gq) => (
+              <QuestionPrompt
+                question={{
+                  id: gq.request.id,
+                  sessionID: gq.request.sessionID,
+                  questions: gq.request.questions,
+                }}
+                onRespond={(id, a) => resolveQuestion(id, "respond", a)}
+                onCancel={(id) => resolveQuestion(id, "cancel")}
+                onQuit={(id) => resolveQuestion(id, "quit")}
               />
             )}
           </For>

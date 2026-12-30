@@ -183,11 +183,15 @@ export async function activate(context: vscode.ExtensionContext) {
       const dir = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
       if (!dir) {
         questionProvider.setCopilotQuestions([], []);
+        provider.sendHostMessage({ type: "mcp-questions", questions: [] });
         return;
       }
       const staleAfterMs = vscode.workspace.getConfiguration("opencode").get<number>("staleAfterMs", 600000);
       const result = readCopilotRequests(dir, staleAfterMs);
       questionProvider.setCopilotQuestions(result.questions, result.sessions);
+      // Forward to the chat webview so inline question cards (Questions
+      // section disabled) can show and resolve copilot-bridge questions.
+      provider.sendHostMessage({ type: "mcp-questions", questions: result.questions });
     } catch {
       // Non-fatal: bridge directory may not exist yet.
     }

@@ -350,6 +350,14 @@ export const WebviewMessageSchema = z.discriminatedUnion("type", [
     questions: z.array(QuestionSchema),
     currentSessionId: z.string().nullish(),
   }),
+  // Resolve a copilot-bridge (opencode_ask) question from an inline card in
+  // the chat webview: respond with answers, cancel, or quit the wait.
+  z.object({
+    type: z.literal("mcp-question-resolve"),
+    requestId: z.string(),
+    decision: z.enum(["respond", "cancel", "quit"]),
+    answers: z.array(z.array(z.string())).optional(),
+  }),
   // MessageId retry protocol: register/refresh a messageId with QuestionGate
   // so timeouts can be retried with cached partial events instead of
   // duplicating work.
