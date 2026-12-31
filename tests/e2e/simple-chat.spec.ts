@@ -1297,3 +1297,30 @@ test.describe("SimpleChat message queue", () => {
     await expect(page.locator('[role="article"][aria-label="assistant message"]').last()).toContainText("beta");
   });
 });
+
+test.describe("SimpleChat context usage chip", () => {
+  test("shows live token usage from the router's final usage chunk", async ({
+    openSimpleChat,
+    fakeServers,
+  }) => {
+    const page = await openSimpleChat({ completionChunks: textCompletion("pong") });
+    fakeServers.queueCompletions([
+      [
+        // Content + finish without [DONE], then the router's usage chunk.
+        ...textCompletion("pong").slice(0, -1),
+        `data: ${JSON.stringify({
+          choices: [],
+          usage: { prompt_tokens: 500000, completion_tokens: 2000 },
+        })}\n\n`,
+        "data: [DONE]\n\n",
+      ],
+    ]);
+
+    await send(page, "hello");
+    await expect(page.locator('[role="log"]')).toContainText("pong", { timeout: 15000 });
+
+    const chip = page.locator(".simple-chip").filter({ hasText: /^ctx/ });
+    await expect(chip).toHaveText("ctx 502k/1000k", { timeout: 10000 });
+    await expect(chip).toHaveAttribute("title", /502,000 of 1,000,000 tokens/);
+  });
+});

@@ -15,6 +15,7 @@ import type {
   ChatModelsSnapshot as HostModelsSnapshot,
   ChatVerbosity,
   ChatGearScope,
+  ConversationUsage as HostConversationUsage,
   ExchangeRecord,
   WorkspaceTodo,
   MemoryEntry,
@@ -107,6 +108,7 @@ interface ChatState {
   setPermissions: (rules: PermissionRule[]) => void;
   setWorkspaceRoot: (root: string | null) => void;
   setStatus: (status: "idle" | "streaming" | "waiting-permission", conversationId?: string | null) => void;
+  setUsage: (conversationId: string, usage: HostConversationUsage) => void;
   setHostError: (message: string | null) => void;
   setVerbosity: (verbosity: ChatVerbosity) => void;
   setTodos: (todos: WorkspaceTodo[]) => void;
@@ -303,6 +305,9 @@ function applyHostMessage(msg: HostMessage, state: ChatState) {
       state.setStatus(msg.status, msg.conversationId);
       if (msg.model) state.setModel(msg.model);
       break;
+    case "sc-usage":
+      state.setUsage(msg.conversationId, msg.usage);
+      break;
     case "sc-gear-state":
       state.setGearScope(msg.scope);
       state.setGearLogging(msg.settings.logging);
@@ -397,6 +402,17 @@ function App() {
     setStatusByConversation((prev) => ({ ...prev, [id]: next }));
   };
   const [hostError, setHostError] = createSignal<string | null>(null);
+  /**
+   * Per-conversation token usage from the router's final usage chunk (or a
+   * charsPerToken estimate), rendered in the context chip as used/limit.
+   */
+  const [usageByConversation, setUsageByConversation] = createSignal<
+    Record<string, HostConversationUsage>
+  >({});
+  const currentUsage = createMemo<HostConversationUsage | null>(() => {
+    const id = currentConversationId();
+    return id ? usageByConversation()[id] ?? null : null;
+  });
   const [verbosity, setVerbosity] = createSignal<ChatVerbosity>("terse");
   const [verbosityMenuOpen, setVerbosityMenuOpen] = createSignal(false);
   const [gearOpen, setGearOpen] = createSignal(false);
@@ -542,6 +558,8 @@ function App() {
       setPermissions,
       setWorkspaceRoot,
       setStatus,
+      setUsage: (conversationId: string, usage: HostConversationUsage) =>
+        setUsageByConversation((prev) => ({ ...prev, [conversationId]: usage })),
       setHostError,
       setVerbosity,
       setGearScope,
@@ -1939,8 +1957,15 @@ function App() {
             <span class="simple-speech-error">{speechError()}</span>
           </Show>
           <Show when={models()?.contextLimit}>
-            <span class="simple-chip" title="Context limit reported by QuestionGate">
-              ctx {Math.round((models()!.contextLimit ?? 0) / 1000)}k
+            <span
+              class="simple-chip"
+              title={
+                currentUsage()
+                  ? `Context usage from the router${currentUsage()!.estimated ? " (estimated from character counts)" : ""}: ${currentUsage()!.contextTokens.toLocaleString()} of ${(models()!.contextLimit ?? 0).toLocaleString()} tokens`
+                  : "Context limit reported by QuestionGate"
+              }
+            >
+              ctx{currentUsage() ? ` ${Math.round(currentUsage()!.contextTokens / 1000)}k` : ""}/{Math.round((models()!.contextLimit ?? 0) / 1000)}k
             </span>
           </Show>
           <Show when={permissions().some((p) => p.effect === "allow")}>

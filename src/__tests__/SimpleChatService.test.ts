@@ -812,6 +812,128 @@ describe("SimpleChatService reasoning blocks", () => {
   });
 });
 
+describe("SimpleChatService context usage", () => {
+  const sse = (delta: Record<string, unknown>, finish: string | null = null) =>
+    `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
+  const usageChunk = (promptTokens: number, completionTokens: number) =>
+    `data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: promptTokens, completion_tokens: completionTokens } })}\n\n`;
+
+  it("parses the final usage chunk with empty choices", () => {
+    expect(
+      parseChatCompletionChunk(
+        JSON.stringify({ choices: [], usage: { prompt_tokens: 120, completion_tokens: 8 } }),
+      ),
+    ).toEqual({
+      usage: { promptTokens: 120, completionTokens: 8 },
+    });
+  });
+
+  it("records real router usage and persists it on the conversation", async () => {
+    const { service, posted } = createTestService();
+    const requestBodies: Array<Record<string, unknown>> = [];
+    (service as unknown as { deps: { platform: SimpleChatPlatform } }).deps.platform = {
+      ...testPlatform(),
+      http: Object.assign(
+        async () => ({ status: 200, headers: {}, text: "{}" }),
+        {
+          stream: (
+            options: { body?: string },
+            onChunk: (chunk: string) => void,
+          ) => {
+            requestBodies.push(JSON.parse(options.body ?? "{}") as Record<string, unknown>);
+            onChunk(sse({ content: "hi" }));
+            onChunk(sse({}, "stop"));
+            onChunk(usageChunk(120, 8));
+            return Object.assign(Promise.resolve({ status: 200, headers: {}, text: "" }), {
+              cancel: () => undefined,
+            });
+          },
+        },
+      ) as SimpleChatPlatform["http"],
+    };
+
+    await service.handlePrompt("", "msg_usage_1", "hello");
+
+    // The request asks the router for token counts.
+    expect(requestBodies[0].stream_options).toEqual({ include_usage: true });
+
+    const usageEvent = posted.find((m) => m.type === "sc-usage") as
+      | { type: "sc-usage"; conversationId: string; usage: import("../SimpleChatService").ConversationUsage }
+      | undefined;
+    expect(usageEvent).toBeTruthy();
+    expect(usageEvent!.usage).toEqual({
+      promptTokens: 120,
+      completionTokens: 8,
+      contextTokens: 128,
+      estimated: false,
+    });
+
+    const conversation = service
+      .getConversations()
+      .find((c) => c.id === usageEvent!.conversationId);
+    expect(conversation?.usage?.contextTokens).toBe(128);
+    expect(conversation?.usage?.estimated).toBe(false);
+  });
+
+  it("estimates usage from charsPerToken when the router omits the usage chunk", async () => {
+    const { service, posted } = createTestService();
+    (service as unknown as { deps: { platform: SimpleChatPlatform } }).deps.platform = {
+      ...testPlatform(),
+      http: Object.assign(
+        async () => ({ status: 200, headers: {}, text: "{}" }),
+        {
+          stream: (_options: unknown, onChunk: (chunk: string) => void) => {
+            onChunk(sse({ content: "hello there" }));
+            onChunk(sse({}, "stop"));
+            return Object.assign(Promise.resolve({ status: 200, headers: {}, text: "" }), {
+              cancel: () => undefined,
+            });
+          },
+        },
+      ) as SimpleChatPlatform["http"],
+    };
+    (service as unknown as { capabilitiesCharsPerToken?: number }).capabilitiesCharsPerToken = 4;
+
+    await service.handlePrompt("", "msg_usage_2", "say hello there");
+
+    const usageEvent = posted.find((m) => m.type === "sc-usage") as
+      | { type: "sc-usage"; conversationId: string; usage: import("../SimpleChatService").ConversationUsage }
+      | undefined;
+    expect(usageEvent).toBeTruthy();
+    expect(usageEvent!.usage.estimated).toBe(true);
+    // Completion "hello there" is 11 chars at 4 chars/token.
+    expect(usageEvent!.usage.completionTokens).toBe(3);
+    // Prompt tokens cover the system prompt too, so only bound them.
+    expect(usageEvent!.usage.promptTokens).toBeGreaterThan(0);
+    expect(usageEvent!.usage.contextTokens).toBe(
+      usageEvent!.usage.promptTokens + usageEvent!.usage.completionTokens,
+    );
+  });
+
+  it("posts no usage event when neither usage nor charsPerToken is available", async () => {
+    const { service, posted } = createTestService();
+    (service as unknown as { deps: { platform: SimpleChatPlatform } }).deps.platform = {
+      ...testPlatform(),
+      http: Object.assign(
+        async () => ({ status: 200, headers: {}, text: "{}" }),
+        {
+          stream: (_options: unknown, onChunk: (chunk: string) => void) => {
+            onChunk(sse({ content: "hi" }));
+            onChunk(sse({}, "stop"));
+            return Object.assign(Promise.resolve({ status: 200, headers: {}, text: "" }), {
+              cancel: () => undefined,
+            });
+          },
+        },
+      ) as SimpleChatPlatform["http"],
+    };
+
+    await service.handlePrompt("", "msg_usage_3", "hello");
+
+    expect(posted.some((m) => m.type === "sc-usage")).toBe(false);
+  });
+});
+
 describe("SimpleChatService truncated response continuation", () => {
   function installResponses(
     service: SimpleChatService,

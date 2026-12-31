@@ -169,8 +169,27 @@ export interface ChatConversation {
   changedFiles: ChangedFile[];
   /** Request/response cards, one per completion sent for this conversation. */
   exchanges: ExchangeRecord[];
+  /** Token usage of the most recent completion (context-usage chip). */
+  usage?: ConversationUsage;
   createdAt: number;
   updatedAt: number;
+}
+
+/**
+ * Token usage of the most recent completion, surfaced in the chat view's
+ * context chip. Real numbers come from the router's final SSE usage chunk
+ * (requested via stream_options.include_usage); when the router omits it the
+ * service estimates from the capabilities' charsPerToken and flags it.
+ */
+export interface ConversationUsage {
+  /** Prompt tokens the most recent completion saw (the whole context). */
+  promptTokens: number;
+  /** Completion tokens the most recent completion produced. */
+  completionTokens: number;
+  /** promptTokens + completionTokens: what the next call will see. */
+  contextTokens: number;
+  /** True when derived from charsPerToken estimation, not router usage. */
+  estimated: boolean;
 }
 
 export type ChatMode = "plan" | "agent";
@@ -324,6 +343,7 @@ export type SimpleChatHostMessage =
   | { type: "sc-todos"; conversationId: string; todos: WorkspaceTodo[] }
   | { type: "sc-memories"; conversationId: string; memories: MemoryEntry[] }
   | { type: "sc-status"; status: "idle" | "streaming" | "waiting-permission"; model?: string; conversationId?: string }
+  | { type: "sc-usage"; conversationId: string; usage: ConversationUsage }
   | { type: "sc-error"; message: string }
   | { type: "sc-models"; models: ChatModelsSnapshot | null }
   | { type: "sc-search-files-result"; files: string[] }
@@ -501,6 +521,8 @@ export interface ChatCompletionChunkDelta {
     name?: string;
     argumentsDelta?: string;
   }>;
+  /** Token counts carried by the final usage chunk (stream_options). */
+  usage?: { promptTokens: number; completionTokens: number };
 }
 
 /**
@@ -517,7 +539,23 @@ export function parseChatCompletionChunk(payload: string): ChatCompletionChunkDe
     return null;
   }
   const choice = parsed?.choices?.[0];
-  if (!choice) return null;
+  if (!choice) {
+    // The final usage chunk carries an empty choices array and a top-level
+    // usage object (requested via stream_options.include_usage).
+    const usage = parsed?.usage;
+    if (usage && typeof usage === "object") {
+      const promptTokens =
+        typeof usage.prompt_tokens === "number" ? usage.prompt_tokens : undefined;
+      const completionTokens =
+        typeof usage.completion_tokens === "number" ? usage.completion_tokens : undefined;
+      if (promptTokens !== undefined || completionTokens !== undefined) {
+        return {
+          usage: { promptTokens: promptTokens ?? 0, completionTokens: completionTokens ?? 0 },
+        };
+      }
+    }
+    return null;
+  }
   const delta = choice.delta ?? {};
   const result: ChatCompletionChunkDelta = {};
   if (typeof delta.content === "string" && delta.content.length > 0) {
@@ -541,7 +579,7 @@ export function parseChatCompletionChunk(payload: string): ChatCompletionChunkDe
       }))
       .filter((tc) => tc.id || tc.name || tc.argumentsDelta);
   }
-  if (!result.content && !result.reasoning && !result.finishReason && !result.toolCalls) {
+  if (!result.content && !result.reasoning && !result.finishReason && !result.toolCalls && !result.usage) {
     return null;
   }
   return result;
@@ -1203,6 +1241,11 @@ export class SimpleChatService {
   private permissions: PermissionRule[] = [...DEFAULT_PERMISSIONS];
   private permissionWorkspace: string | null = null;
   private streams = new Map<string, StreamState>();
+  /**
+   * charsPerToken from the router's capabilities, cached for the usage
+   * estimator when a completion's stream omits the final usage chunk.
+   */
+  private capabilitiesCharsPerToken?: number;
   private pendingPermissions = new Map<string, PermissionRequest>();
   private eventMirrorCounter = 0;
   /** Active agent id for new turns; built-ins plus named personas. */
@@ -1907,6 +1950,12 @@ export class SimpleChatService {
     const res = await this.gateRequest("GET", "/connections", undefined, undefined, this.gateUrl);
     if (res.ok && res.body?.capabilities) {
       const caps = res.body.capabilities;
+      // Cache charsPerToken for the usage estimator: when the router omits
+      // the final usage chunk, completion/prompt character counts are
+      // divided by it to approximate token counts.
+      if (typeof caps.charsPerToken === "number" && caps.charsPerToken > 0) {
+        this.capabilitiesCharsPerToken = caps.charsPerToken;
+      }
       return {
         model: typeof caps.model === "string" ? caps.model : undefined,
         contextLimit: typeof caps.contextLimit === "number" ? caps.contextLimit : undefined,
@@ -2949,6 +2998,9 @@ export class SimpleChatService {
       tools,
       stream: true,
       message_id: messageId,
+      // Ask the router for token counts in the final SSE chunk so the
+      // context-usage chip shows real usage instead of an estimate.
+      stream_options: { include_usage: true },
       // Ask for image output: the Splash router injects an SVG instruction
       // and rasterizes the reply into image blocks when the served model
       // advertises image output (see fetchModels / outputModalities).
@@ -2962,6 +3014,8 @@ export class SimpleChatService {
     const toolBuffers = new Map<number, { id?: string; name?: string; args: string }>();
     let finishReason: string | undefined;
     let reasoningStarted = false;
+    /** Token counts from the stream's final usage chunk, when present. */
+    let lastUsage: { promptTokens: number; completionTokens: number } | undefined;
     /**
      * Tool calls already committed to the assistant message in an earlier
      * iteration of the agent loop. Each completion only contributes the calls
@@ -3041,6 +3095,7 @@ export class SimpleChatService {
         }
       }
       if (delta.finishReason) finishReason = delta.finishReason;
+      if (delta.usage) lastUsage = delta.usage;
     };
 
     // SSE frames can straddle network chunks, so the parser keeps its own
@@ -3109,6 +3164,48 @@ export class SimpleChatService {
       }
     } finally {
       clearInterval(abortTimer);
+    }
+
+    // Record token usage for the context-usage chip: real router usage when
+    // the stream carried the final usage chunk, otherwise a charsPerToken
+    // estimate from the request/response character counts.
+    let usage: ConversationUsage | undefined;
+    if (lastUsage) {
+      usage = {
+        promptTokens: lastUsage.promptTokens,
+        completionTokens: lastUsage.completionTokens,
+        contextTokens: lastUsage.promptTokens + lastUsage.completionTokens,
+        estimated: false,
+      };
+    } else {
+      const charsPerToken = this.capabilitiesCharsPerToken;
+      if (charsPerToken && charsPerToken > 0) {
+        // Wire-format messages: content is a string or a parts array.
+        const promptChars = messages.reduce((sum, m) => {
+          const content = m.content;
+          const text =
+            typeof content === "string"
+              ? content
+              : content === undefined || content === null
+                ? ""
+                : JSON.stringify(content);
+          return sum + text.length;
+        }, 0);
+        const completionChars =
+          (assistantMessage.text?.length ?? 0) + (assistantMessage.reasoning?.length ?? 0);
+        const promptTokens = Math.max(1, Math.round(promptChars / charsPerToken));
+        const completionTokens = Math.max(1, Math.round(completionChars / charsPerToken));
+        usage = {
+          promptTokens,
+          completionTokens,
+          contextTokens: promptTokens + completionTokens,
+          estimated: true,
+        };
+      }
+    }
+    if (usage) {
+      conversation.usage = usage;
+      this.deps.post({ type: "sc-usage", conversationId: stream.conversationId, usage });
     }
 
     for (const [, buffered] of toolBuffers) {
