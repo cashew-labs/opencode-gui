@@ -7,6 +7,7 @@ import { OpenCodeViewProvider } from "./OpenCodeViewProvider";
 import { SimpleChatViewProvider } from "./SimpleChatViewProvider";
 import { QuestionViewProvider } from "./QuestionViewProvider";
 import { TodoerViewProvider } from "./TodoerViewProvider";
+import { DeltaViewProvider } from "./DeltaViewProvider";
 import { QuestionGateHealthStatus } from "./questionGateHealth";
 import { readCopilotRequests } from "./copilot-bridge";
 import type { HostMessage, Question } from "./shared/messages";
@@ -115,13 +116,33 @@ export async function activate(context: vscode.ExtensionContext) {
   );
   provider.setQuestionSink(questionProvider);
 
+  // Delta sidebar view — per-workspace git history since the last push (or
+  // since the live remote after a fetch), grouped by subject prefix, with
+  // per-file deltas and todo chips that jump back into the Todoer view.
+  // The openTodo hop focuses the Todoer view and expands the item.
+  let todoerViewProviderRef: TodoerViewProvider | undefined;
+  const deltaViewProvider = new DeltaViewProvider(context.extensionUri, {
+    openTodo: async (itemId) => {
+      await vscode.commands.executeCommand("opencode.todoerView.focus");
+      todoerViewProviderRef?.openItem(itemId);
+    },
+  });
+  context.subscriptions.push(
+    vscode.window.registerWebviewViewProvider(DeltaViewProvider.viewType, deltaViewProvider),
+    vscode.commands.registerCommand("opencode.openDeltaWindow", () => deltaViewProvider.openPanel(true)),
+    deltaViewProvider,
+  );
+
   // Todoer sidebar view — a high-level dashboard of todo items across EVERY
   // workspace tracked under ~/.myTodoItems (current workspace first), with
   // per-item status chips, worker states, and updated times.
   const todoerViewProvider = new TodoerViewProvider(context.extensionUri, {
     sendHostMessage: (message) => provider.sendHostMessage(message),
     getTrackedState: (directory) => todoer.getState(directory),
+    getTodoRefIndex: (folder) => deltaViewProvider.getTodoRefIndex(folder),
+    openDelta: ({ folder, sha }) => deltaViewProvider.selectCommit(folder, sha),
   });
+  todoerViewProviderRef = todoerViewProvider;
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(TodoerViewProvider.viewType, todoerViewProvider),
     todoerViewProvider

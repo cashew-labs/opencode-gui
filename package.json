@@ -1,6 +1,6 @@
 {
-  "name": "opencode-vscode",
-  "displayName": "OpenCode GUI",
+  "name": "opencode-splash",
+  "displayName": "OpenCode Splash",
   "description": "OpenCode AI coding agent for VSCode GUI extension",
   "version": "0.4.5",
   "publisher": "TanishqKancharla",
@@ -77,12 +77,12 @@
         {
           "id": "opencode",
           "title": "OpenCode",
-          "icon": "media/icon.svg"
+          "icon": "media/icon.png"
         },
         {
           "id": "opencodeLite",
           "title": "OpenCode-lite",
-          "icon": "media/icon.svg"
+          "icon": "media/icon.png"
         }
       ]
     },
@@ -103,6 +103,11 @@
           "type": "webview",
           "id": "opencode.todoerView",
           "name": "Todoer"
+        },
+        {
+          "type": "webview",
+          "id": "opencode.deltaView",
+          "name": "OpenCode Delta"
         }
       ],
       "opencodeLite": [
@@ -122,6 +127,11 @@
       {
         "command": "opencode.openLiteWindow",
         "title": "OpenCode-Lite: Open viewer window",
+        "category": "OpenCode"
+      },
+      {
+        "command": "opencode.openDeltaWindow",
+        "title": "OpenCode Delta: Open viewer window",
         "category": "OpenCode"
       },
       {

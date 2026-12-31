@@ -17,7 +17,8 @@ type TodoerViewMessage =
   | { type: "ready" }
   | { type: "refresh" }
   | { type: "open-session"; sessionID: string }
-  | { type: "open-log"; dir: string; itemId: string };
+  | { type: "open-log"; dir: string; itemId: string }
+  | { type: "open-delta"; folder: string; sha: string };
 
 export type TodoerViewWorkerStatus = "running" | "idle" | "hung" | "dead";
 
@@ -36,6 +37,12 @@ export interface TodoerViewItemRow {
   dependsOnTitles: string[];
   updatedAt: number;
   worker?: TodoerViewWorker;
+  /**
+   * SHA of the newest git commit in the item's workspace whose subject
+   * references this item id — present only when the workspace git log has
+   * one, which is what enables the "Open Delta" jump button.
+   */
+  deltaSha?: string;
 }
 
 export interface TodoerViewWorkspaceRow {
@@ -60,6 +67,13 @@ export interface TodoerViewDeps {
    * without tracked state fall back to check-in freshness classification.
    */
   getTrackedState?(directory: string): TodoerState | undefined;
+  /**
+   * Todo references found in a workspace's git log (todo id -> newest
+   * commit sha referencing it). Drives the per-item "Open Delta" button.
+   */
+  getTodoRefIndex?(workspacePath: string): Promise<Map<string, string>>;
+  /** Focus the Delta view/panel and select a commit (Open Delta jump). */
+  openDelta?(target: { folder: string; sha: string }): Promise<void> | void;
 }
 
 const RESCAN_INTERVAL_MS = 5000;
@@ -76,6 +90,19 @@ const STATUS_PRIORITY: Record<TodoItemStatus, number> = {
 
 function safeTodoId(itemId: string): string {
   return itemId.replace(/[^a-zA-Z0-9_-]/g, "_");
+}
+
+/** True when two todo-ref indexes differ (order-insensitive). */
+function sameRefIndex(
+  a: Map<string, string> | undefined,
+  b: Map<string, string>,
+): boolean {
+  if (!a) return false;
+  if (a.size !== b.size) return false;
+  for (const [key, sha] of b) {
+    if (a.get(key) !== sha) return false;
+  }
+  return true;
 }
 
 /**
@@ -100,6 +127,12 @@ export class TodoerViewProvider implements vscode.WebviewViewProvider, vscode.Di
   private watchers = new Map<string, fs.FSWatcher>();
   private lastKey = "";
   private disposed = false;
+  /** Item id waiting for an "open-item" jump; replayed once the view is ready. */
+  private pendingOpenItem?: string;
+  /** workspace path -> (todo id -> newest commit sha) from the git log. */
+  private deltaLinksByWorkspace = new Map<string, Map<string, string>>();
+  /** Workspaces with a delta-link fetch in flight (dedupe concurrent scans). */
+  private deltaLinksInFlight = new Set<string>();
 
   constructor(
     private readonly _extensionUri: vscode.Uri,
@@ -130,6 +163,11 @@ export class TodoerViewProvider implements vscode.WebviewViewProvider, vscode.Di
         case "ready":
           this.webviewReady = true;
           this.refresh();
+          if (this.pendingOpenItem) {
+            const itemId = this.pendingOpenItem;
+            this.pendingOpenItem = undefined;
+            void this.view?.webview.postMessage({ type: "open-item", itemId });
+          }
           break;
         case "refresh":
           this.refresh();
@@ -150,6 +188,11 @@ export class TodoerViewProvider implements vscode.WebviewViewProvider, vscode.Di
         case "open-log":
           if (typeof msg.dir === "string" && typeof msg.itemId === "string") {
             await this.openLog(msg.dir, msg.itemId);
+          }
+          break;
+        case "open-delta":
+          if (typeof msg.folder === "string" && typeof msg.sha === "string") {
+            await this._deps.openDelta?.({ folder: msg.folder, sha: msg.sha });
           }
           break;
       }
@@ -196,6 +239,46 @@ export class TodoerViewProvider implements vscode.WebviewViewProvider, vscode.Di
     if (key === this.lastKey) return;
     this.lastKey = key;
     void this.view.webview.postMessage({ type: "todoer-data", workspaces, now: Date.now() });
+    // Delta links (Open Delta buttons) need a git log pass per workspace;
+    // it lands asynchronously and re-postes when something changed.
+    void this.syncDeltaLinks(workspaces);
+  }
+
+  /**
+   * Expand + scroll to a todo item in the webview (Delta -> Todoer jump).
+   * When the view is not ready yet the request is replayed on "ready".
+   */
+  openItem(itemId: string) {
+    if (!itemId) return;
+    this.pendingOpenItem = itemId;
+    if (this.view && this.webviewReady) {
+      void this.view.webview.postMessage({ type: "open-item", itemId });
+    }
+  }
+
+  /**
+   * Fetch each workspace's todo-ref index (git log scan, cached upstream)
+   * and re-render when an item gained or lost its "Open Delta" link.
+   */
+  private async syncDeltaLinks(workspaces: TodoerViewWorkspaceRow[]) {
+    const getTodoRefIndex = this._deps.getTodoRefIndex;
+    if (!getTodoRefIndex) return;
+    for (const workspace of workspaces) {
+      if (workspace.error || this.deltaLinksInFlight.has(workspace.dir)) continue;
+      this.deltaLinksInFlight.add(workspace.dir);
+      try {
+        const refs = await getTodoRefIndex(workspace.workspacePath);
+        const previous = this.deltaLinksByWorkspace.get(workspace.workspacePath);
+        this.deltaLinksByWorkspace.set(workspace.workspacePath, refs);
+        if (!sameRefIndex(previous, refs) && this.view && this.webviewReady) {
+          this.refresh();
+        }
+      } catch {
+        /* git failures degrade to no delta links */
+      } finally {
+        this.deltaLinksInFlight.delete(workspace.dir);
+      }
+    }
   }
 
   dispose() {
@@ -264,7 +347,10 @@ export class TodoerViewProvider implements vscode.WebviewViewProvider, vscode.Di
       const tracked = this._deps.getTrackedState?.(workspacePath);
       const now = Date.now();
       const itemById = new Map(items.map((item) => [item.id, item]));
-      const rows = items.map((item) => this.itemRow(dir, item, itemById, tracked, now));
+      const deltaRefs = this.deltaLinksByWorkspace.get(workspacePath);
+      const rows = items.map((item) =>
+        this.itemRow(dir, item, itemById, tracked, now, deltaRefs),
+      );
       rows.sort(
         (a, b) =>
           STATUS_PRIORITY[a.status] - STATUS_PRIORITY[b.status] || b.updatedAt - a.updatedAt,
@@ -301,8 +387,10 @@ export class TodoerViewProvider implements vscode.WebviewViewProvider, vscode.Di
     itemById: Map<string, GateTodoItem>,
     tracked: TodoerState | undefined,
     now: number,
+    deltaRefs: Map<string, string> | undefined,
   ): TodoerViewItemRow {
     const worker = this.workerFor(dir, item, tracked, now);
+    const deltaSha = deltaRefs?.get(item.id);
     return {
       id: item.id,
       title: item.title,
@@ -311,6 +399,7 @@ export class TodoerViewProvider implements vscode.WebviewViewProvider, vscode.Di
       dependsOnTitles: item.dependsOn.map((id) => itemById.get(id)?.title ?? id),
       updatedAt: item.updatedAt,
       ...(worker ? { worker } : {}),
+      ...(deltaSha ? { deltaSha } : {}),
     };
   }
 
@@ -512,6 +601,7 @@ export class TodoerViewProvider implements vscode.WebviewViewProvider, vscode.Di
   .tv-meta { margin: 0; font-size: 11px; color: var(--vscode-descriptionForeground); }
   .tv-meta code { font-family: var(--vscode-editor-font-family); }
   .tv-actions { display: flex; gap: 6px; }
+  .tv-item--flash .tv-item-row { outline: 1px solid var(--vscode-focusBorder, #3794ff); }
 </style>
 </head>
 <body>
@@ -540,7 +630,12 @@ export class TodoerViewProvider implements vscode.WebviewViewProvider, vscode.Di
 
   window.addEventListener("message", (event) => {
     const msg = event.data;
-    if (!msg || msg.type !== "todoer-data") return;
+    if (!msg) return;
+    if (msg.type === "open-item") {
+      if (msg.itemId) openItem(msg.itemId);
+      return;
+    }
+    if (msg.type !== "todoer-data") return;
     workspaces = msg.workspaces || [];
     const key = JSON.stringify(workspaces);
     if (key === contentKey) return;
@@ -590,6 +685,7 @@ export class TodoerViewProvider implements vscode.WebviewViewProvider, vscode.Di
   function renderWorkspace(ws) {
     const section = document.createElement("section");
     section.className = "tv-ws" + (collapsedWs.has(ws.dir) ? " tv-ws--collapsed" : "");
+    section.dataset.wsDir = ws.dir;
 
     const head = document.createElement("div");
     head.className = "tv-ws-head";
@@ -642,6 +738,7 @@ export class TodoerViewProvider implements vscode.WebviewViewProvider, vscode.Di
   function renderItem(ws, item) {
     const wrap = document.createElement("div");
     wrap.className = "tv-item tv-item--" + item.status;
+    wrap.dataset.itemId = item.id;
 
     const row = document.createElement("div");
     row.className = "tv-item-row";
@@ -715,9 +812,37 @@ export class TodoerViewProvider implements vscode.WebviewViewProvider, vscode.Di
       vscode.postMessage({ type: "open-log", dir: ws.dir, itemId: item.id });
     });
     actions.appendChild(openLog);
+    if (item.deltaSha) {
+      const openDelta = document.createElement("button");
+      openDelta.className = "tv-btn";
+      openDelta.textContent = "Open Delta";
+      openDelta.title = "Jump to the commit referencing this item in the Delta view";
+      openDelta.addEventListener("click", () => {
+        vscode.postMessage({ type: "open-delta", folder: ws.workspacePath, sha: item.deltaSha });
+      });
+      actions.appendChild(openDelta);
+    }
     body.appendChild(actions);
     wrap.appendChild(body);
     return wrap;
+  }
+
+  // Delta -> Todoer jump: expand the item's workspace section and the item
+  // itself, scroll it into view, and flash it briefly.
+  function openItem(itemId) {
+    const wrap = document.querySelector('.tv-item[data-item-id="' + itemId + '"]');
+    if (!wrap) return;
+    const wsSection = wrap.closest(".tv-ws");
+    if (wsSection && wsSection.dataset.wsDir) {
+      collapsedWs.delete(wsSection.dataset.wsDir);
+      wsSection.classList.remove("tv-ws--collapsed");
+    }
+    expandedItems.add(itemId);
+    const body = wrap.querySelector(".tv-item-body");
+    if (body) body.hidden = false;
+    wrap.classList.add("tv-item--flash");
+    wrap.scrollIntoView({ block: "nearest" });
+    setTimeout(() => wrap.classList.remove("tv-item--flash"), 2000);
   }
 
   // Keep relative time labels fresh without re-rendering.

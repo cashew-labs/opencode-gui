@@ -82,6 +82,8 @@ function setup(
   fixture: Fixture,
   options: {
     getTrackedState?: (directory: string) => import("../types").TodoerState | undefined;
+    getTodoRefIndex?: (workspacePath: string) => Promise<Map<string, string>>;
+    openDelta?: (target: { folder: string; sha: string }) => Promise<void> | void;
   } = {},
 ) {
   const nodeOs = { ...os, homedir: () => fixture.home };
@@ -142,6 +144,8 @@ function setup(
   const provider = new Provider({} as never, {
     sendHostMessage: (message) => sendHostMessage(message),
     getTrackedState: options.getTrackedState,
+    getTodoRefIndex: options.getTodoRefIndex,
+    openDelta: options.openDelta,
   });
   return { provider, view, vscode, sendHostMessage, getMessage: () => onMessage };
 }
@@ -161,6 +165,7 @@ type Payload = {
       status: string;
       updatedAt: number;
       worker?: { sessionID: string; status: string; reason: string; attempt: number };
+      deltaSha?: string;
     }>;
   }>;
 };
@@ -299,6 +304,66 @@ describe("TodoerViewProvider", () => {
 
     await getMessage()!({ type: "open-log", dir: os.tmpdir(), itemId: "b1" });
     expect(vscode.workspace.openTextDocument).not.toHaveBeenCalled();
+    provider.dispose();
+    rmSync(fixture.home, { recursive: true, force: true });
+  });
+
+  it("marks items with deltaSha when the workspace git log references them", async () => {
+    const fixture = makeFixture();
+    const { provider, view, getMessage } = setup(fixture, {
+      getTodoRefIndex: async (workspacePath) =>
+        workspacePath === fixture.wsA
+          ? new Map([["a1", "sha-a1"]])
+          : new Map([["b1", "sha-b1"], ["b2", "sha-b2"]]),
+    });
+    provider.resolveWebviewView(view as never, {} as never, {} as never);
+    getMessage()!({ type: "ready" });
+
+    // First paint has no delta links yet; the async git-log index lands and
+    // re-posts the dashboard with them.
+    await new Promise((resolve) => setImmediate(resolve));
+    const payload = lastPayload(view);
+    const wsAItems = new Map(payload.workspaces[0].items.map((i) => [i.id, i]));
+    const wsBItems = new Map(payload.workspaces[1].items.map((i) => [i.id, i]));
+    expect(wsAItems.get("a1")?.deltaSha).toBe("sha-a1");
+    expect(wsAItems.get("a2")?.deltaSha).toBeUndefined();
+    expect(wsBItems.get("b1")?.deltaSha).toBe("sha-b1");
+    expect(wsBItems.get("b2")?.deltaSha).toBe("sha-b2");
+    expect(wsBItems.get("b3")?.deltaSha).toBeUndefined();
+    provider.dispose();
+    rmSync(fixture.home, { recursive: true, force: true });
+  });
+
+  it("forwards open-delta clicks to the delta jump dep", async () => {
+    const fixture = makeFixture();
+    const openDelta = vi.fn();
+    const { provider, view, getMessage } = setup(fixture, { openDelta });
+    provider.resolveWebviewView(view as never, {} as never, {} as never);
+
+    await getMessage()!({ type: "open-delta", folder: fixture.wsA, sha: "sha-a1" });
+    expect(openDelta).toHaveBeenCalledWith({ folder: fixture.wsA, sha: "sha-a1" });
+    provider.dispose();
+    rmSync(fixture.home, { recursive: true, force: true });
+  });
+
+  it("openItem expands an item, replaying the jump when the view is not ready", async () => {
+    const fixture = makeFixture();
+    const { provider, view, getMessage } = setup(fixture);
+
+    // Jump requested before the view exists: stored and replayed on ready.
+    provider.openItem("b1");
+    provider.resolveWebviewView(view as never, {} as never, {} as never);
+    getMessage()!({ type: "ready" });
+    const calls = view.webview.postMessage.mock.calls;
+    expect(calls.some((call) => (call[0] as { type: string }).type === "open-item" && (call[0] as { itemId: string }).itemId === "b1")).toBe(true);
+
+    // Once ready, openItem posts immediately.
+    provider.openItem("a1");
+    const after = view.webview.postMessage.mock.calls;
+    expect((after[after.length - 1][0] as { type: string; itemId: string })).toEqual({
+      type: "open-item",
+      itemId: "a1",
+    });
     provider.dispose();
     rmSync(fixture.home, { recursive: true, force: true });
   });

@@ -4,7 +4,7 @@ import * as os from "os";
 import * as path from "path";
 
 // Minimal shapes mirrored from the QuestionGate types so this file is
-// self-contained within the opencode-vscode extension.
+// self-contained within the opencode-splash extension.
 export interface OcQuestionInfo {
   question: string;
   header: string;

@@ -1,4 +1,4 @@
-# OpenCode VSCode Extension
+# OpenCode Splash
 
 [Install for VSCode](https://marketplace.visualstudio.com/items?itemName=TanishqKancharla.opencode-vscode&ssr=false#review-details)
 
