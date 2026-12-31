@@ -18,10 +18,10 @@ import {
 import { createStore, produce } from "solid-js/store";
 import { useOpenCode, type Event, type SSEStatus } from "../hooks/useOpenCode";
 import { hasVscodeApi, vscode } from "../utils/vscode";
-import type { Message, Permission, Question } from "../types";
+import type { Message, MessagePart, Permission, Question } from "../types";
 import { type SyncState, type SyncStatus, createEmptyState } from "./types";
 import { applyEvent, type EventHandlerContext } from "./eventHandlers";
-import { fetchBootstrapData, commitBootstrapData } from "./bootstrap";
+import { fetchBootstrapData, commitBootstrapData, convertRawMessages } from "./bootstrap";
 import { logger } from "../utils/logger";
 import { normalizeRawEvent } from "./utils";
 
@@ -50,7 +50,108 @@ function createSync() {
     currentSessionId,
     messageToSession,
     sessionIdleCallbacks,
+    reconcileSession: (sessionId) => {
+      void reconcileSession(sessionId);
+    },
   };
+
+  /**
+   * Turn-end reconcile: refetch the session's messages and replace the
+   * live-streamed parts with the server's finalized state, so tool cards
+   * (file text, diffs) are complete and expandable even when the live event
+   * stream missed the final state events. Safe to call at any time; the
+   * history is authoritative once the session is idle.
+   */
+  async function reconcileSession(sessionId: string): Promise<void> {
+    const client = sdk.client();
+    if (!client) return;
+    try {
+      const res = await client.session.messages({ sessionID: sessionId });
+      const { messageList, partMap } = convertRawMessages(res.data);
+      batch(() => {
+        for (const [messageID, parts] of Object.entries(partMap)) {
+          const existing = store.part[messageID];
+          if (!existing) {
+            setStore("part", messageID, parts);
+            continue;
+          }
+          // Merge in place instead of replacing the array: For diffs parts by
+          // reference, so a replacement remounts every tool card and drops
+          // its open/closed state mid-interaction.
+          for (const incoming of parts) {
+            const idx = existing.findIndex((p) => p.id === incoming.id);
+            if (idx >= 0) {
+              setStore(
+                "part",
+                messageID,
+                idx,
+                produce((draft: MessagePart) => {
+                  const inc = incoming as Record<string, unknown>;
+                  const dr = draft as Record<string, unknown>;
+                  for (const [key, value] of Object.entries(inc)) {
+                    if (key === "state" || value === undefined) continue;
+                    dr[key] = value;
+                  }
+                  if (incoming.state !== undefined) {
+                    draft.state = {
+                      ...(draft.state ?? {}),
+                      ...incoming.state,
+                    };
+                  }
+                }),
+              );
+            } else {
+              setStore("part", messageID, [...existing, incoming]);
+            }
+          }
+        }
+        const messages = store.message[sessionId];
+        for (const msg of messageList) {
+          const idx = messages?.findIndex((m) => m.id === msg.id) ?? -1;
+          if (idx >= 0) {
+            setStore("message", sessionId, idx, "text", msg.text);
+            if (msg.time) setStore("message", sessionId, idx, "time", msg.time);
+          }
+          // No append path: replacing the messages array would re-key the
+          // message For and remount every tool card (dropping open/closed
+          // state) on each poll. Messages missing from the live store are
+          // covered by bootstrap and session-switch reloads instead.
+        }
+      });
+      logger.info("[Sync] reconciled session parts at turn end", {
+        sessionId,
+        messages: messageList.length,
+        partKeys: Object.keys(partMap).length,
+      });
+    } catch (err) {
+      logger.warn("[Sync] session reconcile failed", { sessionId, error: String(err) });
+    }
+  }
+
+  // The v2 server's SSE stream can stall after permission.asked (observed
+  // live: no session.idle, no tool.success), leaving thinking stuck true and
+  // the finalized parts missing from the store. While any turn is active,
+  // poll the reconcile every few seconds so tool cards get their finalized
+  // file text/diff even when the event stream never delivers the turn-end
+  // events. The in-place merge makes overlapping reconciles idempotent.
+  const RECONCILE_POLL_MS = 4000;
+  const [activeTurnCount, setActiveTurnCount] = createSignal(0);
+  let reconcileTimer: ReturnType<typeof setInterval> | null = null;
+  createEffect(() => {
+    const active = activeTurnCount() > 0;
+    if (active && !reconcileTimer) {
+      reconcileTimer = setInterval(() => {
+        const ses = currentSessionId();
+        if (ses) void reconcileSession(ses);
+        for (const [id, isThinking] of Object.entries(store.thinking)) {
+          if (isThinking && id !== ses) void reconcileSession(id);
+        }
+      }, RECONCILE_POLL_MS);
+    } else if (!active && reconcileTimer) {
+      clearInterval(reconcileTimer);
+      reconcileTimer = null;
+    }
+  });
 
   function flushEventQueue() {
     if (flushTimer) {
@@ -214,7 +315,11 @@ function createSync() {
   const fileChanges = createMemo(() => store.fileChanges);
 
   function setThinking(sessionId: string, thinking: boolean) {
+    const prev = store.thinking[sessionId] ?? false;
     setStore("thinking", sessionId, thinking);
+    if (thinking !== prev) {
+      setActiveTurnCount((c) => Math.max(0, c + (thinking ? 1 : -1)));
+    }
   }
 
   function setSessionError(sessionId: string, error: string | null) {

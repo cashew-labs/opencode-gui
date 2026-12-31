@@ -63,7 +63,6 @@ export function BashToolCall(props: BashToolCallProps) {
       header={Header}
       output={state().output || running() ? Output : undefined}
       footer={state().error ? () => <ErrorFooter error={state().error} /> : undefined}
-      defaultOpen={true}
       isPending={props.part.state?.status === "pending"}
       running={running()}
       needsPermission={!!permission()}

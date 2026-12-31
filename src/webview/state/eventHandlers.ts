@@ -10,7 +10,7 @@ import type {
 } from "@opencode-ai/sdk/v2/client";
 import type { Message, MessagePart, Session, Permission, Question } from "../types";
 import type { SyncState } from "./types";
-import { binarySearch, findById, extractTextFromParts, normalizeToolError } from "./utils";
+import { binarySearch, findById, extractTextFromParts, normalizeToolError, normalizeToolContent } from "./utils";
 import { logger } from "../utils/logger";
 
 export interface EventHandlerContext {
@@ -19,13 +19,19 @@ export interface EventHandlerContext {
   currentSessionId: () => string | null;
   messageToSession: Map<string, string>;
   sessionIdleCallbacks: Set<(sessionId: string) => void>;
+  /**
+   * Turn-end reconcile hook: refetch the session's messages and replace the
+   * live-streamed parts with the server's finalized state (sync.tsx wires
+   * this). Optional so tests and other hosts can omit it.
+   */
+  reconcileSession?: (sessionId: string) => void;
 }
 
 /** Convert SDK Part to our internal MessagePart type */
 function toPart(sdkPart: Part): MessagePart {
   const state = (sdkPart as { state?: unknown }).state;
   if (state === undefined) return sdkPart as MessagePart;
-  const normalized = normalizeToolError(state);
+  const normalized = normalizeToolContent(normalizeToolError(state));
   if (normalized === state) return sdkPart as MessagePart;
   return { ...(sdkPart as object), state: normalized } as MessagePart;
 }
@@ -137,6 +143,9 @@ function applyExecutionLifecycle(event: Event, ctx: EventHandlerContext): void {
     callback(sessionID);
   }
   setStore("thinking", sessionID, false);
+  // Belt-and-braces with session.idle: the execution lifecycle also means
+  // the run finished, so pull the finalized parts in.
+  ctx.reconcileSession?.(sessionID);
 }
 
 export function applyEvent(event: Event, ctx: EventHandlerContext): void {
@@ -553,6 +562,9 @@ export function applyEvent(event: Event, ctx: EventHandlerContext): void {
           callback(sessionID);
         }
         setStore("thinking", sessionID, false);
+        // Finalized state (tool outputs, diffs) lands in the history; pull
+        // it in so the cards are complete and expandable after the turn.
+        ctx.reconcileSession?.(sessionID);
       }
       break;
     }

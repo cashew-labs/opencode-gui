@@ -159,9 +159,18 @@ export function ToolCallTemplate(props: ToolCallTemplateProps) {
     }
   });
 
-  // Keep a running tool open so partial output is visible as it arrives.
+  // Copilot-style sections: a running tool opens so partial output is
+  // visible as it arrives; when the run ends the section collapses again and
+  // can be reopened at any time while there is output.
+  let wasRunning = !!props.running;
   createEffect(() => {
-    if (props.running) setIsOpen(true);
+    const running = !!props.running;
+    if (running) {
+      setIsOpen(true);
+    } else if (wasRunning) {
+      setIsOpen(false);
+    }
+    wasRunning = running;
   });
 
   const handlePermissionResponse = (response: "once" | "always" | "reject") => {

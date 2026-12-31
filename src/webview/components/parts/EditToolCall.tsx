@@ -92,7 +92,7 @@ export function EditToolCall(props: EditToolCallProps) {
   );
 
   const Output = () => (
-    <Show when={state().metadata?.diff}>
+    <Show when={state().metadata?.diff} fallback={<pre class="tool-output">{state().output}</pre>}>
       <DiffViewer diff={state().metadata!.diff as string} />
     </Show>
   );
@@ -138,7 +138,7 @@ export function EditToolCall(props: EditToolCallProps) {
       header={Header}
       output={hasOutput() ? Output : undefined}
       footer={hasFooter() ? Footer : undefined}
-      defaultOpen={true}
+      running={state().status === "running"}
       isPending={props.part.state?.status === "pending"}
       needsPermission={!!permission()}
       permission={permission()}

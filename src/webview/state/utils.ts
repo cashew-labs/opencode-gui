@@ -108,6 +108,25 @@ export function normalizeRawEvent(event: Event): Event[] {
         },
       },
     } as unknown as Event);
+  } else if (rawType === "permission.asked") {
+    // v2 permission request: { id, sessionID, action, resources, save,
+    // source }. applyEvent's case reads the SDK permission shape
+    // { id, permission, patterns, sessionID, metadata, tool }.
+    const source = rawData.source as { messageID?: string; id?: string } | undefined;
+    out.push({
+      type: "permission.asked",
+      properties: {
+        id: rawData.id,
+        sessionID: rawData.sessionID,
+        permission: rawData.action,
+        patterns: Array.isArray(rawData.resources) ? rawData.resources : undefined,
+        metadata: {},
+        tool:
+          source && (source.messageID || source.id)
+            ? { messageID: source.messageID, callID: source.id }
+            : undefined,
+      },
+    } as unknown as Event);
   } else if (rawType === "session.inbox.enqueued") {
     const item = rawData.item as { type?: string; payload?: { text?: string } } | undefined;
     if (item?.type === "user" && typeof item.payload?.text === "string") {
@@ -207,4 +226,18 @@ export function normalizeToolError(state: unknown): unknown {
       (error as { data: { message: string } }).data.message) ||
     "tool failed";
   return { ...record, error: message };
+}
+
+/**
+ * v2 history states carry a tool's result under `content`; the tool cards
+ * read `output`. Alias it so history-sourced parts (bootstrap, turn-end
+ * reconcile) render their file text/diff like live-streamed ones.
+ */
+export function normalizeToolContent(state: unknown): unknown {
+  if (!state || typeof state !== "object") return state;
+  const record = state as Record<string, unknown>;
+  if (record.output === undefined && typeof record.content === "string") {
+    return { ...record, output: record.content };
+  }
+  return record;
 }

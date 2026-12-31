@@ -18,7 +18,7 @@ import type {
   FileChangesInfo,
 } from "../types";
 import type { SyncState, SessionStatus } from "./types";
-import { extractTextFromParts, normalizeToolError } from "./utils";
+import { extractTextFromParts, normalizeToolError, normalizeToolContent } from "./utils";
 import { logger } from "../utils/logger";
 import { unwrapList } from "../../shared/listResponse";
 
@@ -92,7 +92,7 @@ export function v2MessageToWire(m: V2Message): {
           type: "tool",
           tool: typeof item.name === "string" ? item.name : undefined,
           callID: typeof item.id === "string" ? item.id : undefined,
-          state: normalizeToolError(item.state) as MessagePart["state"],
+          state: normalizeToolContent(normalizeToolError(item.state)) as MessagePart["state"],
         } as MessagePart);
       }
     }
@@ -106,6 +106,80 @@ export function v2MessageToWire(m: V2Message): {
     } as Message,
     parts,
   };
+}
+
+/**
+ * Convert a raw `session.messages` payload — the v2 server's flat message
+ * records keyed by `type`, or the v1 SDK `{ info, parts }` shape — into wire
+ * messages and per-message parts. Shared by bootstrap and the turn-end
+ * reconcile so both see identical shapes.
+ */
+export function convertRawMessages(
+  data: unknown,
+): {
+  messageList: Message[];
+  partMap: { [messageID: string]: MessagePart[] };
+  isV2Shape: boolean;
+} {
+  const rawMessages = unwrapList(
+    data as Record<string, unknown>[] | { data: Record<string, unknown>[] } | undefined,
+  );
+  let messageList: Message[] = [];
+  const partMap: { [messageID: string]: MessagePart[] } = {};
+
+  const isV2Shape = rawMessages.some(
+    (m) => typeof (m as { type?: unknown }).type === "string" &&
+      V2_MESSAGE_TYPES.has((m as { type: string }).type),
+  );
+
+  if (isV2Shape) {
+    const v2Messages = rawMessages as unknown as V2Message[];
+    for (const raw of v2Messages) {
+      const converted = v2MessageToWire(raw);
+      if (!converted) continue;
+      messageList.push(converted.message);
+      if (converted.parts.length > 0) {
+        partMap[converted.message.id] = converted.parts;
+      }
+    }
+  } else {
+    messageList = rawMessages
+      .map((raw) => {
+        const entry = raw as { info?: SDKMessage; parts?: SDKPart[] };
+        if (!entry.info || !Array.isArray(entry.parts)) return null;
+        const msgInfo = entry.info;
+        const parts = entry.parts;
+        const text = extractTextFromParts(parts.map(toPart));
+        const messageId = msgInfo.id;
+        const role = msgInfo.role;
+
+        // Filter parts for user messages (exclude synthetic/ignored text parts)
+        let normalizedParts = parts;
+        if (role === "user") {
+          normalizedParts = parts.filter((p) => {
+            if (p.type !== "text") return true;
+            return !p.synthetic && !p.ignored;
+          });
+        }
+
+        // Store parts in partMap (single source of truth)
+        if (normalizedParts.length > 0) {
+          partMap[messageId] = normalizedParts
+            .map(toPart)
+            .sort((a, b) => a.id.localeCompare(b.id));
+        }
+
+        return {
+          id: messageId,
+          type: role,
+          text,
+          time: msgInfo.time,
+        } as Message;
+      })
+      .filter((m): m is Message => !!m && !!m.id);
+  }
+
+  return { messageList, partMap, isV2Shape };
 }
 
 export interface BootstrapContext {
@@ -187,7 +261,7 @@ function toPart(sdkPart: SDKPart): MessagePart {
 function normalizeToolState(sdkPart: SDKPart): SDKPart {
   const state = (sdkPart as { state?: unknown }).state;
   if (state === undefined) return sdkPart;
-  const normalized = normalizeToolError(state);
+  const normalized = normalizeToolContent(normalizeToolError(state));
   if (normalized === state) return sdkPart;
   return { ...(sdkPart as object), state: normalized } as SDKPart;
 }
@@ -304,63 +378,15 @@ export async function fetchBootstrapData(ctx: BootstrapContext): Promise<Bootstr
       );
       logger.info("[Bootstrap] Fetched messages", { count: rawMessages.length, sessionId });
 
-      // The v2 server returns flat message records keyed by `type`
-      // (user | assistant | idle | ...); the v1 SDK shape is { info, parts }.
-      const isV2Shape = rawMessages.some(
-        (m) => typeof (m as { type?: unknown }).type === "string" &&
-          V2_MESSAGE_TYPES.has((m as { type: string }).type),
-      );
-
-      if (isV2Shape) {
-        const v2Messages = rawMessages as unknown as V2Message[];
-        for (const raw of v2Messages) {
-          const converted = v2MessageToWire(raw);
-          if (!converted) continue;
-          messageList.push(converted.message);
-          if (converted.parts.length > 0) {
-            partMap[converted.message.id] = converted.parts;
-          }
-        }
-        logger.info("[Bootstrap] Converted v2 messages", {
-          count: messageList.length,
-          partKeys: Object.keys(partMap).length,
-        });
-      } else {
-        messageList = rawMessages
-          .map((raw) => {
-            const entry = raw as { info?: SDKMessage; parts?: SDKPart[] };
-            if (!entry.info || !Array.isArray(entry.parts)) return null;
-            const msgInfo = entry.info;
-            const parts = entry.parts;
-            const text = extractTextFromParts(parts.map(toPart));
-            const messageId = msgInfo.id;
-            const role = msgInfo.role;
-
-            // Filter parts for user messages (exclude synthetic/ignored text parts)
-            let normalizedParts = parts;
-            if (role === "user") {
-              normalizedParts = parts.filter((p) => {
-                if (p.type !== "text") return true;
-                return !p.synthetic && !p.ignored;
-              });
-            }
-
-            // Store parts in partMap (single source of truth)
-            if (normalizedParts.length > 0) {
-              partMap[messageId] = normalizedParts
-                .map(toPart)
-                .sort((a, b) => a.id.localeCompare(b.id));
-            }
-
-            return {
-              id: messageId,
-              type: role,
-              text,
-              time: msgInfo.time,
-            } as Message;
-          })
-          .filter((m): m is Message => !!m && !!m.id);
-      }
+      const converted = convertRawMessages(messagesRes.data);
+      messageList = converted.messageList;
+      Object.assign(partMap, converted.partMap);
+      const isV2Shape = converted.isV2Shape;
+      logger.info("[Bootstrap] Converted messages", {
+        count: converted.messageList.length,
+        partKeys: Object.keys(converted.partMap).length,
+        isV2Shape,
+      });
 
       const session = sessionRes?.data;
       
