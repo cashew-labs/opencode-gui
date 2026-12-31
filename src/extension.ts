@@ -155,6 +155,19 @@ export async function activate(context: vscode.ExtensionContext) {
 
   context.subscriptions.push(addSelectionDisposable);
 
+  // First-class "new conversation" action: focus the chat view and ask the
+  // webview to reset the composer/queue/in-flight state up front and create
+  // a fresh session. sendHostMessage buffers until the webview is ready, so
+  // this works even when the view has not been resolved yet.
+  const newConversationDisposable = vscode.commands.registerCommand(
+    "opencode.newConversation",
+    async () => {
+      await vscode.commands.executeCommand("opencode.chatView.focus");
+      provider.requestNewConversation();
+    }
+  );
+  context.subscriptions.push(newConversationDisposable);
+
   // Register the MCP server definition provider so Copilot and other
   // extension-host MCP clients can discover the opencode_ask tool.
   if (vscode.lm?.registerMcpServerDefinitionProvider && vscode.McpStdioServerDefinition) {

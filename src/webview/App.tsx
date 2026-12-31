@@ -187,6 +187,12 @@ function App() {
   // Retry state for the in-flight message: auto-retry timer + manual retry.
   const [retryState, setRetryState] = createSignal<RetryState | null>(null);
 
+  // First-class "new conversation" failure surface: set when the + button or
+  // the command palette action cannot start a conversation (server not
+  // ready, or session creation failed). Rendered as a banner with Retry /
+  // Dismiss above the TopBar so it survives session switches.
+  const [newConversationError, setNewConversationError] = createSignal<string | null>(null);
+
   // Processing-duration indicator: start stamp for the in-flight turn, the
   // last assistant-activity stamp, and a ticker so the clock moves while a
   // turn runs (see processingIndicator below).
@@ -866,14 +872,20 @@ function App() {
     }
   });
 
-  // Restore editor content when session changes
+  // Restore editor content when session changes; clear it when the new
+  // session has no saved draft so the composer never shows stale text from
+  // the previous conversation.
   createEffect(() => {
     const key = sessionKey();
     const savedContent = draftContents().get(key);
     
-    if (editorMethods && savedContent) {
+    if (editorMethods) {
       try {
-        editorMethods.setContent(savedContent);
+        if (savedContent) {
+          editorMethods.setContent(savedContent);
+        } else {
+          editorMethods.clear();
+        }
       } catch (err) {
         logger.error("Failed to restore editor content", { error: err });
       }
@@ -909,6 +921,18 @@ function App() {
       const parsed = parseHostMessage(event.data);
       if (!parsed || parsed.type !== "select-session") return;
       void handleSessionSelect(parsed.sessionId);
+    };
+    window.addEventListener("message", handleHostMessage);
+    onCleanup(() => window.removeEventListener("message", handleHostMessage));
+  });
+
+  // Start a brand-new conversation pushed from the host (command palette
+  // "OpenCode: New Conversation").
+  onMount(() => {
+    const handleHostMessage = (event: MessageEvent) => {
+      const parsed = parseHostMessage(event.data);
+      if (!parsed || parsed.type !== "new-session") return;
+      void handleNewSession();
     };
     window.addEventListener("message", handleHostMessage);
     onCleanup(() => window.removeEventListener("message", handleHostMessage));
@@ -1438,14 +1462,66 @@ function App() {
   };
 
   const handleNewSession = async () => {
-    if (!sync.isReady()) return;
+    // First-class reset, up front: composer, queue, in-flight, and error
+    // state clear before the server call, so "+" always starts a fresh
+    // conversation visually even if creation fails.
+    const previousKey = sessionKey();
+    const inflight = inFlightMessage();
+    setMessageQueue([]);
+    clearInFlight(setInFlightMessage, setRetryState);
+    setEditingMessageId(null);
+    setEditingText("");
+    setNewConversationError(null);
+    sync.setSessionError(previousKey, null);
+
+    // An in-flight run abandoned by "+" is failed at the QuestionGate cache,
+    // like cancel, so the messageId does not dangle.
+    if (inflight) {
+      vscode.postMessage({
+        type: "message-complete",
+        messageId: inflight.messageID,
+        status: "failed",
+        detail: "abandoned by new conversation",
+      });
+    }
+
+    // The transient "__new__" draft is not a real session's draft; drop it so
+    // a stale composer cannot resurface in the new conversation. The pending
+    // debounced save would resurrect it, so cancel that too — but only when
+    // we were actually in new-session mode; a real session keeps its draft.
+    if (previousKey === NEW_SESSION_KEY) {
+      if (draftSaveTimer) {
+        clearTimeout(draftSaveTimer);
+        draftSaveTimer = null;
+      }
+      setDrafts((prev) => {
+        const next = new Map(prev);
+        next.delete(NEW_SESSION_KEY);
+        return next;
+      });
+      setDraftContents((prev) => {
+        const next = new Map(prev);
+        next.delete(NEW_SESSION_KEY);
+        return next;
+      });
+      vscode.postMessage({ type: "draft-clear", key: NEW_SESSION_KEY });
+    }
+    if (editorMethods) {
+      try {
+        editorMethods.clear();
+      } catch {
+        // Editor might not be ready yet.
+      }
+    }
+
+    if (!sync.isReady()) {
+      setNewConversationError(
+        "OpenCode server is not connected — the new conversation could not start. Retry once it is.",
+      );
+      return;
+    }
+
     try {
-      // TODO(new-conversation): the "+" button is the only way to start a
-      // brand-new conversation and it is not fully trustworthy — when the
-      // persisted default agent is unknown to the server the create call
-      // fails and no session starts. Retry without the agent below, but we
-      // still need a first-class "new conversation" affordance that cannot
-      // fail silently (see AGENTS.md "Known gaps").
       const agent = resolveAgentId(defaultAgent());
       let res = await createSession(agent);
       let newSession = unwrapSession(res?.data);
@@ -1459,22 +1535,16 @@ function App() {
       if (!newSession?.id) {
         const errorMessage = res.error ? getSdkErrorMessage(res.error) : "Server returned no session ID";
         logger.error("[App] Failed to create session", { error: errorMessage });
-        sync.setSessionError(sessionKey(), `Failed to create session: ${errorMessage}`);
+        setNewConversationError(`Failed to start a new conversation: ${errorMessage}`);
         return;
       }
 
-      // Clear local UI state
-      setMessageQueue([]);
-      clearInFlight(setInFlightMessage, setRetryState);
-      setEditingMessageId(null);
-      setEditingText("");
-      
       // Set new session and bootstrap
       sync.setCurrentSessionId(newSession.id);
       await sync.bootstrap();
     } catch (err) {
       logger.error("[App] Failed to create session:", err);
-      sync.setSessionError(sessionKey(), `Failed to create session: ${(err as Error).message}`);
+      setNewConversationError(`Failed to start a new conversation: ${(err as Error).message}`);
     }
   };
 
@@ -1714,6 +1784,30 @@ function App() {
         <div class="error-banner">
           <span class="error-banner__message">{hostError()}</span>
           <button class="error-banner__dismiss" onClick={clearHostError} aria-label="Dismiss error">×</button>
+        </div>
+      </Show>
+
+      {/* First-class "new conversation" failure banner: shown when the +
+          button or the palette command could not start a conversation.
+          Retry re-runs the action; Dismiss clears it. Rendered above the
+          TopBar so it survives session switches. */}
+      <Show when={newConversationError()}>
+        <div class="error-banner new-conversation-error" role="alert">
+          <span class="error-banner__message">{newConversationError()}</span>
+          <button
+            class="error-banner__retry"
+            onClick={() => void handleNewSession()}
+            aria-label="Retry new conversation"
+          >
+            Retry
+          </button>
+          <button
+            class="error-banner__dismiss"
+            onClick={() => setNewConversationError(null)}
+            aria-label="Dismiss new conversation error"
+          >
+            Dismiss
+          </button>
         </div>
       </Show>
       

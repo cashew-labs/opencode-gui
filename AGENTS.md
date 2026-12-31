@@ -210,11 +210,16 @@ three-way interplay; every step below maps to code in this repo:
 
 ## Known gaps
 
-- **No trustworthy "new conversation" affordance.** The OpenCode tab's `+`
-  button (TopBar → `NewSessionButton` → `handleNewSession`) is the only way to
-  start a brand-new conversation, and it does not reliably initiate one: when
-  the persisted default agent is unknown to the server the create call fails
-  and no session starts (a retry without the agent now papers over that case,
-  but failures still surface only as a session-error alert). We need a
-  first-class "new conversation" action that cannot fail silently and that
-  resets the composer, queue, and in-flight state up front.
+- **"New conversation" affordance (implemented).** The OpenCode tab's `+`
+  button (TopBar → `NewSessionButton` → `handleNewSession`) and the command
+  palette `opencode.newConversation` both start a brand-new conversation.
+  The action resets the composer, queue, in-flight, and edit state up front
+  (before the server call), clears the transient `__new__` draft, marks an
+  abandoned in-flight run failed at QuestionGate, and retries session
+  creation without the persisted default agent when that agent is unknown
+  to the server. Failures cannot pass silently: a banner above the TopBar
+  shows the error with Retry / Dismiss and survives session switches. The
+  editor-restore effect clears the composer when the new session key has no
+  saved draft, so stale text never lingers. Covered by
+  `tests/e2e/newsession.spec.ts` (happy path, composer reset, and the
+  injected-failure banner + recovery).

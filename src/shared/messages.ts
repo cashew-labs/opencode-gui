@@ -317,6 +317,11 @@ export const HostMessageSchema = z.discriminatedUnion("type", [
     text: z.string(),
     content: z.unknown().optional(),
   }),
+  // Start a brand-new conversation in the chat view (command palette
+  // "OpenCode: New Conversation").
+  z.object({
+    type: z.literal("new-session"),
+  }),
 ]);
 export type HostMessage = z.infer<typeof HostMessageSchema>;
 

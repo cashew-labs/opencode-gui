@@ -937,6 +937,14 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
     this._pendingMessages.push(message);
   }
 
+  /**
+   * Start a brand-new conversation in the chat view (command palette
+   * "OpenCode: New Conversation"). Buffers until the webview is ready.
+   */
+  public requestNewConversation() {
+    this.sendHostMessage({ type: "new-session" });
+  }
+
   private _flushPendingMessages() {
     if (!this._view || this._pendingMessages.length === 0) return;
     const pending = this._pendingMessages;

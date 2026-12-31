@@ -148,6 +148,12 @@
         "command": "opencode.deregisterPlugin",
         "title": "Remove OpenCode Plugin Registration",
         "category": "OpenCode"
+      },
+      {
+        "command": "opencode.newConversation",
+        "title": "New Conversation",
+        "category": "OpenCode",
+        "icon": "$(add)"
       }
     ],
     "menus": {
@@ -156,6 +162,12 @@
           "command": "opencode.addSelectionToPrompt",
           "when": "editorTextFocus",
           "group": "navigation@9"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "opencode.newConversation",
+          "group": "navigation@1"
         }
       ],
       "view/title": [
