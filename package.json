@@ -135,6 +135,11 @@
         "category": "OpenCode"
       },
       {
+        "command": "opencode.addTodo",
+        "title": "Add Todo Item",
+        "category": "OpenCode"
+      },
+      {
         "command": "opencode.searchWorkItems",
         "title": "Search Work Items",
         "category": "OpenCode"

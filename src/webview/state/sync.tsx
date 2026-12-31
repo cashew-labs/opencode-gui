@@ -21,7 +21,7 @@ import { hasVscodeApi, vscode } from "../utils/vscode";
 import type { Message, MessagePart, Permission, Question } from "../types";
 import { type SyncState, type SyncStatus, createEmptyState } from "./types";
 import { applyEvent, type EventHandlerContext } from "./eventHandlers";
-import { fetchBootstrapData, commitBootstrapData, convertRawMessages } from "./bootstrap";
+import { fetchBootstrapData, commitBootstrapData, convertRawMessages, selectVisibleAgents } from "./bootstrap";
 import { logger } from "../utils/logger";
 import { normalizeRawEvent } from "./utils";
 
@@ -173,6 +173,57 @@ function createSync() {
   function scheduleFlush() {
     if (flushTimer) return;
     flushTimer = setTimeout(flushEventQueue, EVENT_BATCH_MS);
+  }
+
+  // Debounced agent-list refresh, triggered by agent.* SSE events. The server
+  // finishes initializing agents asynchronously after `serve` starts and emits
+  // agent.updated as they land; without this the webview keeps whatever
+  // (empty) list it fetched during that window.
+  let agentRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+  function scheduleAgentRefresh() {
+    if (agentRefreshTimer) clearTimeout(agentRefreshTimer);
+    agentRefreshTimer = setTimeout(() => {
+      agentRefreshTimer = undefined;
+      void refreshAgents();
+    }, 400);
+  }
+
+  async function refreshAgents() {
+    const client = sdk.client();
+    if (!client) return;
+    const dir = sdk.workspaceRoot();
+    try {
+      const res = await client.app.agents(dir ? { directory: dir } : undefined);
+      const data = res?.data as unknown;
+      const raw = Array.isArray(data)
+        ? (data as unknown[])
+        : Array.isArray((data as { data?: unknown[] })?.data)
+          ? ((data as { data: unknown[] }).data as unknown[])
+          : [];
+      const next = selectVisibleAgents(raw as Parameters<typeof selectVisibleAgents>[0]);
+      // Never wipe the list on a transient empty response.
+      if (next.length > 0) setStore("agents", next);
+    } catch {
+      /* best-effort refresh; the next agent.* event or bootstrap retries */
+    }
+  }
+
+  // Warm-up poller: covers the server's async agent initialization window
+  // (bootstrap retry budget + agent.* events can both miss it on a cold
+  // server). Stops as soon as the list is non-empty or the budget runs out.
+  let agentsWarmupTimer: ReturnType<typeof setInterval> | undefined;
+  function startAgentWarmup() {
+    if (agentsWarmupTimer) return;
+    let ticks = 0;
+    agentsWarmupTimer = setInterval(() => {
+      ticks++;
+      if (store.agents.length > 0 || ticks > 10) {
+        if (agentsWarmupTimer) clearInterval(agentsWarmupTimer);
+        agentsWarmupTimer = undefined;
+        return;
+      }
+      void refreshAgents();
+    }, 2000);
   }
 
   function setCurrentSessionId(id: string | null) {
@@ -390,6 +441,11 @@ function createSync() {
         });
         commitBootstrapData(data, sessionId, setStore);
 
+        // The server may still be initializing agents after `serve` starts;
+        // keep polling until the list lands so the mode toggle and agent
+        // switcher populate without a manual reload.
+        if (data.agents.length === 0) startAgentWarmup();
+
         // Flush any events that arrived during bootstrap
         flushEventQueue();
       } catch (err) {
@@ -418,6 +474,19 @@ function createSync() {
       flushEventQueue();
       logger.info("Server disposed, re-bootstrapping...");
       setBootstrapCount((c) => c + 1);
+      return;
+    }
+
+    // Agent lifecycle events change the agent list (config reloads, the
+    // server's async agent initialization finishing after bootstrapping).
+    // They carry no message state, so refresh the list instead of queueing.
+    const eventType = event.type as string;
+    if (
+      eventType === "agent.updated" ||
+      eventType === "agent.created" ||
+      eventType === "agent.deleted"
+    ) {
+      scheduleAgentRefresh();
       return;
     }
 

@@ -1,5 +1,11 @@
 import { createSignal, createMemo, Show, onMount, onCleanup, createEffect, For } from "solid-js";
 import { InputBar } from "./components/InputBar";
+import type { ChatMode } from "./components/ModeToggle";
+import {
+  resolveMode,
+  customAgentName as customAgentNameOf,
+  findModeTarget,
+} from "./lib/chatMode";
 import type { TiptapEditorMethods } from "./components/TiptapEditor";
 import { MessageList } from "./components/MessageList";
 import { TopBar } from "./components/TopBar";
@@ -209,6 +215,7 @@ function App() {
     createSession,
     abortSession,
     sendPrompt,
+    switchSessionAgent,
     respondToPermission,
     respondToQuestion,
     rejectQuestion,
@@ -373,6 +380,7 @@ function App() {
     if (!sessionId) {
       // In new-session mode, agent choice defines the default for subsequent sessions.
       setDefaultAgent(agent);
+      vscode.postMessage({ type: "agent-changed", agent });
       return;
     }
     setSessionAgents((prev) => {
@@ -380,6 +388,35 @@ function App() {
       next.set(sessionId, agent);
       return next;
     });
+    // Persist the per-session override so a reload does not snap the session
+    // back to its server-side agent (e.g. stuck in Plan mode).
+    vscode.postMessage({ type: "agent-changed", agent, sessionId });
+  };
+
+  // --- Plan / Agent mode toggle -------------------------------------------
+  // The composer shows an explicit Plan | Agent switch (see lib/chatMode).
+  // "Plan" is the server's plan agent; "Agent" is the build agent
+  // ("build"/"main"). Anything else (e.g. a custom "todoer" agent) counts as
+  // Agent mode but is surfaced by name so the user can see what is running.
+  const currentMode = (): ChatMode => resolveMode(selectedAgent());
+  const customAgentName = () => customAgentNameOf(selectedAgent(), agents());
+  const handleModeChange = async (mode: ChatMode) => {
+    const target = findModeTarget(mode, agents());
+    const targetAgent = target ? target.id ?? target.name : defaultAgent();
+    if (!targetAgent) return;
+    setSelectedAgent(targetAgent);
+    const sessionId = sync.currentSessionId();
+    if (sessionId) {
+      // Move the session out of its current mode immediately so a conversation
+      // stuck in Plan mode does not have to wait for the next prompt to switch.
+      try {
+        await switchSessionAgent(sessionId, resolveAgentId(targetAgent) ?? targetAgent);
+      } catch (err) {
+        // Not fatal: the per-session override is stored and sendPrompt re-applies
+        // the switch on the next submit.
+        logger.error("[App] immediate agent switch failed", { sessionId, targetAgent, err });
+      }
+    }
   };
   
   // Convenience accessors from sync store
@@ -398,6 +435,17 @@ function App() {
   const contextInfo = sync.contextInfo;
   const fileChanges = sync.fileChanges;
   const isThinking = sync.isThinking;
+  // A turn can be running without a local in-flight record: the session was
+  // started elsewhere (Todoer worker, CLI), or the webview reloaded mid-turn.
+  // The server reports busy/idle per session, so treat "busy" as thinking too
+  // — otherwise the stop button and the working indicator vanish while the
+  // conversation is still working.
+  const sessionBusy = createMemo(() => {
+    const sessionId = sync.currentSessionId();
+    if (!sessionId) return false;
+    return sync.sessionStatus(sessionId)?.type === "busy";
+  });
+  const thinking = createMemo(() => isThinking() || sessionBusy());
   const sessionError = sync.sessionError;
 
   // Processing-duration indicator plumbing. turnStartedAt brackets the
@@ -408,10 +456,10 @@ function App() {
   // elapsed clock moving while a turn runs.
   createEffect(() => {
     const inflight = inFlightMessage();
-    if (inflight && turnStartedAt() === null) {
+    if ((inflight || sessionBusy()) && turnStartedAt() === null) {
       setTurnStartedAt(Date.now());
       setTurnActivityAt(0);
-    } else if (!inflight && turnStartedAt() !== null) {
+    } else if (!inflight && !sessionBusy() && turnStartedAt() !== null) {
       setTurnStartedAt(null);
     }
   });
@@ -861,6 +909,19 @@ function App() {
     const init = initData();
     if (!init) return;
     
+    // Seed per-session agent overrides persisted by the host so reopening a
+    // session keeps the mode the user picked (e.g. leaving Plan mode).
+    const persistedSessionAgents = init.sessionAgents;
+    if (persistedSessionAgents && Object.keys(persistedSessionAgents).length > 0) {
+      setSessionAgents((prev) => {
+        const next = new Map(prev);
+        for (const [sessionId, agent] of Object.entries(persistedSessionAgents)) {
+          if (!next.has(sessionId)) next.set(sessionId, agent);
+        }
+        return next;
+      });
+    }
+
     const agentList = agents();
     const persistedDefault = init.defaultAgent;
     if (persistedDefault && agentList.some(a => a.name === persistedDefault || a.id === persistedDefault)) {
@@ -1565,14 +1626,6 @@ function App() {
     }
   };
 
-  const handleAgentChange = (agent: string | null) => {
-    setSelectedAgent(agent);
-    // Persist as global default for new sessions
-    if (agent && !sync.currentSessionId()) {
-      vscode.postMessage({ type: "agent-changed", agent });
-    }
-  };
-
   const handleStartEdit = (messageId: string, text: string) => {
     setEditingMessageId(messageId);
     setEditingText(text);
@@ -1846,11 +1899,13 @@ function App() {
           onCancel={handleCancel}
           onQueue={handleQueueMessage}
           disabled={!sync.isReady()}
-          isThinking={isThinking()}
+          isThinking={thinking()}
           processing={processingIndicator()}
-          selectedAgent={selectedAgent()}
-          agents={agents()}
-          onAgentChange={handleAgentChange}
+          currentMode={currentMode()}
+          customAgentName={customAgentName()}
+          planAvailable={!!findModeTarget("plan", agents())}
+          agentAvailable={!!findModeTarget("agent", agents())}
+          onModeChange={(mode) => void handleModeChange(mode)}
           queuedMessages={messageQueue()}
           onRemoveFromQueue={handleRemoveFromQueue}
           onEditQueuedMessage={handleEditQueuedMessage}
@@ -1904,7 +1959,7 @@ function App() {
 
       <MessageList
         messages={messages()}
-        isThinking={isThinking()}
+        isThinking={thinking()}
         workspaceRoot={sync.workspaceRoot()}
         pendingPermissions={pendingPermissions}
         onPermissionResponse={handlePermissionResponse}
@@ -1998,11 +2053,13 @@ function App() {
           onCancel={handleCancel}
           onQueue={handleQueueMessage}
           disabled={!sync.isReady()}
-          isThinking={isThinking()}
+          isThinking={thinking()}
           processing={processingIndicator()}
-          selectedAgent={selectedAgent()}
-          agents={agents()}
-          onAgentChange={handleAgentChange}
+          currentMode={currentMode()}
+          customAgentName={customAgentName()}
+          planAvailable={!!findModeTarget("plan", agents())}
+          agentAvailable={!!findModeTarget("agent", agents())}
+          onModeChange={(mode) => void handleModeChange(mode)}
           queuedMessages={messageQueue()}
           onRemoveFromQueue={handleRemoveFromQueue}
           onEditQueuedMessage={handleEditQueuedMessage}

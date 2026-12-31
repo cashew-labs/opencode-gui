@@ -6,6 +6,7 @@ import { OpenCodeService } from "./OpenCodeService";
 import { OpenCodeViewProvider } from "./OpenCodeViewProvider";
 import { SimpleChatViewProvider } from "./SimpleChatViewProvider";
 import { QuestionViewProvider } from "./QuestionViewProvider";
+import { TodoerViewProvider } from "./TodoerViewProvider";
 import { QuestionGateHealthStatus } from "./questionGateHealth";
 import { readCopilotRequests } from "./copilot-bridge";
 import type { HostMessage, Question } from "./shared/messages";
@@ -113,6 +114,18 @@ export async function activate(context: vscode.ExtensionContext) {
     questionProvider
   );
   provider.setQuestionSink(questionProvider);
+
+  // Todoer sidebar view — a high-level dashboard of todo items across EVERY
+  // workspace tracked under ~/.myTodoItems (current workspace first), with
+  // per-item status chips, worker states, and updated times.
+  const todoerViewProvider = new TodoerViewProvider(context.extensionUri, {
+    sendHostMessage: (message) => provider.sendHostMessage(message),
+    getTrackedState: (directory) => todoer.getState(directory),
+  });
+  context.subscriptions.push(
+    vscode.window.registerWebviewViewProvider(TodoerViewProvider.viewType, todoerViewProvider),
+    todoerViewProvider
+  );
 
   const addSelectionDisposable = vscode.commands.registerCommand(
     "opencode.addSelectionToPrompt",
@@ -250,6 +263,9 @@ export async function activate(context: vscode.ExtensionContext) {
   // --- Todoer system ---
   const todoer = new TodoerManager(context, openCodeService, provider);
   context.subscriptions.push(todoer);
+  // Push Todoer view updates whenever the manager refreshes a workspace
+  // state (items.json watcher, worker classification, status-bar refreshes).
+  context.subscriptions.push(todoer.onTodoerStateChanged(() => todoerViewProvider.refresh()));
 
   logger.info("OpenCode webview provider registered");
 }
@@ -296,6 +312,8 @@ class TodoerManager implements vscode.Disposable {
       vscode.workspace.onDidChangeWorkspaceFolders(() => this.onWorkspaceFoldersChanged()),
       vscode.commands.registerCommand("opencode.openTodoerWindow", () => this.openTodoerWindow()),
       vscode.commands.registerCommand("opencode.openTodoerChat", () => this.openTodoerChat()),
+      vscode.commands.registerCommand("opencode.addTodo", (args?: { title?: string; details?: string }) =>
+        this.addTodo(args)),
       vscode.commands.registerCommand("opencode.searchWorkItems", () => this.searchWorkItems()),
       vscode.commands.registerCommand("opencode.registerPlugin", () => this.runPluginAction(registerPlugin)),
       vscode.commands.registerCommand("opencode.deregisterPlugin", () => this.runPluginAction(deregisterPlugin)),
@@ -460,6 +478,53 @@ class TodoerManager implements vscode.Disposable {
     this.statusItem.show();
   }
 
+  /**
+   * Persist a todo item into the workspace's items.json through the same
+   * write path the Todoer system uses (addTodoItem). Callers can pass
+   * { title, details } directly (e.g. from a session via executeCommand);
+   * without arguments the command prompts for them. This is the real
+   * "record a todo" path — items recorded only in conversation text are
+   * invisible to todo processing.
+   */
+  private async addTodo(args?: { title?: string; details?: string }) {
+    const dir = this.boundDir;
+    if (!dir) {
+      void vscode.window.showWarningMessage("OpenCode: open a workspace folder first.");
+      return;
+    }
+    this.initializeTodoer(dir);
+    const workspace = this.todoerWorkspaces.get(dir);
+    if (!workspace) return;
+    try {
+      const title =
+        args?.title?.trim() ||
+        (await vscode.window.showInputBox({
+          prompt: "Todo title",
+          placeHolder: "What needs doing?",
+          ignoreFocusOut: true,
+        }));
+      if (!title) return;
+      const details =
+        args?.details?.trim() ||
+        (await vscode.window.showInputBox({
+          prompt: "Details (optional) — spec, root cause, references",
+          ignoreFocusOut: true,
+        })) ||
+        "";
+      const item = addTodoItem(workspace, dir, title, details);
+      this.refreshTodoerState(dir, true);
+      const open = "Open Todoer";
+      void vscode.window
+        .showInformationMessage(`Todoer: added "${item.title}" (${item.id})`, open)
+        .then((choice) => {
+          if (choice === open) this.openTodoerWindow();
+        });
+    } catch (e: unknown) {
+      const message = e instanceof Error ? e.message : String(e);
+      void vscode.window.showErrorMessage(`OpenCode: could not add todo — ${message}`);
+    }
+  }
+
   private openTodoerWindow() {
     const dir = this.boundDir;
     if (!dir) {
@@ -490,7 +555,9 @@ class TodoerManager implements vscode.Disposable {
         // Jump-to-session: focus the chat view and push the selection to its
         // webview so the conversation actually switches.
         await openTodoerSession(message.sessionID, {
-          focusChatView: () => vscode.commands.executeCommand("opencode.chatView.focus"),
+          focusChatView: async () => {
+            await vscode.commands.executeCommand("opencode.chatView.focus");
+          },
           sendSelectSession: (sessionId) =>
             this.chatProvider.sendHostMessage({ type: "select-session", sessionId }),
         });
@@ -515,9 +582,19 @@ class TodoerManager implements vscode.Disposable {
   /** Listeners notified whenever a workspace's todoer state is refreshed. */
   private todoerStateListeners = new Set<(directory: string) => void>();
 
-  private onTodoerStateChanged(listener: (directory: string) => void): vscode.Disposable {
+  /** Subscribe to workspace todoer state changes (items, workers, errors). */
+  onTodoerStateChanged(listener: (directory: string) => void): vscode.Disposable {
     this.todoerStateListeners.add(listener);
     return new vscode.Disposable(() => this.todoerStateListeners.delete(listener));
+  }
+
+  /**
+   * Classified todoer state for a workspace directory, when the manager
+   * tracks it (current workspace folders). Used by the Todoer sidebar view
+   * to reuse session-lookup worker classification for tracked workspaces.
+   */
+  getState(directory: string): TodoerState | undefined {
+    return this.todoerStates.get(path.resolve(directory));
   }
 
   private notifyTodoerStateChanged(directory: string) {

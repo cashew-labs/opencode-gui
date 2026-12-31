@@ -78,6 +78,8 @@ export interface InitData {
   currentSessionTitle?: string;
   currentSessionMessages?: Array<{ id: string; role: string }>;
   defaultAgent?: string;
+  /** Per-session agent overrides persisted by the host. */
+  sessionAgents?: Record<string, string>;
 }
 
 export function createOpenCode() {
@@ -154,6 +156,7 @@ export function createOpenCode() {
             currentSessionTitle: data.currentSessionTitle,
             currentSessionMessages: data.currentSessionMessages,
             defaultAgent: data.defaultAgent,
+            sessionAgents: data.sessionAgents,
           });
         }
       }
@@ -201,6 +204,24 @@ export function createOpenCode() {
   // The server-generated message id (Session.Message.ID, ^msg_) is returned
   // as data.id and surfaced to the caller so the in-flight tracking can key
   // on the id the SSE stream actually uses.
+  // Switch the agent a session runs under. Extracted from sendPrompt so the
+  // mode toggle can move an existing session (e.g. out of Plan mode) without
+  // waiting for the next prompt — a session left in Plan mode with no way to
+  // switch felt stuck.
+  async function switchSessionAgent(sessionId: string, agent: string) {
+    const baseUrl = serverUrl();
+    if (!baseUrl) throw new Error("Not connected");
+    const switchResponse = await authedFetch(`${baseUrl}/session/${sessionId}/agent`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ agent }),
+    });
+    if (!switchResponse.ok) {
+      const detail = await switchResponse.text();
+      throw new Error(`Failed to switch agent to ${agent}: HTTP ${switchResponse.status}${detail ? `: ${detail.slice(0, 200)}` : ""}`);
+    }
+  }
+
   async function sendPrompt(
     sessionId: string,
     text: string,
@@ -221,15 +242,7 @@ export function createOpenCode() {
     const baseUrl = serverUrl();
     if (!baseUrl) throw new Error("Not connected");
     if (agent) {
-      const switchResponse = await authedFetch(`${baseUrl}/session/${sessionId}/agent`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ agent }),
-      });
-      if (!switchResponse.ok) {
-        const detail = await switchResponse.text();
-        throw new Error(`Failed to switch agent to ${agent}: HTTP ${switchResponse.status}${detail ? `: ${detail.slice(0, 200)}` : ""}`);
-      }
+      await switchSessionAgent(sessionId, agent);
     }
     const modelResponse = await authedFetch(`${baseUrl}/session/${sessionId}/model`, {
       method: "POST",
@@ -559,7 +572,10 @@ export function createOpenCode() {
       }
       return { data: parsed, error: undefined, response: res };
     },
-    getAgents: () => client()?.app.agents(),
+    getAgents: () => {
+      const dir = workspaceRoot();
+      return client()?.app.agents(dir ? { directory: dir } : undefined);
+    },
     getMessages: (id: string) => client()?.session.messages({ sessionID: id }),
     getConfig: () => {
       const dir = workspaceRoot();
@@ -568,6 +584,7 @@ export function createOpenCode() {
     abortSession,
     // High-level helpers
     sendPrompt,
+    switchSessionAgent,
     subscribeToEvents,
     respondToPermission,
     respondToQuestion,

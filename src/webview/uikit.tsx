@@ -370,9 +370,6 @@ function UIKit() {
   const [messages, setMessages] = createSignal<MockMessage[]>(fakeMessages);
   const [isThinking, setIsThinking] = createSignal(false);
   const [agents] = createSignal<Agent[]>(fakeAgents);
-  const [selectedAgent, setSelectedAgent] = createSignal<string | null>(
-    "general"
-  );
   const [sessions] = createSignal<Session[]>(fakeSessions);
   const [currentSessionId, setCurrentSessionId] = createSignal<string | null>(
     "session-1"
@@ -671,9 +668,9 @@ function UIKit() {
               onQueue={() => {}}
               disabled={false}
               isThinking={isThinking()}
-              selectedAgent={selectedAgent()}
-              agents={agents()}
-              onAgentChange={setSelectedAgent}
+              currentMode="agent"
+              customAgentName={null}
+              onModeChange={() => {}}
               queuedMessages={queuedMessages()}
               onRemoveFromQueue={(id) => setQueuedMessages((prev) => prev.filter((m) => m.id !== id))}
               onEditQueuedMessage={() => {}}
@@ -710,9 +707,9 @@ function UIKit() {
                 onQueue={() => {}}
                 disabled={false}
                 isThinking={isThinking()}
-                selectedAgent={selectedAgent()}
-                agents={agents()}
-                onAgentChange={setSelectedAgent}
+                currentMode="agent"
+                customAgentName={null}
+                onModeChange={() => {}}
                 queuedMessages={queuedMessages()}
                 onRemoveFromQueue={(id) => setQueuedMessages((prev) => prev.filter((m) => m.id !== id))}
                 onEditQueuedMessage={() => {}}

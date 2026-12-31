@@ -184,7 +184,7 @@ export function convertRawMessages(
 
 export interface BootstrapContext {
   client: {
-    app: { agents: () => Promise<{ data?: SDKAgent[] }> };
+    app: { agents: (opts?: { directory?: string }) => Promise<{ data?: SDKAgent[] }> };
   session: {
     list: (opts?: { directory?: string }) => Promise<{ data?: SDKSession[] }>;
     messages: (opts: { sessionID: string }) => Promise<{ data?: MessageWithParts[] | { data: MessageWithParts[] } }>;
@@ -282,6 +282,19 @@ function toPermission(sdkPerm: SDKPermission): Permission {
 // System agents that should be hidden from the UI
 const HIDDEN_AGENTS = new Set(["compaction", "title", "summary"]);
 
+/**
+ * Filter + convert the raw server agent list to the visible UI agents.
+ * Shared by the bootstrap fetch and the agent-event refresh so both see the
+ * same list.
+ */
+export function selectVisibleAgents(rawAgents: SDKAgent[]): Agent[] {
+  return rawAgents
+    .filter((a): a is SDKAgent =>
+      (a.mode === "primary" || a.mode === "all") && !HIDDEN_AGENTS.has(a.name)
+    )
+    .map(toAgent);
+}
+
 export async function fetchBootstrapData(ctx: BootstrapContext): Promise<BootstrapResult> {
   const { client, sessionId, workspaceRoot } = ctx;
 
@@ -295,8 +308,10 @@ export async function fetchBootstrapData(ctx: BootstrapContext): Promise<Bootstr
     sessionId,
     hasStatusFn: typeof client.session.status === "function",
   });
-  const [agentsRes, sessionsRes, sessionStatusRes] = await Promise.all([
-    client.app.agents(),
+  let [agentsRes, sessionsRes, sessionStatusRes] = await Promise.all([
+    // The v2 server resolves agents per directory; without the query the
+    // request lands on "/" and comes back empty (no agents there).
+    client.app.agents(workspaceRoot ? { directory: workspaceRoot } : undefined),
     client.session.list(workspaceRoot ? { directory: workspaceRoot } : undefined),
     sessionStatusPromise,
   ]);
@@ -313,8 +328,34 @@ export async function fetchBootstrapData(ctx: BootstrapContext): Promise<Bootstr
   const rawAgents = unwrapData<SDKAgent>(agentsRes);
   const rawSessions = unwrapData<SDKSession>(sessionsRes);
 
+  // The server initializes agents asynchronously after `serve` starts; a
+  // bootstrap that lands in that window gets an empty list. Retry briefly
+  // while the list is empty so the UI (mode toggle, agent switcher) populates
+  // without a manual reload. sync.tsx runs a longer warm-up poller on top.
+  // Only real v2 list envelopes carry `location`; bare { data: [] } responses
+  // (test mocks, older servers) skip the retry so gated test doubles cannot
+  // hang on an unfulfilled second call.
+  const firstAgentsRes = agentsRes as Record<string, unknown> | undefined | null;
+  const serverShaped = !!firstAgentsRes && "location" in firstAgentsRes;
+  if (rawAgents.length === 0 && workspaceRoot && serverShaped) {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 700));
+      try {
+        const retry = await client.app.agents({ directory: workspaceRoot });
+        const retryAgents = unwrapData<SDKAgent>(retry);
+        if (retryAgents.length > 0) {
+          agentsRes = retry;
+          break;
+        }
+      } catch {
+        /* server still starting; keep retrying until the budget runs out */
+      }
+    }
+  }
+  const rawAgentsFinal = unwrapData<SDKAgent>(agentsRes);
+
   logger.info("[Bootstrap] Raw responses received", {
-    agentsCount: rawAgents.length,
+    agentsCount: rawAgentsFinal.length,
     sessionsRawCount: rawSessions.length,
     sessionsRawSample: rawSessions.slice(0, 5).map((s: any) => ({
       id: s?.id,
@@ -324,11 +365,7 @@ export async function fetchBootstrapData(ctx: BootstrapContext): Promise<Bootstr
     })),
   });
 
-  const agents = rawAgents
-    .filter((a): a is SDKAgent => 
-      (a.mode === "primary" || a.mode === "all") && !HIDDEN_AGENTS.has(a.name)
-    )
-    .map(toAgent);
+  const agents = selectVisibleAgents(rawAgentsFinal);
 
   const sessions = rawSessions
     .filter((s: any): s is SDKSession => !!s?.id && !s.parentID)

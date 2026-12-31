@@ -1,7 +1,6 @@
 import { createSignal, For, onCleanup, onMount, Show } from "solid-js";
-import type { Agent } from "../types";
 import type { QueuedMessage } from "../App";
-import { AgentSwitcher } from "./AgentSwitcher";
+import { ModeToggle, type ChatMode } from "./ModeToggle";
 import { TiptapEditor, type TiptapEditorMethods } from "./TiptapEditor";
 import { vscode } from "../utils/vscode";
 
@@ -13,9 +12,14 @@ interface InputBarProps {
   onQueue: () => void;
   disabled: boolean;
   isThinking: boolean;
-  selectedAgent: string | null;
-  agents: Agent[];
-  onAgentChange: (agentName: string) => void;
+  /** Current Plan/Agent mode of the session (shown as an explicit toggle). */
+  currentMode: ChatMode;
+  /** Display name of a custom agent the session runs under, if any. */
+  customAgentName?: string | null;
+  /** Whether each mode's target agent exists on the server (missing = disabled). */
+  planAvailable?: boolean;
+  agentAvailable?: boolean;
+  onModeChange: (mode: ChatMode) => void;
   queuedMessages: QueuedMessage[];
   onRemoveFromQueue: (id: string) => void;
   onEditQueuedMessage: (id: string) => void;
@@ -144,7 +148,7 @@ export function InputBar(props: InputBarProps) {
     const target = e.target as HTMLElement;
     if (
       !target.closest("button") &&
-      !target.closest(".agent-switcher-button") &&
+      !target.closest(".mode-toggle") &&
       !target.closest(".queued-message")
     ) {
       editorMethods?.focus();
@@ -167,12 +171,17 @@ export function InputBar(props: InputBarProps) {
     <div class="input-bar-wrapper">
       <Show when={props.processing}>
         {(processing) => (
-          <div class="processing-indicator" role="status" aria-live="polite">
+          <div
+            class="processing-indicator"
+            role="status"
+            aria-live="polite"
+            title="A turn is running in this conversation"
+          >
             <span
               class={`processing-indicator__dot processing-indicator__dot--${processing().phase}`}
             />
             <span class="processing-indicator__label">
-              {processing().phase === "waiting" ? "waiting on Splash" : "working"}
+              {processing().phase === "waiting" ? "waiting for response" : "working"}
             </span>
             <span class="processing-indicator__time">
               {formatElapsed(processing().elapsedMs)}
@@ -289,13 +298,14 @@ export function InputBar(props: InputBarProps) {
               <path d="M2.5 12l3.6-3.6 2.7 2.7 2.2-2.2 2.5 2.5" />
             </svg>
           </button>
-          <Show when={props.agents.length > 0 && !props.isThinking}>
-            <AgentSwitcher
-              agents={props.agents}
-              selectedAgent={props.selectedAgent}
-              onAgentChange={props.onAgentChange}
-            />
-          </Show>
+          <ModeToggle
+            mode={props.currentMode}
+            customAgentName={props.customAgentName}
+            planAvailable={props.planAvailable}
+            agentAvailable={props.agentAvailable}
+            disabled={props.disabled}
+            onChange={props.onModeChange}
+          />
           <Show when={showStopButton()}>
             <button
               type="button"

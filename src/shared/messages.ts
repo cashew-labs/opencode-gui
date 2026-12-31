@@ -177,6 +177,9 @@ export const HostMessageSchema = z.discriminatedUnion("type", [
       currentSessionTitle: z.string().optional(),
       currentSessionMessages: z.array(IncomingMessageSchema).optional(),
       defaultAgent: z.string().optional(),
+      // Per-session agent overrides persisted by the host, so reopening a
+      // session keeps the mode the user picked (e.g. leaving Plan mode).
+      sessionAgents: z.record(z.string(), z.string()).optional(),
       // Basic auth for the shared OpenCode server. The webview attaches it to
       // direct fetches; the host proxy adds it itself inside VS Code.
       serverPassword: z.string().optional(),
@@ -340,6 +343,10 @@ export const WebviewMessageSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("agent-changed"),
     agent: z.string(),
+    // When set, the choice is a per-session override (persisted so the
+    // session does not snap back to its server-side agent on reload);
+    // without it the choice is the global default for new sessions.
+    sessionId: z.string().optional(),
   }),
   z.object({
     type: z.literal("session-changed"),

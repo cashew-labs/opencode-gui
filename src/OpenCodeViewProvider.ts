@@ -24,6 +24,7 @@ import {
 } from "./transport/SseClient";
 
 const LAST_AGENT_KEY = "opencode.lastUsedAgent";
+const SESSION_AGENTS_KEY = "opencode.sessionAgents";
 const DRAFTS_KEY = "opencode.chatDrafts";
 const LAST_SESSION_KEY_PREFIX = "opencode.lastSessionId.";
 
@@ -187,7 +188,7 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
         await this._handleReady();
         break;
       case "agent-changed":
-        await this._handleAgentChanged(message.agent);
+        await this._handleAgentChanged(message.agent, message.sessionId);
         break;
       case "session-changed":
         await this._handleSessionChanged(message.sessionId ?? null);
@@ -565,6 +566,7 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
         currentSessionTitle,
         currentSessionMessages: messages,
         defaultAgent: this._globalState.get<string>(LAST_AGENT_KEY),
+        sessionAgents: this._globalState.get<Record<string, string>>(SESSION_AGENTS_KEY),
         serverPassword: getOpenCodeServerPassword(),
       };
       logger.info("[ViewProvider] sending init message", {
@@ -597,9 +599,19 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  private async _handleAgentChanged(agent: string) {
-    await this._globalState.update(LAST_AGENT_KEY, agent);
+  private async _handleAgentChanged(agent: string, sessionId?: string) {
     const logger = getLogger();
+    if (sessionId) {
+      // Per-session override: persisted so the session keeps the mode the
+      // user picked across reloads instead of snapping back to the
+      // server-side agent (e.g. stuck in Plan mode).
+      const stored = this._globalState.get<Record<string, string>>(SESSION_AGENTS_KEY) ?? {};
+      stored[sessionId] = agent;
+      await this._globalState.update(SESSION_AGENTS_KEY, stored);
+      logger.info("[ViewProvider] Session agent override persisted:", { sessionId, agent });
+      return;
+    }
+    await this._globalState.update(LAST_AGENT_KEY, agent);
     logger.info("[ViewProvider] Agent selection persisted:", agent);
   }
 

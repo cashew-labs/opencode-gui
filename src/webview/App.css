@@ -1325,9 +1325,21 @@ body.vscode-high-contrast {
   /* High contrast specific styles */
 }
 
-/* Agent Switcher */
-.agent-switcher-button {
-  padding: var(--padding-button-compact);
+/* Plan / Agent mode toggle */
+.mode-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border-color-muted);
+  border-radius: 5px;
+  background-color: transparent;
+  box-sizing: border-box;
+  white-space: nowrap;
+}
+
+.mode-toggle__segment {
+  padding: 2px 8px;
   border: none;
   border-radius: 3px;
   background-color: transparent;
@@ -1335,19 +1347,40 @@ body.vscode-high-contrast {
   font-family: var(--font-family);
   font-size: var(--font-size-small);
   cursor: pointer;
-  opacity: 0.6;
+  opacity: 0.65;
   white-space: nowrap;
   box-sizing: border-box;
 }
 
-.agent-switcher-button:hover {
+.mode-toggle__segment:hover:not(:disabled) {
   opacity: 1;
   background-color: var(--hover-background);
 }
 
-.agent-switcher-button:focus-visible {
+.mode-toggle__segment:focus-visible {
   outline: 2px solid var(--focus-border);
   outline-offset: 1px;
+}
+
+.mode-toggle__segment--active {
+  opacity: 1;
+  color: var(--vscode-button-foreground, #ffffff);
+  background-color: color-mix(in srgb, var(--vscode-button-background, #0e639c) 65%, transparent);
+}
+
+.mode-toggle__segment:disabled {
+  cursor: default;
+  opacity: 0.4;
+}
+
+.mode-toggle__custom {
+  padding: 2px 6px;
+  margin-right: 2px;
+  border-radius: 3px;
+  background-color: var(--hover-background);
+  color: var(--description-foreground);
+  font-size: var(--font-size-small);
+  white-space: nowrap;
 }
 
 /* Top Bar Styles */

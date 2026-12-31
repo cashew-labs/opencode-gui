@@ -1,5 +1,10 @@
 {
-  "$schema": "https://opencode.ai/config.json",
   "model": "anthropic/claude-sonnet-4-5-20250929",
-  "permission": "ask"
+  "permission": "ask",
+  "agent": {
+    "plan": {
+      "description": "Planning agent — read-only inspection and plan recording",
+      "mode": "primary"
+    }
+  }
 }

@@ -17,12 +17,13 @@ VSCode extension with SolidJS webview. Two build targets:
 - **Extension** (`src/extension.ts`, `SimpleChatViewProvider.ts`, `SimpleChatService.ts`) - VSCode extension host
 - **Webview** (`src/webview/`) - SolidJS chat UI, plain signals, no store
 
-### The chat tab (`opencode.chatView`)
+### SimpleChat — the Splash-router chat engine (`opencode.liteView`)
 
-The chat tab is a lean, Copilot-style UI. It does **not** use the Opencode
-SDK or its event stream; `SimpleChatService` talks straight to the Splash
-router's OpenAI-compatible `/v1/chat/completions`, tracked through
-QuestionGate:
+The lean, Copilot-style chat UI (`SimpleChat.tsx` + `SimpleChatService`) does
+**not** use the Opencode SDK or its event stream; it talks straight to the
+Splash router's OpenAI-compatible `/v1/chat/completions`, tracked through
+QuestionGate. It powers OpenCode-Light (`opencode.liteView`); the primary
+chat tab is the SDK-based OpenCode tab described below.
 
 - `POST /track` → stream → `POST /track/:id/complete`, with milestone events
   mirrored to `POST /track/:id/event` so a retry can replay cached progress.
@@ -59,13 +60,36 @@ posts to the extension; in standalone mode (Playwright, or any page setting
 `window.OPENCODE_CONFIG`) it runs the same service in-page, which is how
 `tests/e2e/simple-chat.spec.ts` drives the real UI against fake servers.
 
-The heavier agent UI (`App.tsx`, providers, store, `OpenCodeViewProvider.ts`)
-is no longer registered as a view; it lives in git history and the stash.
+### The OpenCode tab (`opencode.chatView`) — the primary chat tab
+
+The primary chat tab is the SDK-based agent UI: `OpenCodeViewProvider`
+(`src/OpenCodeViewProvider.ts`) + `App.tsx` + the `useOpenCode`/`sync` state
+layer, talking to the OpenCode server over the SDK and its SSE event stream
+(bootstrap, message parts, permissions, questions, session status).
+
+- **Plan / Agent mode toggle** — the composer shows an explicit Plan | Agent
+  segmented control (`src/webview/components/ModeToggle.tsx`, logic in
+  `src/webview/lib/chatMode.ts`). Switching mode calls
+  `POST /session/:id/agent` immediately (`switchSessionAgent` in
+  `useOpenCode.tsx`) so a session stuck in Plan mode can always be switched
+  out; the toggle stays visible while a turn runs. Per-session agent
+  overrides persist in globalState (`opencode.sessionAgents`) and are seeded
+  from `init`, so a webview reload keeps the chosen mode. A custom agent
+  (e.g. `todoer`) shows as a chip beside the toggle.
+- **Working indicator** — the processing indicator above the composer
+  ("waiting for response" → "working", with an elapsed clock) appears
+  whenever the server reports the session busy (`session.status`), not only
+  when this tab submitted the prompt — so turns started elsewhere (Todoer
+  workers, CLI) and post-reload turns still show it. The stop button and the
+  message-list spinner are busy-aware too
+  (`thinking() = sync.isThinking() || sessionBusy()`).
+- MessageId retry protocol, permission/question cards, changed-file diffs,
+  the context indicator, and session switching all live here.
 
 ### OpenCode-Light (`opencode.liteView` + the OpenCode-Light panel)
 
-OpenCode-Light is the streamlined activity: the same SolidJS chat UI as the
-chat tab, registered twice by `SimpleChatViewProvider` (sidebar view
+OpenCode-Light is the streamlined activity: the SimpleChat UI described above,
+registered twice by `SimpleChatViewProvider` (sidebar view
 `opencode.liteView` and the reusable `opencode.litePanel` WebviewPanel titled
 **OpenCode-Light**, opened beside the editor by `opencode.openLiteWindow`).
 Both surfaces share one `SimpleChatService` running the `lite` timeout
@@ -136,7 +160,7 @@ CRITICAL: If you try to run a command get an error related to the user not being
 
 ## Opencode SDK
 
-The Questions and Todoer tabs still use the Opencode SDK. Opencode (https://opencode.ai, https://github.com/anomalyco/opencode) is a coding agent employing a client-server architecture. The frontend for this extension acts as a client. The extension backend spawns the Opencode server as a separate Bun process. The chat tab does not — see above.
+The Questions tab uses the Opencode SDK. Opencode (https://opencode.ai, https://github.com/anomalyco/opencode) is a coding agent employing a client-server architecture. The frontend for this extension acts as a client. The extension backend spawns the Opencode server as a separate Bun process. The SimpleChat engine (OpenCode-Light) does not — see above.
 
 You will frequently find issues where some functionality from the SDK is not wired up correctly. For example, maybe context usage is not showing up properly b/c we're not parsing the right information from the SDK messages.
 
@@ -150,7 +174,7 @@ Design of record: `../QuestionGate/DESIGN-opencode-questiongate-splash.md` (appr
 - **Ports:** OpenCode server :4196 (password `localdev`, owned by QuestionGate, adopted here), Splash router :8000, engine :8001, Ollama :8002, QuestionGate API :8004, oc-sentinel :8787.
 - **MessageId protocol:** every prompt gets a UUID messageId carried as `x-request-id` header + `message_id` body field; retries reuse the same messageId; "continue" reuses the last one. QuestionGate caches partial events per messageId (config level 1 = milestones default, level 2 = verbose per-message) so retries return cached progress instead of duplicating work.
 - **Timeout sources to respect:** QuestionGate `fetchJson` 8s default, router queue 240s (maxActive=1), engine 120s+. Retry is automatic after N seconds without events plus a manual retry button.
-- **Vertical tabs:** `opencode.chatView` (the lean chat described above), `opencode.liteView` (OpenCode-Light, see below), `opencode.questionView` (Splash connection tracker + event cache), `opencode.todoerView` (task dashboard). Cross-workspace requests (explicit `@workspace-B`) become todo items in the target workspace, picked up when that workspace is active.
+- **Vertical tabs:** `opencode.chatView` (the SDK-based OpenCode tab described above), `opencode.liteView` (OpenCode-Light, see below), `opencode.questionView` (Splash connection tracker + event cache), `opencode.todoerView` (Todoer sidebar dashboard: high-level todo items/tasks across ALL workspaces under `~/.myTodoItems`, per-item status chips, worker states, open-session/open-log jumps — `src/TodoerViewProvider.ts`). Cross-workspace requests (explicit `@workspace-B`) become todo items in the target workspace, picked up when that workspace is active.
 - **Splash capabilities:** `GET /v1/capabilities` on the router returns contextLimit/maxOutputTokens/queue settings; surface context usage in the chat view from these live values, not hard-coded constants.
 - **HA fallback:** if the daemon is unreachable, fall back to direct Splash access (router-level dedup only) and show an offline indicator.
 - **End-state layout:** monorepo (`packages/core|daemon|questiongate|opencode-ext|splash|plugin`), one toolchain, two .vsix outputs.
