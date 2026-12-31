@@ -323,7 +323,7 @@ export type SimpleChatHostMessage =
   | { type: "sc-diff"; conversationId: string; path: string; diff: string }
   | { type: "sc-todos"; conversationId: string; todos: WorkspaceTodo[] }
   | { type: "sc-memories"; conversationId: string; memories: MemoryEntry[] }
-  | { type: "sc-status"; status: "idle" | "streaming" | "waiting-permission"; model?: string }
+  | { type: "sc-status"; status: "idle" | "streaming" | "waiting-permission"; model?: string; conversationId?: string }
   | { type: "sc-error"; message: string }
   | { type: "sc-models"; models: ChatModelsSnapshot | null }
   | { type: "sc-search-files-result"; files: string[] }
@@ -2080,7 +2080,7 @@ export class SimpleChatService {
     conversation.updatedAt = Date.now();
     this.persist();
     this.pushConversations();
-    this.deps.post({ type: "sc-status", status: "idle", model: conversation.model });
+    this.deps.post({ type: "sc-status", status: "idle", model: conversation.model, conversationId });
     this.logEvent(conversationId, { type: "complete", messageId, agentIds: conversation.agentIds, status: "completed" });
   }
 
@@ -2254,6 +2254,7 @@ export class SimpleChatService {
       type: "sc-status",
       status: "streaming",
       model: conversation.model,
+      conversationId,
     });
 
     const runs = agentIds.map((agentId) =>
@@ -2282,7 +2283,7 @@ export class SimpleChatService {
     conversation.updatedAt = Date.now();
     this.persist();
     this.pushConversations();
-    this.deps.post({ type: "sc-status", status: "idle", model: conversation.model });
+    this.deps.post({ type: "sc-status", status: "idle", model: conversation.model, conversationId });
     this.logEvent(conversationId, {
       type: "complete",
       messageId,
@@ -3310,7 +3311,7 @@ export class SimpleChatService {
       toolCall,
     });
     this.deps.post({ type: "sc-permission", conversationId: conversation.id, request });
-    this.deps.post({ type: "sc-status", status: "waiting-permission" });
+    this.deps.post({ type: "sc-status", status: "waiting-permission", conversationId: conversation.id });
 
     return await new Promise<PermissionEffect>((resolve) => {
       const timeout = setTimeout(() => {
