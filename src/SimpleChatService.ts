@@ -409,6 +409,13 @@ export const MAX_SHELL_OUTPUT_CHARS = 20_000;
 export const SHELL_TIMEOUT_MS = 120_000;
 export const MAX_CONVERSATIONS = 50;
 
+/**
+ * Tool calls with no side effects on the workspace: a contiguous run of these
+ * within one turn runs concurrently (they cannot observe each other's writes),
+ * while mutating calls stay sequential in model order.
+ */
+const READ_ONLY_TOOLS = new Set(["read_file", "list_dir", "search"]);
+
 export const CONVERSATIONS_KEY = "opencode.simpleChat.conversations";
 export const CURRENT_KEY = "opencode.simpleChat.currentConversation";
 export const MODE_KEY = "opencode.simpleChat.mode";
@@ -3376,83 +3383,149 @@ export class SimpleChatService {
     const { conversation, assistantMessage, workspaceRoot, toolCalls, stream } = opts;
     const results: Array<{ toolCallId: string; content: string }> = [];
 
-    for (const toolCall of toolCalls) {
+    // Read-only calls are side-effect free, so a contiguous run of them runs
+    // concurrently; any mutating call ends the run to preserve model order.
+    let index = 0;
+    while (index < toolCalls.length) {
       if (stream.aborted) break;
+      const start = index;
+      while (index < toolCalls.length && READ_ONLY_TOOLS.has(toolCalls[index].name)) index++;
+      let batch = toolCalls.slice(start, index);
+      if (batch.length === 0) {
+        // The run starts with a mutating call: take it alone and advance past
+        // it, otherwise the loop would re-run the same call forever.
+        batch = [toolCalls[start]];
+        index = start + 1;
+      }
 
-      const effect = await this.requestPermission({
-        conversation,
-        messageId: stream.messageId,
-        toolCall,
-        workspaceRoot,
-      });
-
-      if (effect === "deny") {
-        toolCall.status = "rejected";
-        toolCall.output = "Rejected by user.";
-        this.deps.post({
-          type: "sc-tool",
-          conversationId: conversation.id,
-          messageId: assistantMessage.id,
+      if (batch.length === 1) {
+        const toolCall = batch[0];
+        const effect = await this.requestPermission({
+          conversation,
+          messageId: stream.messageId,
           toolCall,
+          workspaceRoot,
         });
-        results.push({ toolCallId: toolCall.id, content: "Permission denied by user." });
+        if (effect === "deny") {
+          toolCall.status = "rejected";
+          toolCall.output = "Rejected by user.";
+          this.deps.post({
+            type: "sc-tool",
+            conversationId: conversation.id,
+            messageId: assistantMessage.id,
+            toolCall,
+          });
+          results.push({ toolCallId: toolCall.id, content: "Permission denied by user." });
+          continue;
+        }
+        const result = await this.executeToolCallOnce(
+          conversation,
+          assistantMessage,
+          workspaceRoot,
+          toolCall,
+          stream,
+        );
+        if (result) results.push(result);
         continue;
       }
 
-      toolCall.status = "running";
-      this.deps.post({
-        type: "sc-tool",
-        conversationId: conversation.id,
-        messageId: assistantMessage.id,
-        toolCall,
-      });
-      if (this.verbosityFor(conversation.id) === "detailed") {
-        this.deps.post({
-          type: "sc-progress",
-          conversationId: conversation.id,
-          messageId: assistantMessage.id,
-          text: `running: ${toolCall.summary ?? toolCall.name}`,
+      // Batch: gate permissions one at a time so prompts don't stack, then run
+      // the approved calls in parallel.
+      const runnable: ToolCallRecord[] = [];
+      for (const toolCall of batch) {
+        if (stream.aborted) break;
+        const effect = await this.requestPermission({
+          conversation,
+          messageId: stream.messageId,
+          toolCall,
+          workspaceRoot,
         });
+        if (effect === "deny") {
+          toolCall.status = "rejected";
+          toolCall.output = "Rejected by user.";
+          this.deps.post({
+            type: "sc-tool",
+            conversationId: conversation.id,
+            messageId: assistantMessage.id,
+            toolCall,
+          });
+          results.push({ toolCallId: toolCall.id, content: "Permission denied by user." });
+          continue;
+        }
+        runnable.push(toolCall);
       }
-
-      try {
-        const output = await this.executeTool(toolCall, workspaceRoot);
-        toolCall.status = "completed";
-        toolCall.output = truncateOutput(output);
-        void this.mirrorEvent(stream.messageId, "tool_call_completed", toolCall.id, toolCall.name, toolCall.output);
-      } catch (error) {
-        toolCall.status = "error";
-        toolCall.error = String((error as Error)?.message ?? error);
-        toolCall.output = toolCall.error;
+      const settled = await Promise.allSettled(
+        runnable.map((toolCall) =>
+          this.executeToolCallOnce(conversation, assistantMessage, workspaceRoot, toolCall, stream),
+        ),
+      );
+      for (const outcome of settled) {
+        if (outcome.status === "fulfilled" && outcome.value) results.push(outcome.value);
       }
-
-      this.logEvent(conversation.id, {
-        type: "tool",
-        messageId: assistantMessage.id,
-        agentId: stream.agentId,
-        tool: toolCall.name,
-        status: toolCall.status,
-        target: toolCall.target,
-        // Full tool-call input rides along so OTel/telemetry captures the
-        // arguments, not just the name and status.
-        input: stripInternalArgs(toolCall.args),
-        output: toolCall.output,
-        error: toolCall.error,
-      });
-
-      this.deps.post({
-        type: "sc-tool",
-        conversationId: conversation.id,
-        messageId: assistantMessage.id,
-        toolCall,
-      });
-      results.push({
-        toolCallId: toolCall.id,
-        content: `${toolCall.name}: ${truncateOutput(toolCall.output ?? toolCall.error ?? "")}`,
-      });
     }
 
     return results;
+  }
+
+  /** Run one approved tool call, post its completion, and return the wire result. */
+  private async executeToolCallOnce(
+    conversation: ChatConversation,
+    assistantMessage: ChatMessage,
+    workspaceRoot: string,
+    toolCall: ToolCallRecord,
+    stream: StreamState,
+  ): Promise<{ toolCallId: string; content: string } | null> {
+    toolCall.status = "running";
+    this.deps.post({
+      type: "sc-tool",
+      conversationId: conversation.id,
+      messageId: assistantMessage.id,
+      toolCall,
+    });
+    if (this.verbosityFor(conversation.id) === "detailed") {
+      this.deps.post({
+        type: "sc-progress",
+        conversationId: conversation.id,
+        messageId: assistantMessage.id,
+        text: `running: ${toolCall.summary ?? toolCall.name}`,
+      });
+    }
+
+    try {
+      const output = await this.executeTool(toolCall, workspaceRoot);
+      toolCall.status = "completed";
+      toolCall.output = truncateOutput(output);
+      void this.mirrorEvent(stream.messageId, "tool_call_completed", toolCall.id, toolCall.name, toolCall.output);
+    } catch (error) {
+      toolCall.status = "error";
+      toolCall.error = String((error as Error)?.message ?? error);
+      toolCall.output = toolCall.error;
+    }
+
+    this.logEvent(conversation.id, {
+      type: "tool",
+      messageId: assistantMessage.id,
+      agentId: stream.agentId,
+      tool: toolCall.name,
+      status: toolCall.status,
+      target: toolCall.target,
+      // Full tool-call input rides along so OTel/telemetry captures the
+      // arguments, not just the name and status.
+      input: stripInternalArgs(toolCall.args),
+      output: toolCall.output,
+      error: toolCall.error,
+    });
+
+    this.deps.post({
+      type: "sc-tool",
+      conversationId: conversation.id,
+      messageId: assistantMessage.id,
+      toolCall,
+    });
+    return {
+      toolCallId: toolCall.id,
+      content: `${toolCall.name}: ${truncateOutput(toolCall.output ?? toolCall.error ?? "")}`,
+    };
   }
 
   private async executeTool(toolCall: ToolCallRecord, workspaceRoot: string): Promise<string> {

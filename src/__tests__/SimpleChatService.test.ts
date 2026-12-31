@@ -1122,3 +1122,66 @@ describe("SimpleChatService prompt verbosity", () => {
     expect(service.getPromptVerbosity(conversation.id)).toBe("quiet");
   });
 });
+
+describe("SimpleChatService parallel read-only tool batch", () => {
+  it("runs contiguous read-only tool calls concurrently and keeps mutations sequential", async () => {
+    const { service } = createTestService();
+    const conversation = service.newConversation();
+    const assistantMessage = { id: "msg_par_assistant", role: "assistant", text: "" } as never;
+    const stream = {
+      messageId: "msg_par_assistant",
+      agentId: "agent",
+      aborted: false,
+    } as never;
+
+    const spans: Array<{ name: string; start: number; end: number }> = [];
+    const platform = testPlatform();
+    platform.fs.readSlice = async (target: string) => {
+      const start = Date.now();
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      spans.push({ name: target, start, end: Date.now() });
+      return { text: `content of ${target}`, truncatedBytes: 0 };
+    };
+    platform.fs.writeFile = async (target: string) => {
+      spans.push({ name: target, start: Date.now(), end: Date.now() });
+    };
+    (service as unknown as { deps: { platform: SimpleChatPlatform } }).deps.platform = platform;
+    service.setPermissions([{ tool: "*", pattern: "*", effect: "allow" }]);
+
+    const toolCalls = [
+      { id: "call_r1", name: "read_file", args: { path: "a.txt" }, status: "pending" },
+      { id: "call_r2", name: "read_file", args: { path: "b.txt" }, status: "pending" },
+      { id: "call_w1", name: "write_file", args: { path: "c.txt", content: "x" }, status: "pending" },
+    ] as never;
+
+    const results = await (
+      service as unknown as {
+        executeToolCalls: (opts: {
+          conversation: unknown;
+          assistantMessage: unknown;
+          workspaceRoot: string;
+          toolCalls: unknown[];
+          stream: unknown;
+        }) => Promise<Array<{ toolCallId: string; content: string }>>;
+      }
+    ).executeToolCalls({
+      conversation,
+      assistantMessage,
+      workspaceRoot: "/ws/project",
+      toolCalls,
+      stream,
+    });
+
+    expect(results).toHaveLength(3);
+    const reads = spans
+      .filter((s) => /a\.txt|b\.txt/.test(s.name))
+      .sort((a, b) => a.start - b.start);
+    expect(reads).toHaveLength(2);
+    // Concurrent: the second read starts before the first one finishes.
+    expect(reads[1].start).toBeLessThan(reads[0].end);
+    // The mutation runs after the whole read batch finished.
+    const write = spans.find((s) => /c\.txt/.test(s.name));
+    expect(write).toBeTruthy();
+    expect(write!.start).toBeGreaterThanOrEqual(Math.max(reads[0].end, reads[1].end));
+  });
+});
