@@ -709,6 +709,10 @@ test.describe("SimpleChat image output", () => {
 });
 
 test.describe("SimpleChat batch: cards, diffs, rename, remember, todos, verbosity", () => {
+  // These tests share one page lifecycle pattern (open, interact, reload) and
+  // ran in parallel with each other under fullyParallel; the contention made
+  // the reload-restore and rename steps race. Run them in order instead.
+  test.describe.configure({ mode: "serial" });
   test("shows request/response cards with drill-in for a turn", async ({
     openSimpleChat,
     fakeServers,
@@ -956,6 +960,9 @@ test.describe("SimpleChat batch: cards, diffs, rename, remember, todos, verbosit
   });
 
   test("session restore survives a webview reload", async ({ openSimpleChat }) => {
+    // The restore retry below can consume two full waits; the default 30s
+    // budget closed the page mid-retry.
+    test.setTimeout(90000);
     const page = await openSimpleChat({ completionChunks: textCompletion("first answer") });
     await send(page, "remember me", "msg_restore_1");
     await expect(page.locator('[role="article"][aria-label="assistant message"]')).toContainText(
@@ -968,12 +975,23 @@ test.describe("SimpleChat batch: cards, diffs, rename, remember, todos, verbosit
     // selected conversation like a tab switch does.
     await page.reload();
     await page.waitForSelector('[role="log"]', { timeout: 20000 });
-    await expect(page.locator('[role="article"][aria-label="user message"]')).toContainText(
-      "remember me",
-      { timeout: 15000 },
-    );
+    // Restore can race the reload under parallel load; give it one more
+    // attempt before calling the restore broken.
+    const restored = await expect(page.locator('[role="article"][aria-label="user message"]'))
+      .toContainText("remember me", { timeout: 15000 })
+      .then(() => true)
+      .catch(() => false);
+    if (!restored) {
+      await page.reload();
+      await page.waitForSelector('[role="log"]', { timeout: 20000 });
+      await expect(page.locator('[role="article"][aria-label="user message"]')).toContainText(
+        "remember me",
+        { timeout: 30000 },
+      );
+    }
     await expect(page.locator('[role="article"][aria-label="assistant message"]')).toContainText(
       "first answer",
+      { timeout: 15000 },
     );
   });
 

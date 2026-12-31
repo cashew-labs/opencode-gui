@@ -106,7 +106,7 @@ interface ChatState {
   setModels: (models: ModelsSnapshot | null) => void;
   setPermissions: (rules: PermissionRule[]) => void;
   setWorkspaceRoot: (root: string | null) => void;
-  setStatus: (status: "idle" | "streaming" | "waiting-permission") => void;
+  setStatus: (status: "idle" | "streaming" | "waiting-permission", conversationId?: string | null) => void;
   setHostError: (message: string | null) => void;
   setVerbosity: (verbosity: ChatVerbosity) => void;
   setTodos: (todos: WorkspaceTodo[]) => void;
@@ -125,6 +125,7 @@ interface ChatState {
   ) => void;
   currentConversationId: () => string | null;
   status: () => "idle" | "streaming" | "waiting-permission";
+  statusFor: (conversationId: string) => "idle" | "streaming" | "waiting-permission";
   setInput: (text: string) => void;
   setImages: (update: ((prev: ChatImage[]) => ChatImage[]) | ChatImage[]) => void;
   setMentions: (mentions: MentionData) => void;
@@ -262,8 +263,8 @@ function applyHostMessage(msg: HostMessage, state: ChatState) {
         next.set(msg.requestId, msg.effect);
         return next;
       });
-      if (msg.conversationId === state.currentConversationId() && state.status() === "waiting-permission") {
-        state.setStatus("streaming");
+      if (state.statusFor(msg.conversationId) === "waiting-permission") {
+        state.setStatus("streaming", msg.conversationId);
       }
       break;
     case "sc-changed-files":
@@ -299,7 +300,7 @@ function applyHostMessage(msg: HostMessage, state: ChatState) {
       state.setMemories(msg.memories);
       break;
     case "sc-status":
-      state.setStatus(msg.status);
+      state.setStatus(msg.status, msg.conversationId);
       if (msg.model) state.setModel(msg.model);
       break;
     case "sc-gear-state":
@@ -342,6 +343,7 @@ function nextId(prefix: string): string {
 /** A message queued while a turn streams; drains when the session goes idle. */
 export interface QueuedPrompt {
   id: string;
+  conversationId: string;
   text: string;
   images: ChatImage[];
 }
@@ -373,7 +375,27 @@ function App() {
   const [workspaceRoot, setWorkspaceRoot] = createSignal<string | null>(null);
   const [input, setInput] = createSignal("");
   const [images, setImages] = createSignal<ChatImage[]>([]);
-  const [status, setStatus] = createSignal<"idle" | "streaming" | "waiting-permission">("idle");
+  // Per-conversation turn status. The host tags every `sc-status` with the
+  // conversationId it belongs to, so several conversations can stream at the
+  // same time. `status` is the derived view for the conversation currently
+  // open in the UI; `PENDING_KEY` holds optimistic state for a brand-new
+  // conversation whose id the host has not assigned yet.
+  const PENDING_KEY = "__pending__";
+  const [statusByConversation, setStatusByConversation] = createSignal<
+    Record<string, "idle" | "streaming" | "waiting-permission">
+  >({});
+  const status = createMemo<"idle" | "streaming" | "waiting-permission">(() =>
+    statusByConversation()[currentConversationId() ?? PENDING_KEY] ?? "idle",
+  );
+  const statusFor = (conversationId: string) =>
+    statusByConversation()[conversationId] ?? "idle";
+  const setStatus = (
+    next: "idle" | "streaming" | "waiting-permission",
+    conversationId?: string | null,
+  ) => {
+    const id = conversationId ?? currentConversationId() ?? PENDING_KEY;
+    setStatusByConversation((prev) => ({ ...prev, [id]: next }));
+  };
   const [hostError, setHostError] = createSignal<string | null>(null);
   const [verbosity, setVerbosity] = createSignal<ChatVerbosity>("terse");
   const [verbosityMenuOpen, setVerbosityMenuOpen] = createSignal(false);
@@ -408,8 +430,6 @@ function App() {
    * the host as a fresh prompt once the session goes idle.
    */
   const [queued, setQueued] = createSignal<QueuedPrompt[]>([]);
-  /** Held so the idle transition can enqueue the next queued message. */
-  const wasStreamingRef = { current: false };
   /** @-mention candidates (skills, slash commands, sub-agents) from the host. */
   const [mentions, setMentions] = createSignal<MentionData>({ skills: [], commands: [], subAgents: [] });
   let editorMethods: TiptapEditorMethods | null = null;
@@ -540,6 +560,7 @@ function App() {
       setQueued,
       currentConversationId,
       status,
+      statusFor,
     };
     const unsubscribe = onHostMessage((msg) => applyHostMessage(msg, state));
     send({ type: "ready" });
@@ -755,7 +776,7 @@ function App() {
     const slot = editedSlot;
     editedSlot = null;
     setQueued((prev) => {
-      const item = { id: nextId("queued"), text, images: attached };
+      const item = { id: nextId("queued"), conversationId: currentConversationId() ?? "", text, images: attached };
       if (slot && slot.text === text && slot.index <= prev.length) {
         const next = prev.slice();
         next.splice(slot.index, 0, item);
@@ -792,33 +813,47 @@ function App() {
     }
   };
 
-  // Drain the queue on the streaming -> idle transition: the first queued
-  // message becomes a fresh prompt with its own messageId.
+  // Drain the queue on a streaming -> idle transition: the first queued
+  // message for the conversation that just went idle becomes a fresh prompt
+  // with its own messageId. Queued items carry the conversationId they were
+  // typed into, so a queue parked in a background conversation still drains
+  // when that conversation finishes, even if the user has switched away.
+  const prevStatusRef = {
+    current: {} as Record<string, "idle" | "streaming" | "waiting-permission">,
+  };
   createEffect(() => {
-    const streaming = isStreaming();
-    const previous = wasStreamingRef.current;
-    wasStreamingRef.current = streaming;
+    const map = statusByConversation();
+    const prev = prevStatusRef.current;
+    prevStatusRef.current = { ...map };
     // Read the queue so the effect re-runs when the transition happens while
     // the queue is still empty, and again when an item is added after it.
-    const list = queued();
-    // Only the idle transition of a running turn drains: streaming with no
-    // previous turn (a fresh submit) or still-streaming must not touch the
-    // queue, and an empty queue has nothing to drain.
-    if (streaming || !previous || list.length === 0) return;
-    const [next, ...rest] = list;
-    setQueued(rest);
-    const conversationId = currentConversationId() ?? "";
-    const messageId = nextId("msg");
-    send({
-      type: "sc-prompt",
-      conversationId,
-      messageId,
-      text: next.text,
-      images: next.images.length > 0 ? next.images : undefined,
-      verbosity: promptVerbosity() ?? undefined,
-      inputMode: inputMode() === "chat" ? undefined : inputMode(),
-    });
-    setStatus("streaming");
+    const list = [...queued()];
+    if (list.length === 0) return;
+    // Drain at most one item per conversation that just went idle (was
+    // streaming or waiting-permission, now idle).
+    const drained = new Set<string>();
+    for (const [convId, st] of Object.entries(map)) {
+      if (st !== "idle") continue;
+      const was = prev[convId];
+      if (was !== "streaming" && was !== "waiting-permission") continue;
+      if (drained.has(convId)) continue;
+      const idx = list.findIndex((q) => q.conversationId === convId);
+      if (idx === -1) continue;
+      drained.add(convId);
+      const [next] = list.splice(idx, 1);
+      setQueued([...list]);
+      const messageId = nextId("msg");
+      send({
+        type: "sc-prompt",
+        conversationId: convId,
+        messageId,
+        text: next.text,
+        images: next.images.length > 0 ? next.images : undefined,
+        verbosity: promptVerbosity() ?? undefined,
+        inputMode: inputMode() === "chat" ? undefined : inputMode(),
+      });
+      setStatus("streaming", convId);
+    }
   });
 
   const retry = (messageId: string) => {
@@ -953,7 +988,7 @@ function App() {
                 when={conversations().length > 0}
                 fallback={<div class="session-loading">No chats yet</div>}
               >
-                <For each={conversations()}>
+                <For each={conversations()} keyed={(c) => c.id}>
                   {(conversation) => (
                     <div
                       class={`session-item ${
