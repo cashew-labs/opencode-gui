@@ -743,14 +743,26 @@ function App() {
    * ⇧⌘⏎ in the editor, the Queue button, and the form's shift-modified
    * submit all land here.
    */
+  /** Slot remembered by editQueued so re-queuing the edited text restores
+   *  the message to its original position in the queue. */
+  let editedSlot: { index: number; text: string } | null = null;
   const queueMessage = () => {
     const text = input().trim();
     const attached = images();
     if (!text && attached.length === 0) return;
-    setQueued((prev) => [
-      ...prev,
-      { id: nextId("queued"), text, images: attached },
-    ]);
+    // A message edited out of the queue goes back to its original slot;
+    // anything new queues at the end.
+    const slot = editedSlot;
+    editedSlot = null;
+    setQueued((prev) => {
+      const item = { id: nextId("queued"), text, images: attached };
+      if (slot && slot.text === text && slot.index <= prev.length) {
+        const next = prev.slice();
+        next.splice(slot.index, 0, item);
+        return next;
+      }
+      return [...prev, item];
+    });
     setInput("");
     editorMethods?.clear();
     setImages([]);
@@ -762,15 +774,17 @@ function App() {
   };
 
   /**
-   * Clicking a queued message edits it: the message and everything after it
-   * return to the prompt box so the user can fix and re-submit (or re-queue).
+   * Clicking a queued message edits it back into the prompt box: only that
+   * message leaves the queue (the rest keep their place), and re-queuing the
+   * edited text restores it to its original slot.
    */
   const editQueued = (id: string) => {
     const list = queued();
     const index = list.findIndex((q) => q.id === id);
     if (index === -1) return;
     const message = list[index]!;
-    setQueued(list.slice(0, index));
+    editedSlot = { index, text: message.text };
+    setQueued(list.filter((q) => q.id !== id));
     setInput(message.text);
     editorMethods?.setContent(message.text);
     if (message.images.length > 0) {
@@ -787,15 +801,14 @@ function App() {
     // Read the queue so the effect re-runs when the transition happens while
     // the queue is still empty, and again when an item is added after it.
     const list = queued();
-    console.log("[queue-effect]", { streaming, previous, queued: list.length, cond: !streaming || previous || list.length === 0 });
-    if (!streaming || previous || list.length === 0) return;
+    // Only the idle transition of a running turn drains: streaming with no
+    // previous turn (a fresh submit) or still-streaming must not touch the
+    // queue, and an empty queue has nothing to drain.
+    if (streaming || !previous || list.length === 0) return;
     const [next, ...rest] = list;
-    console.log("[queue-pre-set]", { nextId: next.id, restLen: rest.length });
     setQueued(rest);
-    console.log("[queue-post-set]", { queuedNow: queued().map((q) => q.id) });
     const conversationId = currentConversationId() ?? "";
     const messageId = nextId("msg");
-    console.log("[queue-drain]", { conversationId, messageId, text: next.text });
     send({
       type: "sc-prompt",
       conversationId,

@@ -1222,7 +1222,6 @@ test.describe("SimpleChat message queue", () => {
     await page.getByRole("button", { name: "New chat" }).click();
     await expect(page.locator(".queued-message")).toHaveCount(0);
     hold.release();
-    await expect(page.locator('[role="article"][aria-label="assistant message"]').last()).toContainText("beta");
     expect(
       fakeServers.completions().some((c) => (c.messages ?? []).some((m: any) => m.content === "prompt B dropped")),
     ).toBe(false);

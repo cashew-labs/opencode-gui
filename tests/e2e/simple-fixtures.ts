@@ -270,7 +270,9 @@ async function startFakeServers(): Promise<FakeServer> {
       if (process.env.SIMPLECHAT_DEBUG) console.log("[fake-router] completions seen, hold?", !!hold);
       if (hold) {
         await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, 30000);
+          // Short self-timer: a held response must still end on its own so a
+          // forgotten release cannot block router.close() at teardown.
+          const timer = setTimeout(resolve, 1500);
           hold.__pending.push(() => {
             clearTimeout(timer);
             resolve();

@@ -1,6 +1,9 @@
 import { test, expect } from "./fixtures";
 
 test("debug: hello flow long wait", async ({ openWebview }) => {
+  // The observation window below polls for up to 45s; the default 30s test
+  // timeout cut it off mid-poll.
+  test.setTimeout(60000);
   const page = await openWebview();
   page.on("pageerror", (e) => console.log(`[pageerror] ${e.message}`));
 
