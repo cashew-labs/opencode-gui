@@ -9,8 +9,15 @@ import { type ParentProps, createSignal, createMemo } from "solid-js";
 import type { Message, MessagePart, Permission, Session, Agent, ContextInfo, FileChangesInfo } from "../types";
 import { SyncContext, type SyncContextValue } from "./sync";
 
+/**
+ * A Message that also carries its parts inline. The real sync store keeps
+ * parts separately (store.part[messageID]); the UIKit mock feeds them
+ * through props instead, so the mock accepts messages with parts attached.
+ */
+export type MockMessage = Message & { parts?: MessagePart[] };
+
 interface MockSyncProviderProps extends ParentProps {
-  messages?: Message[];
+  messages?: MockMessage[];
   sessions?: Session[];
   agents?: Agent[];
   isThinking?: boolean;

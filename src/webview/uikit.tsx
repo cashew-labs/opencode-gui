@@ -10,14 +10,13 @@ import { MessageList } from "./components/MessageList";
 import { TopBar } from "./components/TopBar";
 import type { SessionGroup } from "./components/SessionSwitcher";
 import { TiptapEditorTest } from "./components/TiptapEditorTest";
-import { FileMentionDropdown, type FileItem } from "./components/FileMentionDropdown";
-import { MockSyncProvider } from "./state/MockSyncProvider";
+import { FileMentionDropdown, type MentionItem } from "./components/FileMentionDropdown";
+import { MockSyncProvider, type MockMessage } from "./state/MockSyncProvider";
 import type { QueuedMessage } from "./App";
 import type {
   Agent,
   ContextInfo,
   FileChangesInfo,
-  Message,
   Permission,
   Session,
 } from "./types";
@@ -82,7 +81,7 @@ const fakeSessions: Session[] = [
   },
 ];
 
-const fakeMessages: Message[] = [
+const fakeMessages: MockMessage[] = [
   {
     id: "msg-1",
     type: "user",
@@ -368,7 +367,7 @@ validators.ts:12:  return password === user.hashedPassword;`,
 
 function UIKit() {
   const [input, setInput] = createSignal("");
-  const [messages, setMessages] = createSignal<Message[]>(fakeMessages);
+  const [messages, setMessages] = createSignal<MockMessage[]>(fakeMessages);
   const [isThinking, setIsThinking] = createSignal(false);
   const [agents] = createSignal<Agent[]>(fakeAgents);
   const [selectedAgent, setSelectedAgent] = createSignal<string | null>(
@@ -405,13 +404,10 @@ function UIKit() {
         "call-1",
         {
           id: "perm-1",
-          type: "bash",
+          permission: "bash",
           sessionID: "session-1",
-          messageID: "msg-2",
-          callID: "call-1",
-          title: "Run bash command: npm run test -- --grep auth",
-          metadata: {},
-          time: { created: Date.now() },
+          metadata: { command: "npm run test -- --grep auth" },
+          tool: { messageID: "msg-2", callID: "call-1" },
         },
       ],
     ])
@@ -548,12 +544,12 @@ function UIKit() {
   const [showDropdownTest, setShowDropdownTest] = createSignal(false);
   const [dropdownSelectedIndex, setDropdownSelectedIndex] = createSignal(0);
 
-  const fakeFiles: FileItem[] = [
-    { path: "src/index.ts", name: "index.ts" },
-    { path: "src/App.tsx", name: "App.tsx" },
-    { path: "package.json", name: "package.json" },
-    { path: "src/components/InputBar.tsx", name: "InputBar.tsx" },
-    { path: "README.md", name: "README.md" },
+  const fakeFiles: MentionItem[] = [
+    { value: "src/index.ts", name: "index.ts", detail: "src", kind: "file" },
+    { value: "src/App.tsx", name: "App.tsx", detail: "src", kind: "file" },
+    { value: "package.json", name: "package.json", kind: "file" },
+    { value: "src/components/InputBar.tsx", name: "InputBar.tsx", detail: "src/components", kind: "file" },
+    { value: "README.md", name: "README.md", kind: "file" },
   ];
 
   const controlButtons = [
@@ -640,7 +636,7 @@ function UIKit() {
             <FileMentionDropdown
               items={fakeFiles}
               selectedIndex={dropdownSelectedIndex()}
-              onSelect={(item) => alert(`Selected: ${item.path}`)}
+              onSelect={(item) => alert(`Selected: ${item.value}`)}
               position={{ top: 60, left: 20 }}
             />
           </div>
@@ -695,7 +691,7 @@ function UIKit() {
             messages={messages()}
             isThinking={isThinking()}
             workspaceRoot="/Users/developer/project"
-            pendingPermissions={pendingPermissions()}
+            pendingPermissions={pendingPermissions}
             onPermissionResponse={handlePermissionResponse}
           />
 

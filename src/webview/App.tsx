@@ -1115,7 +1115,7 @@ function App() {
         
         // Convert mention references to SelectionAttachment objects
         const mentionAttachments: SelectionAttachment[] = mentionedFiles
-          .map((mentionReference) => {
+          .map((mentionReference): SelectionAttachment | null => {
             const parsedMention = parseFileMentionReference(mentionReference);
             if (!parsedMention.filePath) return null;
             return {
@@ -1124,7 +1124,7 @@ function App() {
               fileUrl: buildWorkspaceFileUrl(workspaceRoot, parsedMention.filePath),
               startLine: parsedMention.startLine,
               endLine: parsedMention.endLine,
-            } satisfies SelectionAttachment;
+            };
           })
           .filter((attachment): attachment is SelectionAttachment => attachment !== null);
         

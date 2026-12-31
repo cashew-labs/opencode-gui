@@ -16,15 +16,16 @@ interface QuestionToolCallProps {
 export function QuestionToolCall(props: QuestionToolCallProps) {
   const question = useQuestion(props.part, () => props.pendingQuestions?.());
 
-  const Header = () => (
-    <span class="tool-header-text">
-      <span class="tool-text">
-        {question()
-          ? question().questions[0]?.question?.slice(0, 80) || "Agent question"
-          : "Asking a question"}
+  const Header = () => {
+    const q = question();
+    return (
+      <span class="tool-header-text">
+        <span class="tool-text">
+          {q ? q.questions[0]?.question?.slice(0, 80) || "Agent question" : "Asking a question"}
+        </span>
       </span>
-    </span>
-  );
+    );
+  };
 
   const QuestionBody = () => {
     const q = question();

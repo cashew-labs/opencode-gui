@@ -1,5 +1,5 @@
 import type { MessagePart } from "../types";
-import type { Event } from "../types";
+import type { Event } from "@opencode-ai/sdk/v2/client";
 
 /**
  * Normalize a raw v2-server SSE envelope ({ id, created, type, data }) into

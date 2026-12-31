@@ -78,6 +78,9 @@ importers:
       '@playwright/test':
         specifier: ^1.50.0
         version: 1.57.0
+      '@types/hast':
+        specifier: ^3.0.4
+        version: 3.0.4
       '@types/mocha':
         specifier: ^10.x
         version: 10.0.10

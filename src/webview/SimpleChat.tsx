@@ -988,7 +988,7 @@ function App() {
                 when={conversations().length > 0}
                 fallback={<div class="session-loading">No chats yet</div>}
               >
-                <For each={conversations()} keyed={(c) => c.id}>
+                <For each={conversations()}>
                   {(conversation) => (
                     <div
                       class={`session-item ${
