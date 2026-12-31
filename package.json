@@ -26,7 +26,7 @@
       }
     ],
     "configuration": {
-      "title": "OpenCode",
+      "title": "OpenCode Splash",
       "properties": {
         "opencode.serverUrl": {
           "type": [
@@ -76,7 +76,7 @@
       "activitybar": [
         {
           "id": "opencode",
-          "title": "OpenCode",
+          "title": "OpenCode Splash",
           "icon": "media/icon.png"
         },
         {
