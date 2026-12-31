@@ -22,6 +22,7 @@ import {
   linkTodoWorkItem,
   nextReadyTodo,
   openTodoerCommand,
+  openTodoerSession,
   prepareTodoer,
   readTodoLogTail,
   readTodoerReport,
@@ -247,7 +248,7 @@ export async function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(openCodeService);
 
   // --- Todoer system ---
-  const todoer = new TodoerManager(context, openCodeService);
+  const todoer = new TodoerManager(context, openCodeService, provider);
   context.subscriptions.push(todoer);
 
   logger.info("OpenCode webview provider registered");
@@ -275,6 +276,11 @@ class TodoerManager implements vscode.Disposable {
   constructor(
     private context: vscode.ExtensionContext,
     private openCodeService: OpenCodeService,
+    /**
+     * The chat view provider, used by the panel's "Open session" jump to
+     * push a select-session HostMessage once the view is focused.
+     */
+    private chatProvider: { sendHostMessage(message: HostMessage): void },
   ) {
     this.statusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, -99);
     this.statusItem.command = "opencode.openTodoerWindow";
@@ -481,9 +487,13 @@ class TodoerManager implements vscode.Disposable {
     });
     panel.webview.onDidReceiveMessage(async (message: { type?: string; sessionID?: string; itemId?: string }) => {
       if (message?.type === "open-session" && message.sessionID) {
-        // Jump-to-session: focus the chat view. The lean chat tab keeps its
-        // own conversations, so there is no session to select here.
-        await vscode.commands.executeCommand("workbench.view.extension.opencode");
+        // Jump-to-session: focus the chat view and push the selection to its
+        // webview so the conversation actually switches.
+        await openTodoerSession(message.sessionID, {
+          focusChatView: () => vscode.commands.executeCommand("opencode.chatView.focus"),
+          sendSelectSession: (sessionId) =>
+            this.chatProvider.sendHostMessage({ type: "select-session", sessionId }),
+        });
       } else if (message?.type === "open-log" && message.itemId) {
         const workspace = this.todoerWorkspaces.get(dir);
         if (!workspace) return;

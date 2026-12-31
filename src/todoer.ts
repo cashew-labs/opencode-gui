@@ -728,3 +728,20 @@ function validateTodoDependencies(items: GateTodoItem[]) {
   };
   for (const item of items) visit(item.id);
 }
+
+/**
+ * Host-side handling of a Todoer panel "Open session" click. Focuses the
+ * chat view first, then pushes the session selection to its webview via the
+ * select-session HostMessage — the message the chat webview listens for —
+ * so the conversation actually switches instead of only revealing the view.
+ */
+export async function openTodoerSession(
+  sessionID: string,
+  deps: {
+    focusChatView: () => Promise<unknown> | void;
+    sendSelectSession: (sessionId: string) => void;
+  },
+): Promise<void> {
+  await deps.focusChatView();
+  deps.sendSelectSession(sessionID);
+}
