@@ -78,7 +78,8 @@ type DeltaViewMessage =
   | { type: "set-mode"; mode: DeltaMode }
   | { type: "set-grouper"; enabled: boolean }
   | { type: "select-file"; folder: string; sha: string; path: string }
-  | { type: "open-todo"; todoId: string };
+  | { type: "open-todo"; todoId: string }
+  | { type: "open-file"; folder: string; path: string; line: number };
 
 /** How long a cached todo-ref index stays fresh (ms). */
 const TODO_REF_INDEX_MAX_AGE_MS = 15000;
@@ -469,6 +470,37 @@ export class DeltaViewProvider implements vscode.WebviewViewProvider, vscode.Dis
           await this._deps.openTodo?.(msg.todoId);
         }
         break;
+      case "open-file":
+        if (
+          typeof msg.folder === "string" &&
+          typeof msg.path === "string" &&
+          typeof msg.line === "number"
+        ) {
+          await this.handleOpenFile(msg.folder, msg.path, msg.line);
+        }
+        break;
+    }
+  }
+
+  /**
+   * Open the working-tree file behind a diff line (Ctrl/Cmd+click). The
+   * webview resolves the closest real line (new-side for added/context,
+   * old-side for removed, hunk start otherwise); here we clamp it to the
+   * current file length and reveal+select it. Missing/unreadable files
+   * degrade to a showErrorMessage, never a crash.
+   */
+  private async handleOpenFile(folder: string, filePath: string, line: number): Promise<void> {
+    const absolute = path.isAbsolute(filePath) ? filePath : path.join(folder, filePath);
+    try {
+      const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(absolute));
+      const lastIndex = Math.max(0, doc.lineCount - 1);
+      const lineIndex = Math.min(lastIndex, Math.max(0, Math.round(line) - 1));
+      const editor = await vscode.window.showTextDocument(doc);
+      const position = new vscode.Position(lineIndex, 0);
+      editor.revealRange(new vscode.Range(position, position), vscode.TextEditorRevealType.Default);
+      editor.selection = new vscode.Selection(position, position);
+    } catch (e: unknown) {
+      vscode.window.showErrorMessage(`Delta: cannot open ${absolute} — ${errorMessage(e)}`);
     }
   }
 
@@ -560,7 +592,10 @@ export class DeltaViewProvider implements vscode.WebviewViewProvider, vscode.Dis
   .dv-pane--hidden { display: none; }
   /* Master-detail body: commit + file list left, diff right, each scrolling
      independently. The diff column keeps a min-width so it stays readable at
-     panel widths; long diff lines scroll inside the diff block only. */
+     panel widths; long diff lines scroll inside the diff block only. The
+     layout switch flips the body between row (diff right) and column (diff
+     below); the splitter drag writes --dv-split (the fraction the left/top
+     section takes) and the CSS min-widths act as the minimums. */
   .dv-main { display: flex; flex: 1; min-height: 0; gap: 8px; }
   .dv-left {
     display: flex; flex-direction: column; gap: 8px;
@@ -570,14 +605,32 @@ export class DeltaViewProvider implements vscode.WebviewViewProvider, vscode.Dis
     display: flex; flex-direction: column;
     flex: 3 1 0; min-width: 330px; min-height: 0; overflow: hidden;
   }
+  .dv-main--right .dv-left { flex: 0 0 var(--dv-split, 40%); }
+  .dv-main--right .dv-right { flex: 1 1 0; }
+  .dv-main--below { flex-direction: column; }
+  .dv-main--below .dv-left { flex: 0 0 var(--dv-split, 50%); min-height: 120px; }
+  .dv-main--below .dv-right { flex: 1 1 0; min-height: 200px; }
+  .dv-splitter {
+    flex: 0 0 7px; width: 7px; align-self: stretch; flex-shrink: 0;
+    cursor: col-resize; border-radius: 3px;
+  }
+  .dv-splitter:hover, .dv-splitter--dragging { background: var(--vscode-panel-border); }
+  .dv-splitter:focus { outline: 1px solid var(--vscode-focusBorder, #3794ff); }
+  .dv-main--below .dv-splitter { width: auto; cursor: row-resize; }
   .dv-right .dv-pane { flex: 1; display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
   .dv-right .dv-pane-head { flex-shrink: 0; }
   #dv-delta { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; }
-  /* Narrow surfaces (the sidebar): stack the columns instead of squashing. */
+  /* Narrow surfaces (the sidebar): stack the columns instead of squashing,
+     whatever the layout switch says; the splitter is meaningless there. */
   @media (max-width: 700px) {
     .dv-main { flex-direction: column; overflow-y: auto; }
-    .dv-left { overflow-y: visible; min-width: 0; flex: 0 0 auto; }
-    .dv-right { min-width: 0; min-height: 320px; flex: 1 0 auto; }
+    .dv-main .dv-left, .dv-main--right .dv-left, .dv-main--below .dv-left {
+      overflow-y: visible; min-width: 0; min-height: 0; flex: 0 0 auto;
+    }
+    .dv-main .dv-right, .dv-main--right .dv-right, .dv-main--below .dv-right {
+      min-width: 0; min-height: 320px; flex: 1 0 auto;
+    }
+    .dv-splitter { display: none; }
   }
   .dv-pane-head {
     padding: 5px 8px; font-weight: 700; text-transform: uppercase; font-size: 11px;
@@ -594,9 +647,17 @@ export class DeltaViewProvider implements vscode.WebviewViewProvider, vscode.Dis
     display: flex; align-items: center; gap: 6px; padding: 4px 8px;
     background: var(--vscode-editorHoverWidget-background, rgba(128, 128, 128, 0.08));
     font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.4px;
-    border-top: 1px solid var(--vscode-panel-border);
+    border-top: 1px solid var(--vscode-panel-border); cursor: pointer;
   }
   .dv-group-count { color: var(--vscode-descriptionForeground); font-weight: 400; text-transform: none; }
+  .dv-twistie {
+    display: inline-block; flex-shrink: 0; width: 12px; text-align: center; font-size: 10px;
+    color: var(--vscode-descriptionForeground); cursor: pointer; user-select: none;
+  }
+  .dv-head-count {
+    flex-shrink: 0; font-size: 10px; font-weight: 400; text-transform: none;
+    letter-spacing: 0; color: var(--vscode-descriptionForeground); white-space: nowrap;
+  }
   .dv-commit { display: flex; align-items: center; gap: 6px; padding: 4px 8px 4px 14px; cursor: pointer; border-top: 1px solid var(--vscode-panel-border); }
   .dv-commit:hover { background: var(--vscode-list-hoverBackground); }
   .dv-commit--selected { background: var(--vscode-list-activeSelectionBackground); color: var(--vscode-list-activeSelectionForeground); }
@@ -627,6 +688,8 @@ export class DeltaViewProvider implements vscode.WebviewViewProvider, vscode.Dis
   .dv-diff-line--del { background: var(--vscode-diffEditorRemoveLineBackground, rgba(255, 80, 80, 0.15)); }
   .dv-diff-line--hunk { color: var(--vscode-terminal-ansiBlue, #3794ff); }
   .dv-diff-line--meta { color: var(--vscode-descriptionForeground); }
+  .dv-diff-line--clickable { cursor: pointer; }
+  .dv-diff-line--clickable:hover { background: var(--vscode-list-hoverBackground); }
 </style>
 </head>
 <body>
@@ -640,10 +703,14 @@ export class DeltaViewProvider implements vscode.WebviewViewProvider, vscode.Dis
     <label class="dv-check"><input type="checkbox" id="dv-multiroot" /> merged</label>
     <label class="dv-check"><input type="checkbox" id="dv-hide-commits" /> hide commits</label>
     <label class="dv-check"><input type="checkbox" id="dv-hide-files" /> hide files</label>
+    <div class="dv-seg" id="dv-layout" title="Diff pane position">
+      <button type="button" class="dv-seg__btn dv-seg__btn--active" data-layout="right">diff right</button>
+      <button type="button" class="dv-seg__btn" data-layout="below">diff below</button>
+    </div>
     <button class="dv-btn" id="dv-refresh" title="Re-run git">&#x21bb;</button>
   </div>
   <div class="dv-status" id="dv-status"></div>
-  <div class="dv-main">
+  <div class="dv-main" id="dv-main">
     <div class="dv-left">
       <section class="dv-pane" id="dv-commits-pane">
         <div class="dv-pane-head">Commits</div>
@@ -654,6 +721,7 @@ export class DeltaViewProvider implements vscode.WebviewViewProvider, vscode.Dis
         <div id="dv-files"></div>
       </section>
     </div>
+    <div class="dv-splitter" id="dv-splitter" role="separator" tabindex="0" aria-orientation="vertical" title="Drag to resize the diff pane (arrow keys resize too)"></div>
     <div class="dv-right">
       <section class="dv-pane" id="dv-delta-pane">
         <div class="dv-pane-head" id="dv-delta-head">Delta</div>
@@ -675,6 +743,9 @@ export class DeltaViewProvider implements vscode.WebviewViewProvider, vscode.Dis
   const multiRootEl = document.getElementById("dv-multiroot");
   const hideCommitsEl = document.getElementById("dv-hide-commits");
   const hideFilesEl = document.getElementById("dv-hide-files");
+  const mainEl = document.getElementById("dv-main");
+  const splitterEl = document.getElementById("dv-splitter");
+  const layoutEl = document.getElementById("dv-layout");
 
   // Latest host payload plus UI state. Toggles and selection survive data
   // refreshes: selection is keyed by folder+sha and re-validated per paint.
@@ -689,6 +760,36 @@ export class DeltaViewProvider implements vscode.WebviewViewProvider, vscode.Dis
   let diffMsg = null;
   let diffLoading = false;
 
+  // Collapse state per level (commit groups, individual commits, the files
+  // list, the diff block), keyed by folder+sha / folder+prefix / path so it
+  // survives data refreshes like the toggles above.
+  const collapsedGroups = new Set();
+  const collapsedCommits = new Set();
+  const collapsedFiles = new Set();
+  const collapsedDiffs = new Set();
+
+  // Diff-pane layout: "right" (master-detail) or "below" (stacked), plus the
+  // split fraction the left/top section takes. Webview-local; restored from
+  // the persisted webview state across refreshes and panel reopens.
+  let layout = "right";
+  let splitRatio = 0.4;
+  let dragging = false;
+  const modName =
+    typeof navigator !== "undefined" && /mac|iphone|ipad|ipod/i.test((navigator && navigator.platform) || "")
+      ? "Cmd"
+      : "Ctrl";
+
+  const savedView = (vscode.getState ? vscode.getState() : null) || null;
+  if (savedView) {
+    if (savedView.layout === "right" || savedView.layout === "below") layout = savedView.layout;
+    if (typeof savedView.splitRatio === "number" && isFinite(savedView.splitRatio)) {
+      splitRatio = Math.min(0.8, Math.max(0.2, savedView.splitRatio));
+    }
+  }
+  function saveViewState() {
+    if (vscode.setState) vscode.setState({ layout: layout, splitRatio: splitRatio });
+  }
+
   document.getElementById("dv-refresh").addEventListener("click", () => {
     vscode.postMessage({ type: "refresh" });
   });
@@ -701,6 +802,70 @@ export class DeltaViewProvider implements vscode.WebviewViewProvider, vscode.Dis
       vscode.postMessage({ type: "set-mode", mode: mode });
     });
   }
+  for (const btn of layoutEl.querySelectorAll("button")) {
+    btn.addEventListener("click", () => {
+      const next = btn.dataset.layout;
+      if (next !== "right" && next !== "below") return;
+      layout = next;
+      applyLayout();
+      saveViewState();
+    });
+  }
+
+  // Layout + splitter: the layout switch flips .dv-main between row and
+  // column; the splitter drag/keyboard writes --dv-split on .dv-main, which
+  // the CSS flex rules turn into section sizes (min-widths are the floors).
+  function applyLayout() {
+    mainEl.classList.toggle("dv-main--right", layout === "right");
+    mainEl.classList.toggle("dv-main--below", layout === "below");
+    for (const btn of layoutEl.querySelectorAll("button")) {
+      btn.classList.toggle("dv-seg__btn--active", btn.dataset.layout === layout);
+    }
+    splitterEl.setAttribute("aria-orientation", layout === "below" ? "horizontal" : "vertical");
+    applySplit();
+  }
+
+  function applySplit() {
+    mainEl.style.setProperty("--dv-split", Math.round(splitRatio * 100) + "%");
+  }
+
+  function setSplitRatio(ratio) {
+    splitRatio = Math.min(0.8, Math.max(0.2, ratio));
+    applySplit();
+  }
+
+  splitterEl.addEventListener("pointerdown", (event) => {
+    if (event.button !== undefined && event.button !== 0) return;
+    dragging = true;
+    splitterEl.classList.add("dv-splitter--dragging");
+    if (event.preventDefault) event.preventDefault();
+  });
+  window.addEventListener("pointermove", (event) => {
+    if (!dragging) return;
+    const rect = mainEl.getBoundingClientRect();
+    if (!rect || (!rect.width && !rect.height)) return;
+    const ratio =
+      layout === "below"
+        ? (event.clientY - rect.top) / rect.height
+        : (event.clientX - rect.left) / rect.width;
+    setSplitRatio(ratio);
+  });
+  window.addEventListener("pointerup", () => {
+    if (!dragging) return;
+    dragging = false;
+    splitterEl.classList.remove("dv-splitter--dragging");
+    saveViewState();
+  });
+  splitterEl.addEventListener("keydown", (event) => {
+    const step = event.shiftKey ? 0.1 : 0.02;
+    let delta = 0;
+    if (event.key === "ArrowLeft" || event.key === "ArrowUp") delta = -step;
+    else if (event.key === "ArrowRight" || event.key === "ArrowDown") delta = step;
+    else return;
+    if (event.preventDefault) event.preventDefault();
+    setSplitRatio(splitRatio + delta);
+    saveViewState();
+  });
   grouperEl.addEventListener("change", () => {
     grouperOn = grouperEl.checked;
     vscode.postMessage({ type: "set-grouper", enabled: grouperOn });
@@ -765,6 +930,19 @@ export class DeltaViewProvider implements vscode.WebviewViewProvider, vscode.Dis
     div.className = "dv-empty";
     div.textContent = text;
     return div;
+  }
+
+  function toggleSet(set, key) {
+    if (set.has(key)) set.delete(key);
+    else set.add(key);
+  }
+
+  function twistie(collapsed, title) {
+    const tw = document.createElement("span");
+    tw.className = "dv-twistie";
+    tw.textContent = collapsed ? "\\u25b8" : "\\u25be";
+    tw.title = title;
+    return tw;
   }
 
   function formatCommitDate(iso) {
@@ -850,7 +1028,9 @@ export class DeltaViewProvider implements vscode.WebviewViewProvider, vscode.Dis
     section.appendChild(head);
     if (grouperOn) {
       for (const group of ws.groups) {
-        section.appendChild(renderGroupHead(group.prefix, group.commits.length));
+        const key = "g|" + ws.folder + "|" + group.prefix;
+        section.appendChild(renderGroupHead(key, group.prefix, group.commits.length));
+        if (collapsedGroups.has(key)) continue;
         for (const commit of group.commits) section.appendChild(commitRow(ws, commit, false));
       }
     } else {
@@ -878,7 +1058,9 @@ export class DeltaViewProvider implements vscode.WebviewViewProvider, vscode.Dis
         }
       }
       for (const group of merged) {
-        container.appendChild(renderGroupHead(group.prefix, group.entries.length));
+        const key = "g|merged|" + group.prefix;
+        container.appendChild(renderGroupHead(key, group.prefix, group.entries.length));
+        if (collapsedGroups.has(key)) continue;
         for (const entry of group.entries) container.appendChild(commitRow(entry.ws, entry.commit, true));
       }
     } else {
@@ -889,9 +1071,11 @@ export class DeltaViewProvider implements vscode.WebviewViewProvider, vscode.Dis
     return container;
   }
 
-  function renderGroupHead(prefix, count) {
+  function renderGroupHead(key, prefix, count) {
     const head = document.createElement("div");
     head.className = "dv-group-head";
+    const collapsed = collapsedGroups.has(key);
+    head.appendChild(twistie(collapsed, collapsed ? "Show commits in this group" : "Hide commits in this group"));
     const label = document.createElement("span");
     label.textContent = prefix;
     const countEl = document.createElement("span");
@@ -899,7 +1083,25 @@ export class DeltaViewProvider implements vscode.WebviewViewProvider, vscode.Dis
     countEl.textContent = count + (count === 1 ? " commit" : " commits");
     head.appendChild(label);
     head.appendChild(countEl);
+    head.addEventListener("click", () => {
+      toggleSet(collapsedGroups, key);
+      renderCommits();
+    });
     return head;
+  }
+
+  function commitStats(commit) {
+    const stats = document.createElement("span");
+    const add = document.createElement("span");
+    add.className = "dv-add";
+    add.textContent = "+" + commit.additions;
+    const del = document.createElement("span");
+    del.className = "dv-del";
+    del.textContent = "\\u2212" + commit.deletions;
+    stats.appendChild(add);
+    stats.appendChild(document.createTextNode(" "));
+    stats.appendChild(del);
+    return stats;
   }
 
   function commitRow(ws, commit, showFolder) {
@@ -908,6 +1110,15 @@ export class DeltaViewProvider implements vscode.WebviewViewProvider, vscode.Dis
     if (selected && selected.folder === ws.folder && selected.sha === commit.sha) {
       row.classList.add("dv-commit--selected");
     }
+    const key = "c|" + ws.folder + "|" + commit.sha;
+    const collapsed = collapsedCommits.has(key);
+    const tw = twistie(collapsed, collapsed ? "Show commit details" : "Collapse commit to a single line");
+    tw.addEventListener("click", (event) => {
+      event.stopPropagation();
+      toggleSet(collapsedCommits, key);
+      renderCommits();
+    });
+    row.appendChild(tw);
     const sha = document.createElement("span");
     sha.className = "dv-sha";
     sha.textContent = commit.shortSha;
@@ -917,6 +1128,13 @@ export class DeltaViewProvider implements vscode.WebviewViewProvider, vscode.Dis
     subject.title = commit.subject;
     row.appendChild(sha);
     row.appendChild(subject);
+    if (collapsed) {
+      // Compact header: the stats stay visible so nothing hides silently;
+      // chips, folder badge, and author/date only ride along expanded.
+      row.appendChild(commitStats(commit));
+      row.addEventListener("click", () => selectCommitLocal(ws.folder, commit.sha));
+      return row;
+    }
     for (const ref of commit.todoRefs) {
       const chip = document.createElement("button");
       chip.type = "button";
@@ -939,17 +1157,7 @@ export class DeltaViewProvider implements vscode.WebviewViewProvider, vscode.Dis
     }
     const meta = document.createElement("span");
     meta.className = "dv-commit-meta";
-    const stats = document.createElement("span");
-    const add = document.createElement("span");
-    add.className = "dv-add";
-    add.textContent = "+" + commit.additions;
-    const del = document.createElement("span");
-    del.className = "dv-del";
-    del.textContent = "\\u2212" + commit.deletions;
-    stats.appendChild(add);
-    stats.appendChild(document.createTextNode(" "));
-    stats.appendChild(del);
-    meta.appendChild(stats);
+    meta.appendChild(commitStats(commit));
     const authorDate = document.createElement("span");
     authorDate.textContent = commit.author + " \\u2022 " + formatCommitDate(commit.date);
     meta.appendChild(authorDate);
@@ -992,14 +1200,32 @@ export class DeltaViewProvider implements vscode.WebviewViewProvider, vscode.Dis
   function renderFiles() {
     filesEl.innerHTML = "";
     document.getElementById("dv-files-pane").classList.toggle("dv-pane--hidden", hideFiles);
-    filesHeadEl.textContent = "Files";
+    filesHeadEl.innerHTML = "";
     if (hideFiles) return;
     const commit = selected && findCommit(selected.folder, selected.sha);
     if (!commit) {
+      filesHeadEl.textContent = "Files";
       filesEl.appendChild(emptyDiv("Select a commit to see its files."));
       return;
     }
-    filesHeadEl.textContent = "Files \\u2014 " + commit.shortSha + " " + commit.subject;
+    // The files list is collapsible per selected commit; the header keeps the
+    // file count so a collapsed list never hides silently.
+    const key = "f|" + selected.folder + "|" + selected.sha;
+    const collapsed = collapsedFiles.has(key);
+    const tw = twistie(collapsed, collapsed ? "Show files" : "Hide files");
+    tw.addEventListener("click", () => {
+      toggleSet(collapsedFiles, key);
+      renderFiles();
+    });
+    filesHeadEl.appendChild(tw);
+    const label = document.createElement("span");
+    label.textContent = "Files \\u2014 " + commit.shortSha + " " + commit.subject;
+    filesHeadEl.appendChild(label);
+    const count = document.createElement("span");
+    count.className = "dv-head-count";
+    count.textContent = commit.files.length + (commit.files.length === 1 ? " file" : " files");
+    filesHeadEl.appendChild(count);
+    if (collapsed) return;
     if (!commit.files.length) {
       filesEl.appendChild(emptyDiv("No file changes (merge or empty commit)."));
       return;
@@ -1042,12 +1268,22 @@ export class DeltaViewProvider implements vscode.WebviewViewProvider, vscode.Dis
 
   function renderDelta() {
     deltaEl.innerHTML = "";
-    deltaHeadEl.textContent = "Delta";
+    deltaHeadEl.innerHTML = "";
     if (!selected || !selectedFile) {
+      deltaHeadEl.textContent = "Delta";
       deltaEl.appendChild(emptyDiv("Select a file to see its delta."));
       return;
     }
-    deltaHeadEl.textContent = "";
+    // The diff block is collapsible per file; the header keeps the path plus
+    // the +/- counts so a collapsed block never hides silently.
+    const key = "d|" + selected.folder + "|" + selected.sha + "|" + selectedFile;
+    const collapsed = collapsedDiffs.has(key);
+    const tw = twistie(collapsed, collapsed ? "Show diff" : "Hide diff");
+    tw.addEventListener("click", () => {
+      toggleSet(collapsedDiffs, key);
+      renderDelta();
+    });
+    deltaHeadEl.appendChild(tw);
     const pathLabel = document.createElement("span");
     pathLabel.className = "dv-delta-head-path";
     pathLabel.textContent = selectedFile;
@@ -1070,20 +1306,73 @@ export class DeltaViewProvider implements vscode.WebviewViewProvider, vscode.Dis
       deltaEl.appendChild(emptyDiv("No textual delta for this file."));
       return;
     }
+    let adds = 0;
+    let dels = 0;
+    for (const line of diffMsg.diff.split("\\n")) {
+      if (line.charAt(0) === "+" && line.indexOf("+++") !== 0) adds++;
+      else if (line.charAt(0) === "-" && line.indexOf("---") !== 0) dels++;
+    }
+    const count = document.createElement("span");
+    count.className = "dv-head-count";
+    const cAdd = document.createElement("span");
+    cAdd.className = "dv-add";
+    cAdd.textContent = "+" + adds;
+    const cDel = document.createElement("span");
+    cDel.className = "dv-del";
+    cDel.textContent = "\\u2212" + dels;
+    count.appendChild(cAdd);
+    count.appendChild(document.createTextNode(" "));
+    count.appendChild(cDel);
+    deltaHeadEl.appendChild(count);
+    if (collapsed) return;
     const pre = document.createElement("pre");
     pre.className = "dv-diff";
+    // Line resolution for Ctrl/Cmd+click: added/context lines jump to the
+    // new-side number, removed lines to the old-side number (the host clamps
+    // it to the current file length), hunk headers to the hunk start.
+    const openFolder = selected.folder;
+    const openPath = diffMsg.path;
+    let oldLine = 0;
+    let newLine = 0;
     for (const line of diffMsg.diff.split("\\n")) {
       const div = document.createElement("div");
+      let jumpLine = null;
       if (line.indexOf("diff ") === 0 || line.indexOf("index ") === 0 || line.indexOf("--- ") === 0 ||
           line.indexOf("+++ ") === 0 || line.indexOf("new file") === 0 || line.indexOf("deleted file") === 0 ||
           line.indexOf("rename ") === 0 || line.indexOf("similarity ") === 0) {
         div.className = "dv-diff-line--meta";
-      } else if (line.charAt(0) === "+") {
-        div.className = "dv-diff-line--add";
-      } else if (line.charAt(0) === "-") {
-        div.className = "dv-diff-line--del";
       } else if (line.indexOf("@@") === 0) {
         div.className = "dv-diff-line--hunk";
+        const match = line.match(/^@@ -(\\d+)(?:,\\d+)? \\+(\\d+)(?:,\\d+)? @@/);
+        if (match) {
+          const oldStart = parseInt(match[1], 10);
+          const newStart = parseInt(match[2], 10);
+          oldLine = oldStart - 1;
+          newLine = newStart - 1;
+          jumpLine = newStart > 0 ? newStart : oldStart;
+        }
+      } else if (line.charAt(0) === "+") {
+        div.className = "dv-diff-line--add";
+        newLine++;
+        jumpLine = newLine;
+      } else if (line.charAt(0) === "-") {
+        div.className = "dv-diff-line--del";
+        oldLine++;
+        jumpLine = oldLine;
+      } else if (line.charAt(0) === " ") {
+        oldLine++;
+        newLine++;
+        jumpLine = newLine;
+      }
+      if (jumpLine !== null && jumpLine > 0) {
+        div.classList.add("dv-diff-line--clickable");
+        div.title = modName + "+click to open " + openPath + " at line " + jumpLine;
+        const lineAt = jumpLine;
+        div.addEventListener("click", (event) => {
+          if (!event.ctrlKey && !event.metaKey) return;
+          if (event.button !== undefined && event.button !== 0) return;
+          vscode.postMessage({ type: "open-file", folder: openFolder, path: openPath, line: lineAt });
+        });
       }
       div.textContent = line;
       pre.appendChild(div);
@@ -1092,6 +1381,7 @@ export class DeltaViewProvider implements vscode.WebviewViewProvider, vscode.Dis
   }
 
   renderToolbar();
+  applyLayout();
   renderAll();
   vscode.postMessage({ type: "ready" });
 </script>

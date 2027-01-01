@@ -82,15 +82,48 @@ function baseScenario(): GitScenario {
 
 function setup(options: { scenario?: GitScenario; workspaceFolders?: string[] } = {}) {
   const scenario = options.scenario ?? baseScenario();
+  const openTextDocument = vi.fn(async (uri: unknown): Promise<{ lineCount: number }> => ({ lineCount: 1 }));
+  const showTextDocument = vi.fn(
+    async (doc: unknown): Promise<{ revealRange: (...args: unknown[]) => void; selection: unknown }> => ({
+      revealRange: () => {},
+      selection: undefined,
+    }),
+  );
+  const showErrorMessage = vi.fn();
   const vscode = {
-    Uri: { joinPath: vi.fn(() => ({ fsPath: "/ext/out" })) },
+    Uri: {
+      joinPath: vi.fn(() => ({ fsPath: "/ext/out" })),
+      file: (p: string) => ({ fsPath: p, scheme: "file" }),
+    },
     workspace: {
       workspaceFolders: (options.workspaceFolders ?? [WS]).map((fsPath) => ({ uri: { fsPath } })),
       onDidChangeWorkspaceFolders: vi.fn(() => ({ dispose: vi.fn() })),
+      openTextDocument,
     },
     commands: { executeCommand: vi.fn().mockResolvedValue(undefined) },
-    window: { createWebviewPanel: vi.fn(), activeTextEditor: undefined },
+    window: {
+      createWebviewPanel: vi.fn(),
+      activeTextEditor: undefined,
+      showTextDocument,
+      showErrorMessage,
+    },
     ViewColumn: { Beside: 2 },
+    Position: class {
+      constructor(public line: number, public character: number) {}
+    },
+    Range: class {
+      constructor(
+        public start: { line: number; character: number },
+        public end: { line: number; character: number },
+      ) {}
+    },
+    Selection: class {
+      constructor(
+        public anchor: { line: number; character: number },
+        public active: { line: number; character: number },
+      ) {}
+    },
+    TextEditorRevealType: { Default: 0, InCenter: 1, InCenterIfOutsideViewport: 2, Top: 3 },
   };
   const nodeRequire = (id: string) => {
     if (id === "vscode") return vscode;
@@ -157,6 +190,9 @@ function setup(options: { scenario?: GitScenario; workspaceFolders?: string[] } 
     vscode,
     scenario,
     openTodo,
+    openTextDocument,
+    showTextDocument,
+    showErrorMessage,
     getMessage: () => onMessage,
     getPanelMessage: () => panelOnMessage,
   };
@@ -200,8 +236,52 @@ function lastData(view: ReturnType<typeof setup>["view"]): DataMessage {
 
 // ---------------------------------------------------------------------------
 // Minimal DOM stub so the webview script can run inside a VM: enough of
-// document/window/element behaviour for the render + selection logic.
+// document/window/element behaviour for the render + selection + collapse +
+// layout/splitter logic.
 // ---------------------------------------------------------------------------
+
+interface FakeEvent {
+  stopPropagation: () => void;
+  preventDefault: () => void;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  shiftKey?: boolean;
+  button?: number;
+  key?: string;
+  clientX?: number;
+  clientY?: number;
+  pointerId?: number;
+}
+
+type FakeListener = (event: FakeEvent) => void;
+
+function fakeEvent(overrides: Partial<FakeEvent> = {}): FakeEvent {
+  return {
+    stopPropagation: () => {},
+    preventDefault: () => {},
+    ctrlKey: false,
+    metaKey: false,
+    shiftKey: false,
+    button: 0,
+    ...overrides,
+  };
+}
+
+function makeFakeStyle(): Record<string, string> & {
+  setProperty: (name: string, value: string) => void;
+  getPropertyValue: (name: string) => string;
+} {
+  const store: Record<string, string> = {};
+  const style = store as Record<string, string> & {
+    setProperty: (name: string, value: string) => void;
+    getPropertyValue: (name: string) => string;
+  };
+  style.setProperty = (name, value) => {
+    store[name] = value;
+  };
+  style.getPropertyValue = (name) => store[name] ?? "";
+  return style;
+}
 
 class FakeEl {
   children: FakeEl[] = [];
@@ -212,11 +292,18 @@ class FakeEl {
   title = "";
   type = "";
   checked = false;
+  tabIndex = -1;
   dataset: Record<string, string> = {};
-  listeners = new Map<string, Array<(event: { stopPropagation(): void }) => void>>();
+  attrs: Record<string, string> = {};
+  rect = { left: 0, top: 0, width: 0, height: 0 };
+  style = makeFakeStyle();
+  listeners = new Map<string, FakeListener[]>();
   classList = {
     add: (c: string) => {
       if (!FakeEl.classes(this).includes(c)) this.className = [...FakeEl.classes(this), c].join(" ");
+    },
+    remove: (c: string) => {
+      this.className = FakeEl.classes(this).filter((x) => x !== c).join(" ");
     },
     toggle: (c: string, on: boolean) => {
       const set = new Set(FakeEl.classes(this));
@@ -252,10 +339,26 @@ class FakeEl {
     this.children.push(child);
     return child;
   }
-  addEventListener(type: string, fn: (event: { stopPropagation(): void }) => void) {
+  addEventListener(type: string, fn: FakeListener) {
     const list = this.listeners.get(type) ?? [];
     list.push(fn);
     this.listeners.set(type, list);
+  }
+  setAttribute(name: string, value: string) {
+    this.attrs[name] = value;
+  }
+  getAttribute(name: string): string | null {
+    return this.attrs[name] ?? null;
+  }
+  getBoundingClientRect() {
+    return {
+      left: this.rect.left,
+      top: this.rect.top,
+      width: this.rect.width,
+      height: this.rect.height,
+      right: this.rect.left + this.rect.width,
+      bottom: this.rect.top + this.rect.height,
+    };
   }
   querySelectorAll(selector: string): FakeEl[] {
     const out: FakeEl[] = [];
@@ -268,8 +371,8 @@ class FakeEl {
     walk(this);
     return out;
   }
-  click() {
-    for (const fn of this.listeners.get("click") ?? []) fn({ stopPropagation() {} });
+  click(overrides: Partial<FakeEvent> = {}) {
+    for (const fn of this.listeners.get("click") ?? []) fn(fakeEvent(overrides));
   }
 }
 
@@ -288,11 +391,17 @@ function findAll(root: FakeEl, predicate: (el: FakeEl) => boolean): FakeEl[] {
 interface WebviewDom {
   byId: Map<string, FakeEl>;
   posted: Array<Record<string, unknown>>;
+  /** Backing store for acquireVsCodeApi getState/setState; reuse it across runs to simulate a panel reopen. */
+  state: Record<string, unknown>;
   dispatch: (msg: Record<string, unknown>) => void;
+  fireWindow: (type: string, event: Partial<FakeEvent>) => void;
 }
 
 /** Extract the webview <script> from the provider HTML and run it on the stub DOM. */
-function runWebviewScript(html: string): WebviewDom {
+function runWebviewScript(
+  html: string,
+  options: { state?: Record<string, unknown>; navigatorPlatform?: string } = {},
+): WebviewDom {
   const match = html.match(/<script>([\s\S]*)<\/script>/);
   if (!match) throw new Error("no webview script found in HTML");
   const byId = new Map<string, FakeEl>();
@@ -317,6 +426,9 @@ function runWebviewScript(html: string): WebviewDom {
     "dv-commits-pane",
     "dv-files-pane",
     "dv-delta-pane",
+    "dv-main",
+    "dv-splitter",
+    "dv-layout",
   ]) {
     register(id);
   }
@@ -327,6 +439,13 @@ function runWebviewScript(html: string): WebviewDom {
   fetchBtn.dataset.mode = "afterFetch";
   modeEl.appendChild(localBtn);
   modeEl.appendChild(fetchBtn);
+  const layoutEl = byId.get("dv-layout")!;
+  const rightBtn = new FakeEl("button");
+  rightBtn.dataset.layout = "right";
+  const belowBtn = new FakeEl("button");
+  belowBtn.dataset.layout = "below";
+  layoutEl.appendChild(rightBtn);
+  layoutEl.appendChild(belowBtn);
   byId.get("dv-grouper")!.checked = true;
 
   const document = {
@@ -339,20 +458,44 @@ function runWebviewScript(html: string): WebviewDom {
     },
   };
   const posted: Array<Record<string, unknown>> = [];
+  const state = options.state ?? {};
   let messageHandler: ((event: { data: unknown }) => void) | undefined;
+  const windowListeners = new Map<string, FakeListener[]>();
   const window = {
-    addEventListener: (type: string, fn: (event: { data: unknown }) => void) => {
-      if (type === "message") messageHandler = fn;
+    addEventListener: (type: string, fn: FakeListener) => {
+      if (type === "message") {
+        messageHandler = fn as unknown as (event: { data: unknown }) => void;
+      }
+      const list = windowListeners.get(type) ?? [];
+      list.push(fn);
+      windowListeners.set(type, list);
     },
   };
   runInNewContext(match[1], {
     document,
     window,
-    acquireVsCodeApi: () => ({ postMessage: (msg: Record<string, unknown>) => posted.push(msg) }),
+    navigator: { platform: options.navigatorPlatform ?? "Linux x86_64" },
+    acquireVsCodeApi: () => ({
+      postMessage: (msg: Record<string, unknown>) => posted.push(msg),
+      getState: () => (Object.keys(state).length ? { ...state } : undefined),
+      setState: (next: Record<string, unknown>) => {
+        for (const key of Object.keys(state)) delete state[key];
+        Object.assign(state, next);
+      },
+    }),
     console,
   });
   if (!messageHandler) throw new Error("webview script never registered a message handler");
-  return { byId, posted, dispatch: (msg) => messageHandler!({ data: msg }) };
+  return {
+    byId,
+    posted,
+    state,
+    dispatch: (msg) => messageHandler!({ data: msg }),
+    fireWindow: (type, event) => {
+      const full = fakeEvent(event);
+      for (const fn of windowListeners.get(type) ?? []) fn(full);
+    },
+  };
 }
 
 describe("DeltaViewProvider", () => {
@@ -669,10 +812,10 @@ describe("DeltaViewProvider", () => {
     const deltaEl = dom.byId.get("dv-delta")!;
     const pre = findAll(deltaEl, (el) => FakeEl.classes(el).includes("dv-diff"));
     expect(pre).toHaveLength(1);
-    const lineClasses = pre[0].children.map((line) => line.className);
-    expect(lineClasses).toContain("dv-diff-line--add");
-    expect(lineClasses).toContain("dv-diff-line--del");
-    expect(lineClasses).toContain("dv-diff-line--hunk");
+    const diffLines = pre[0].children;
+    expect(diffLines.some((l) => FakeEl.classes(l).includes("dv-diff-line--add"))).toBe(true);
+    expect(diffLines.some((l) => FakeEl.classes(l).includes("dv-diff-line--del"))).toBe(true);
+    expect(diffLines.some((l) => FakeEl.classes(l).includes("dv-diff-line--hunk"))).toBe(true);
     expect(pre[0].textContent).toContain("line one");
     provider.dispose();
   });
@@ -690,14 +833,329 @@ describe("DeltaViewProvider", () => {
     });
     const hideCommits = dom.byId.get("dv-hide-commits")!;
     hideCommits.checked = true;
-    hideCommits.listeners.get("change")![0]({ stopPropagation() {} });
+    hideCommits.listeners.get("change")![0](fakeEvent());
     expect(dom.byId.get("dv-commits-pane")!.className).toContain("dv-pane--hidden");
     expect(dom.byId.get("dv-delta-pane")!.className).not.toContain("dv-pane--hidden");
     const hideFiles = dom.byId.get("dv-hide-files")!;
     hideFiles.checked = true;
-    hideFiles.listeners.get("change")![0]({ stopPropagation() {} });
+    hideFiles.listeners.get("change")![0](fakeEvent());
     expect(dom.byId.get("dv-files-pane")!.className).toContain("dv-pane--hidden");
     expect(dom.byId.get("dv-delta-pane")!.className).not.toContain("dv-pane--hidden");
+    provider.dispose();
+  });
+
+  it("collapses groups, commits, the files list, and diffs, with counts that survive refreshes", async () => {
+    const { provider, view, getMessage } = setup();
+    provider.resolveWebviewView(view as never, {} as never, {} as never);
+    await getMessage()!({ type: "ready" });
+    await flush();
+    const payload = lastData(view);
+
+    const dom = runWebviewScript(view.webview.html as string);
+    dom.dispatch(payload as unknown as Record<string, unknown>);
+    const commitsEl = dom.byId.get("dv-commits")!;
+    const countCommits = () =>
+      findAll(commitsEl, (el) => FakeEl.classes(el).includes("dv-commit")).length;
+    const groupHeads = () =>
+      findAll(commitsEl, (el) => FakeEl.classes(el).includes("dv-group-head"));
+    expect(countCommits()).toBe(2);
+    expect(groupHeads()).toHaveLength(2);
+
+    // Group level: collapsing hides the group's commits but keeps the count.
+    const featHead = groupHeads()[0];
+    expect(featHead.textContent).toContain("feat");
+    expect(featHead.textContent).toContain("1 commit");
+    featHead.click();
+    expect(countCommits()).toBe(1);
+    expect(featHead.textContent).toContain("1 commit");
+    // Collapse state survives a data refresh.
+    dom.dispatch(payload as unknown as Record<string, unknown>);
+    expect(countCommits()).toBe(1);
+    expect(groupHeads()[0].textContent).toContain("1 commit");
+    // Expanding again restores the commits.
+    groupHeads()[0].click();
+    expect(countCommits()).toBe(2);
+
+    // Commit level: the twistie collapses the row to a compact header that
+    // keeps the stats; author/date and todo chips hide.
+    const rows = () =>
+      findAll(commitsEl, (el) => FakeEl.classes(el).includes("dv-commit"));
+    const featRow = rows()[0];
+    expect(featRow.textContent).toContain("Ada");
+    findAll(featRow, (el) => FakeEl.classes(el).includes("dv-twistie"))[0].click();
+    const compact = rows()[0];
+    expect(compact.textContent).toContain("add thing");
+    expect(compact.textContent).toContain("+5");
+    expect(compact.textContent).toContain("\u22122");
+    expect(compact.textContent).not.toContain("Ada");
+    expect(findAll(compact, (el) => FakeEl.classes(el).includes("dv-chip"))).toHaveLength(0);
+    dom.dispatch(payload as unknown as Record<string, unknown>);
+    expect(rows()[0].textContent).not.toContain("Ada");
+    // Expand again.
+    findAll(rows()[0], (el) => FakeEl.classes(el).includes("dv-twistie"))[0].click();
+    expect(rows()[0].textContent).toContain("Ada");
+
+    // Files level: the selected commit's file list collapses behind a count.
+    rows()[0].click(); // select the feat commit -> files pane renders
+    const filesEl = dom.byId.get("dv-files")!;
+    const countFiles = () =>
+      findAll(filesEl, (el) => FakeEl.classes(el).includes("dv-file")).length;
+    expect(countFiles()).toBe(2);
+    const filesHead = dom.byId.get("dv-files-head")!;
+    expect(filesHead.textContent).toContain("2 files");
+    findAll(filesHead, (el) => FakeEl.classes(el).includes("dv-twistie"))[0].click();
+    expect(countFiles()).toBe(0);
+    expect(filesHead.textContent).toContain("2 files");
+    dom.dispatch(payload as unknown as Record<string, unknown>);
+    expect(countFiles()).toBe(0);
+    findAll(dom.byId.get("dv-files-head")!, (el) =>
+      FakeEl.classes(el).includes("dv-twistie"),
+    )[0].click();
+    expect(countFiles()).toBe(2);
+
+    // Diff level: the diff block collapses behind the path + counts.
+    const newFileDiff =
+      "diff --git a/src/new.ts b/src/new.ts\n--- /dev/null\n+++ b/src/new.ts\n@@ -0,0 +1,2 @@\n+line one\n+line two\n";
+    dom.dispatch({
+      type: "delta-file",
+      folder: WS,
+      sha: "aaaaaaa1",
+      path: "src/new.ts",
+      diff: newFileDiff,
+    });
+    const deltaEl = dom.byId.get("dv-delta")!;
+    const countPres = () =>
+      findAll(deltaEl, (el) => FakeEl.classes(el).includes("dv-diff")).length;
+    expect(countPres()).toBe(1);
+    const deltaHead = dom.byId.get("dv-delta-head")!;
+    expect(deltaHead.textContent).toContain("src/new.ts");
+    expect(deltaHead.textContent).toContain("+2");
+    expect(deltaHead.textContent).toContain("\u22120");
+    findAll(deltaHead, (el) => FakeEl.classes(el).includes("dv-twistie"))[0].click();
+    expect(countPres()).toBe(0);
+    expect(deltaHead.textContent).toContain("+2");
+    // Persistence across another diff delivery.
+    dom.dispatch({
+      type: "delta-file",
+      folder: WS,
+      sha: "aaaaaaa1",
+      path: "src/new.ts",
+      diff: newFileDiff,
+    });
+    expect(countPres()).toBe(0);
+    expect(deltaHead.textContent).toContain("+2");
+    provider.dispose();
+  });
+
+  it("ctrl+click on diff lines posts open-file with the resolved line", async () => {
+    const { provider, view, getMessage } = setup();
+    provider.resolveWebviewView(view as never, {} as never, {} as never);
+    await getMessage()!({ type: "ready" });
+    await flush();
+    const payload = lastData(view);
+
+    const dom = runWebviewScript(view.webview.html as string);
+    dom.dispatch(payload as unknown as Record<string, unknown>);
+    const commitsEl = dom.byId.get("dv-commits")!;
+    findAll(commitsEl, (el) => FakeEl.classes(el).includes("dv-commit"))[0].click();
+
+    // Hunk at old 10 / new 12: context -> new side, removed -> old side,
+    // added -> new side, hunk header -> hunk start.
+    const diff = [
+      "diff --git a/src/mod.ts b/src/mod.ts",
+      "--- a/src/mod.ts",
+      "+++ b/src/mod.ts",
+      "@@ -10,4 +12,4 @@",
+      " context ten",
+      "-old eleven",
+      "+new eleven",
+      " context twelve",
+    ].join("\n");
+    dom.dispatch({ type: "delta-file", folder: WS, sha: "aaaaaaa1", path: "src/new.ts", diff });
+
+    const deltaEl = dom.byId.get("dv-delta")!;
+    const pre = findAll(deltaEl, (el) => FakeEl.classes(el).includes("dv-diff"))[0];
+    const lines = pre.children;
+    expect(lines).toHaveLength(8);
+    const openFiles = () => dom.posted.filter((msg) => msg.type === "open-file");
+
+    // Meta lines are not clickable.
+    expect(lines[0].className).not.toContain("dv-diff-line--clickable");
+    lines[0].click({ ctrlKey: true });
+    expect(openFiles()).toHaveLength(0);
+
+    lines[3].click({ ctrlKey: true }); // hunk header -> 12
+    lines[4].click({ ctrlKey: true }); // context -> new side 12
+    lines[5].click({ ctrlKey: true }); // removed -> old side 11
+    lines[6].click({ ctrlKey: true }); // added -> new side 13
+    lines[7].click({ ctrlKey: true }); // context -> new side 14
+    expect(openFiles()).toEqual([
+      { type: "open-file", folder: WS, path: "src/new.ts", line: 12 },
+      { type: "open-file", folder: WS, path: "src/new.ts", line: 12 },
+      { type: "open-file", folder: WS, path: "src/new.ts", line: 11 },
+      { type: "open-file", folder: WS, path: "src/new.ts", line: 13 },
+      { type: "open-file", folder: WS, path: "src/new.ts", line: 14 },
+    ]);
+
+    // Plain clicks and non-primary buttons do nothing.
+    const before = openFiles().length;
+    lines[4].click();
+    lines[4].click({ ctrlKey: true, button: 2 });
+    expect(openFiles()).toHaveLength(before);
+
+    // Cmd+click (metaKey) works too; lines are visibly clickable.
+    lines[6].click({ metaKey: true });
+    expect(openFiles()).toHaveLength(before + 1);
+    expect(openFiles()[before].line).toBe(13);
+    expect(lines[3].className).toContain("dv-diff-line--clickable");
+    expect(lines[3].title).toContain("click to open");
+    expect(lines[3].title).toContain("line 12");
+    expect(lines[6].title).toContain("line 13");
+    provider.dispose();
+  });
+
+  it("open-file opens the working-tree file at the resolved line, clamped", async () => {
+    const { provider, view, vscode, openTextDocument, showTextDocument, getMessage } = setup();
+    const doc = { lineCount: 30 };
+    openTextDocument.mockImplementation(async () => doc);
+    const revealRange = vi.fn();
+    const editor = { revealRange, selection: undefined as unknown };
+    showTextDocument.mockImplementation(async () => editor);
+    provider.resolveWebviewView(view as never, {} as never, {} as never);
+    await getMessage()!({ type: "ready" });
+    await flush();
+
+    await getMessage()!({ type: "open-file", folder: WS, path: "src/new.ts", line: 12 });
+    expect(vscode.workspace.openTextDocument).toHaveBeenCalledWith({
+      fsPath: "/ws/src/new.ts",
+      scheme: "file",
+    });
+    expect(showTextDocument).toHaveBeenCalledWith(doc);
+    const range = revealRange.mock.calls[0][0] as { start: { line: number; character: number } };
+    expect(range.start.line).toBe(11);
+    expect(range.start.character).toBe(0);
+    expect((editor.selection as { anchor: { line: number } }).anchor.line).toBe(11);
+
+    // Removed-side lines and everything else clamp to the current file length.
+    await getMessage()!({ type: "open-file", folder: WS, path: "src/new.ts", line: 999 });
+    expect((revealRange.mock.calls[1][0] as { start: { line: number } }).start.line).toBe(29);
+    await getMessage()!({ type: "open-file", folder: WS, path: "src/new.ts", line: 0 });
+    expect((revealRange.mock.calls[2][0] as { start: { line: number } }).start.line).toBe(0);
+    provider.dispose();
+  });
+
+  it("open-file degrades to an error message when the file cannot be opened", async () => {
+    const { provider, view, vscode, openTextDocument, showTextDocument, getMessage } = setup();
+    openTextDocument.mockImplementation(async () => {
+      throw new Error("ENOENT: no such file or directory");
+    });
+    provider.resolveWebviewView(view as never, {} as never, {} as never);
+    await getMessage()!({ type: "ready" });
+    await flush();
+
+    await getMessage()!({ type: "open-file", folder: WS, path: "src/gone.ts", line: 3 });
+    expect(vscode.window.showErrorMessage).toHaveBeenCalledWith(
+      expect.stringContaining("src/gone.ts"),
+    );
+    expect(showTextDocument).not.toHaveBeenCalled();
+    provider.dispose();
+  });
+
+  it("layout control moves the diff pane below and persists across reopens", () => {
+    const { provider, view } = setup();
+    provider.resolveWebviewView(view as never, {} as never, {} as never);
+    const html = view.webview.html as string;
+    const state: Record<string, unknown> = {};
+    const dom = runWebviewScript(html, { state });
+    const mainEl = dom.byId.get("dv-main")!;
+    const layoutEl = dom.byId.get("dv-layout")!;
+    const rightBtn = layoutEl.querySelectorAll("button").find((b) => b.dataset.layout === "right")!;
+    const belowBtn = layoutEl.querySelectorAll("button").find((b) => b.dataset.layout === "below")!;
+
+    // Default: master-detail, diff pinned right.
+    expect(mainEl.className).toContain("dv-main--right");
+    expect(mainEl.className).not.toContain("dv-main--below");
+    expect(rightBtn.className).toContain("dv-seg__btn--active");
+    expect(dom.byId.get("dv-splitter")!.getAttribute("aria-orientation")).toBe("vertical");
+
+    belowBtn.click();
+    expect(mainEl.className).toContain("dv-main--below");
+    expect(mainEl.className).not.toContain("dv-main--right");
+    expect(belowBtn.className).toContain("dv-seg__btn--active");
+    expect(rightBtn.className).not.toContain("dv-seg__btn--active");
+    expect(dom.byId.get("dv-splitter")!.getAttribute("aria-orientation")).toBe("horizontal");
+    expect(state.layout).toBe("below");
+
+    // Panel reopen: a fresh webview run restores the saved layout.
+    const reopened = runWebviewScript(html, { state });
+    const main2 = reopened.byId.get("dv-main")!;
+    expect(main2.className).toContain("dv-main--below");
+    expect(main2.className).not.toContain("dv-main--right");
+    const reopenedBelow = reopened.byId
+      .get("dv-layout")!
+      .querySelectorAll("button")
+      .find((b) => b.dataset.layout === "below")!;
+    expect(reopenedBelow.className).toContain("dv-seg__btn--active");
+    provider.dispose();
+  });
+
+  it("splitter drags, keyboard-resizes, clamps, and persists the split", () => {
+    const { provider, view } = setup();
+    provider.resolveWebviewView(view as never, {} as never, {} as never);
+    const html = view.webview.html as string;
+    const state: Record<string, unknown> = {};
+    const dom = runWebviewScript(html, { state });
+    const mainEl = dom.byId.get("dv-main")!;
+    mainEl.rect = { left: 0, top: 0, width: 1000, height: 600 };
+    const splitter = dom.byId.get("dv-splitter")!;
+    const split = () => mainEl.style.getPropertyValue("--dv-split");
+
+    // The initial split is applied as a CSS custom property on the body.
+    expect(split()).toBe("40%");
+
+    // Pointer drag: 70% of the width goes to the left section.
+    splitter.listeners.get("pointerdown")![0](fakeEvent({ button: 0 }));
+    dom.fireWindow("pointermove", { clientX: 700, clientY: 0 });
+    expect(split()).toBe("70%");
+    expect(splitter.className).toContain("dv-splitter--dragging");
+    dom.fireWindow("pointerup", {});
+    expect(state.splitRatio).toBeCloseTo(0.7);
+    expect(splitter.className).not.toContain("dv-splitter--dragging");
+
+    // Keyboard resize: arrows step by 2%, shift by 10%.
+    splitter.listeners.get("keydown")![0](fakeEvent({ key: "ArrowLeft" }));
+    expect(split()).toBe("68%");
+    expect(state.splitRatio).toBeCloseTo(0.68);
+    splitter.listeners.get("keydown")![0](fakeEvent({ key: "ArrowRight", shiftKey: true }));
+    expect(split()).toBe("78%");
+
+    // Clamped minimum/maximum.
+    splitter.listeners.get("pointerdown")![0](fakeEvent({}));
+    dom.fireWindow("pointermove", { clientX: 10, clientY: 0 });
+    dom.fireWindow("pointerup", {});
+    expect(split()).toBe("20%");
+    expect(state.splitRatio).toBeCloseTo(0.2);
+    splitter.listeners.get("pointerdown")![0](fakeEvent({}));
+    dom.fireWindow("pointermove", { clientX: 990, clientY: 0 });
+    dom.fireWindow("pointerup", {});
+    expect(split()).toBe("80%");
+
+    // Below layout resizes along the vertical axis.
+    dom.byId
+      .get("dv-layout")!
+      .querySelectorAll("button")
+      .find((b) => b.dataset.layout === "below")!
+      .click();
+    splitter.listeners.get("pointerdown")![0](fakeEvent({}));
+    dom.fireWindow("pointermove", { clientX: 0, clientY: 450 });
+    dom.fireWindow("pointerup", {});
+    expect(split()).toBe("75%");
+
+    // Panel reopen restores the saved layout + size.
+    const reopened = runWebviewScript(html, { state });
+    const main2 = reopened.byId.get("dv-main")!;
+    expect(main2.className).toContain("dv-main--below");
+    expect(main2.style.getPropertyValue("--dv-split")).toBe("75%");
     provider.dispose();
   });
 });
