@@ -1,8 +1,8 @@
 {
-  "name": "opencode-vscode",
-  "displayName": "OpenCode GUI",
+  "name": "opencode-splash",
+  "displayName": "OpenCode Splash",
   "description": "OpenCode AI coding agent for VSCode GUI extension",
-  "version": "0.4.3",
+  "version": "0.4.5",
   "publisher": "TanishqKancharla",
   "icon": "media/logo.png",
   "repository": {
@@ -19,12 +19,91 @@
   "activationEvents": [],
   "main": "./dist/extension.js",
   "contributes": {
+    "mcpServerDefinitionProviders": [
+      {
+        "id": "opencode.mcp",
+        "label": "OpenCode MCP"
+      }
+    ],
+    "configuration": {
+      "title": "OpenCode Splash",
+      "properties": {
+        "opencode.serverUrl": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null,
+          "description": "Override the OpenCode server URL (e.g. http://127.0.0.1:4196). Leave null to use the built-in server on port 4196. When set, the extension connects to this server instead of spawning one."
+        },
+        "opencode.pollIntervalMs": {
+          "type": "number",
+          "default": 1500,
+          "description": "Polling interval for OpenCode server events (milliseconds)."
+        },
+        "opencode.staleAfterMs": {
+          "type": "number",
+          "default": 600000,
+          "description": "Mark questions as stale after this many milliseconds."
+        },
+        "opencode.autoOpen": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically open the Todoer panel when new work is ready."
+        },
+        "opencode.notify": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show notifications for questions and permission requests."
+        },
+        "opencode.metroGro": {
+          "type": "boolean",
+          "default": false,
+          "description": "Require Azure DevOps work items for Todoer tasks (Metrogro workspace)."
+        },
+        "opencode.questionsSection": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show the QuestionGate Questions section/view (sidebar and panel). When disabled (default), questions are asked inline in the OpenCode conversation with the copilot-style question card.",
+          "tags": [
+            "questions",
+            "questiongate"
+          ]
+        },
+        "opencode.todoerColumns": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "worker",
+              "retries",
+              "diffStats",
+              "timing",
+              "design",
+              "source"
+            ]
+          },
+          "default": [
+            "worker",
+            "retries",
+            "diffStats",
+            "timing",
+            "design",
+            "source"
+          ],
+          "description": "Detail columns shown in the Todoer sidebar dashboard. Seeded values: worker (worker state), retries (retry count + check-in staleness), diffStats (summed +/- of commits referencing the item), timing (created/updated + queue-to-completion delta), design (initial design snapshot vs live details), source (parent todo reference or linked work item). The view also lets you toggle these columns at runtime.",
+          "tags": [
+            "todoer"
+          ]
+        }
+      }
+    },
     "viewsContainers": {
       "activitybar": [
         {
           "id": "opencode",
-          "title": "OpenCode",
-          "icon": "media/icon.svg"
+          "title": "OpenCode Splash",
+          "icon": "media/icon.png"
         }
       ]
     },
@@ -33,7 +112,23 @@
         {
           "type": "webview",
           "id": "opencode.chatView",
-          "name": ""
+          "name": "OpenCode"
+        },
+        {
+          "type": "webview",
+          "id": "opencode.questionView",
+          "name": "Questions",
+          "when": "config.opencode.questionsSection"
+        },
+        {
+          "type": "webview",
+          "id": "opencode.todoerView",
+          "name": "Todoer"
+        },
+        {
+          "type": "webview",
+          "id": "opencode.deltaView",
+          "name": "OpenCode Delta"
         }
       ]
     },
@@ -41,7 +136,53 @@
       {
         "command": "opencode.addSelectionToPrompt",
         "title": "Add Selection to Prompt",
-        "category": "OpenCode"
+        "category": "OpenCode Splash"
+      },
+      {
+        "command": "opencode.openDeltaWindow",
+        "title": "OpenCode Delta: Open viewer window",
+        "category": "OpenCode Splash"
+      },
+      {
+        "command": "opencode.splitDeltaWithConversation",
+        "title": "OpenCode Splash: Split Delta beside Conversation",
+        "category": "OpenCode Splash"
+      },
+      {
+        "command": "opencode.openTodoerWindow",
+        "title": "Open Todoer Window",
+        "category": "OpenCode Splash"
+      },
+      {
+        "command": "opencode.openTodoerChat",
+        "title": "Open Todoer Chat",
+        "category": "OpenCode Splash"
+      },
+      {
+        "command": "opencode.addTodo",
+        "title": "Add Todo Item",
+        "category": "OpenCode Splash"
+      },
+      {
+        "command": "opencode.searchWorkItems",
+        "title": "Search Work Items",
+        "category": "OpenCode Splash"
+      },
+      {
+        "command": "opencode.registerPlugin",
+        "title": "Register OpenCode Plugin",
+        "category": "OpenCode Splash"
+      },
+      {
+        "command": "opencode.deregisterPlugin",
+        "title": "Remove OpenCode Plugin Registration",
+        "category": "OpenCode Splash"
+      },
+      {
+        "command": "opencode.newConversation",
+        "title": "New Conversation",
+        "category": "OpenCode Splash",
+        "icon": "$(add)"
       }
     ],
     "menus": {
@@ -51,13 +192,20 @@
           "when": "editorTextFocus",
           "group": "navigation@9"
         }
+      ],
+      "commandPalette": [
+        {
+          "command": "opencode.newConversation",
+          "group": "navigation@1"
+        }
       ]
     }
   },
   "scripts": {
     "vscode:prepublish": "npm run build",
-    "build": "npm run build:extension && npm run build:webview",
+    "build": "npm run build:extension && npm run build:mcp && npm run build:webview",
     "build:extension": "vite build --config vite.config.extension.ts",
+    "build:mcp": "vite build --config vite.config.mcp.ts",
     "build:webview": "vite build --config vite.config.ts",
     "watch": "concurrently \"npm run watch:extension\" \"npm run watch:webview\"",
     "watch:extension": "vite build --config vite.config.extension.ts --watch --mode development",
@@ -81,6 +229,7 @@
   },
   "devDependencies": {
     "@playwright/test": "^1.50.0",
+    "@types/hast": "^3.0.4",
     "@types/mocha": "^10.x",
     "@types/node": "^20.x",
     "@types/vscode": "^1.74.0",
@@ -97,9 +246,11 @@
   },
   "dependencies": {
     "@floating-ui/dom": "^1.7.5",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "@opencode-ai/sdk": "^1.2.14",
     "@tiptap/core": "^2.27.2",
     "@tiptap/extension-document": "^2.27.2",
+    "@tiptap/extension-hard-break": "^3.35.3",
     "@tiptap/extension-mention": "^2.27.2",
     "@tiptap/extension-paragraph": "^2.27.2",
     "@tiptap/extension-text": "^2.27.2",

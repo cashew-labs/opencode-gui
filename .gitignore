@@ -14,3 +14,12 @@ OpenCode.log
 # Playwright test artifacts
 test-results/
 playwright-report/
+
+# Build artifacts
+.tsbuildinfo
+*.tsbuildinfo
+
+# Runtime logs (conversation JSONL + telemetry) written by the chat views
+.opencode-lite/
+
+.DS_Store

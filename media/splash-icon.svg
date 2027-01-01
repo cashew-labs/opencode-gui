@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#03182b"/>
+      <stop offset="0.5" stop-color="#073453"/>
+      <stop offset="1" stop-color="#0a5878"/>
+    </linearGradient>
+    <linearGradient id="water" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#aef3ff"/>
+      <stop offset="0.45" stop-color="#3fd0f5"/>
+      <stop offset="1" stop-color="#0873a0"/>
+    </linearGradient>
+    <linearGradient id="pool" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2fb9e4"/>
+      <stop offset="1" stop-color="#065a80"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.45" r="0.6">
+      <stop offset="0" stop-color="#8ceeff" stop-opacity="0.5"/>
+      <stop offset="1" stop-color="#8ceeff" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="soft" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="1.6" result="b"/>
+      <feMerge>
+        <feMergeNode in="b"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <rect x="0" y="0" width="256" height="256" rx="52" fill="url(#bg)"/>
+  <rect x="0" y="0" width="256" height="256" rx="52" fill="url(#glow)"/>
+
+  <!-- impact pool with ripple rings -->
+  <g>
+    <ellipse cx="128" cy="196" rx="74" ry="16" fill="url(#pool)" opacity="0.9"/>
+    <ellipse cx="128" cy="196" rx="52" ry="10" fill="none" stroke="#7fe7ff" stroke-width="2.5" opacity="0.55"/>
+    <ellipse cx="128" cy="196" rx="30" ry="6" fill="none" stroke="#bff4ff" stroke-width="2" opacity="0.7"/>
+  </g>
+
+  <!-- splash crown: irregular water fingers bursting up from the pool -->
+  <g filter="url(#soft)">
+    <path fill="url(#water)" d="M128 194
+      c-22 0-40-12-46-28
+      c-4-11-3-22 1-31
+      c4 9 10 16 18 20
+      c-6-14-6-29 1-42
+      c5 10 13 18 22 22
+      c-4-13-2-27 5-38
+      c6 10 9 22 8 34
+      c7-7 12-16 13-26
+      c8 11 11 25 8 38
+      c7-6 12-14 14-23
+      c7 13 7 29 0 42
+      c-8 15-24 32-44 32 z"/>
+    <!-- teardrop droplets flung along the spray arcs -->
+    <path fill="url(#water)" d="M74 118 c-7-9-7-21 0-28 c7 7 8 19 2 28 c-1 2-1 2-2 0 z" transform="rotate(-24 74 118)"/>
+    <path fill="url(#water)" d="M184 112 c-7-9-7-21 0-28 c7 7 8 19 2 28 c-1 2-1 2-2 0 z" transform="rotate(22 184 112)"/>
+    <path fill="url(#water)" d="M96 84 c-5-7-5-16 0-21 c5 5 6 14 1 21 c-1 1-1 1-1 0 z" transform="rotate(-34 96 84)"/>
+    <path fill="url(#water)" d="M164 78 c-5-7-5-16 0-21 c5 5 6 14 1 21 c-1 1-1 1-1 0 z" transform="rotate(30 164 78)"/>
+    <circle cx="56" cy="146" r="5.5" fill="#7fe7ff"/>
+    <circle cx="202" cy="150" r="5" fill="#7fe7ff"/>
+    <circle cx="128" cy="96" r="4" fill="#e8fbff" opacity="0.9"/>
+  </g>
+
+  <!-- binary spray: dense arcs of 1s and 0s flying out of the splash -->
+  <g font-family="Menlo, DejaVu Sans Mono, monospace" font-weight="700" fill="#c9f6ff" filter="url(#soft)">
+    <text x="128" y="44" font-size="24" text-anchor="middle">1</text>
+    <text x="98" y="34" font-size="17" text-anchor="middle" transform="rotate(-16 98 34)" opacity="0.95">0</text>
+    <text x="158" y="32" font-size="18" text-anchor="middle" transform="rotate(15 158 32)">1</text>
+    <text x="72" y="52" font-size="15" text-anchor="middle" transform="rotate(-30 72 52)" opacity="0.85">1</text>
+    <text x="186" y="50" font-size="15" text-anchor="middle" transform="rotate(28 186 50)" opacity="0.85">0</text>
+    <text x="116" y="20" font-size="13" text-anchor="middle" transform="rotate(-8 116 20)" opacity="0.75">0</text>
+    <text x="146" y="18" font-size="12" text-anchor="middle" transform="rotate(10 146 18)" opacity="0.7">1</text>
+    <text x="50" y="76" font-size="13" text-anchor="middle" transform="rotate(-42 50 76)" opacity="0.7">0</text>
+    <text x="206" y="74" font-size="13" text-anchor="middle" transform="rotate(40 206 74)" opacity="0.7">1</text>
+    <text x="34" y="104" font-size="11" text-anchor="middle" transform="rotate(-56 34 104)" opacity="0.55">1</text>
+    <text x="222" y="102" font-size="11" text-anchor="middle" transform="rotate(54 222 102)" opacity="0.55">0</text>
+    <text x="88" y="64" font-size="11" text-anchor="middle" transform="rotate(-22 88 64)" opacity="0.6">1</text>
+    <text x="170" y="62" font-size="11" text-anchor="middle" transform="rotate(20 170 62)" opacity="0.6">0</text>
+    <text x="60" y="94" font-size="10" text-anchor="middle" transform="rotate(-48 60 94)" opacity="0.5">0</text>
+    <text x="196" y="92" font-size="10" text-anchor="middle" transform="rotate(46 196 92)" opacity="0.5">1</text>
+  </g>
+
+  <!-- sheen highlight on the water body -->
+  <path fill="#e8fbff" opacity="0.8" d="M112 168 c-9-9-12-24-7-36 c7 8 12 18 13 28 c1 7-3 11-6 8 z"/>
+</svg>

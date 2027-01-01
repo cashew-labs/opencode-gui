@@ -25,6 +25,10 @@ export default defineConfig({
       },
       output: {
         entryFileNames: '[name].js',
+        // Merge all chunks into the entry file so the webview gets a single
+        // script with no relative ESM imports (which don't resolve under
+        // vscode-resource:// URIs).
+        manualChunks: () => 'app',
         assetFileNames: (assetInfo) => {
           if (assetInfo.name === 'style.css') return 'main.css';
           return assetInfo.name || 'asset';

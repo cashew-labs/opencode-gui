@@ -1,6 +1,6 @@
 
 import { For, Show, createSignal, onMount, onCleanup, createEffect, createMemo, on, type Accessor } from "solid-js";
-import type { Message, Permission } from "../types";
+import type { Message, Permission, Question } from "../types";
 import { MessageItem } from "./MessageItem";
 import { EditableUserMessage } from "./EditableUserMessage";
 import { ThinkingIndicator } from "./ThinkingIndicator";
@@ -12,6 +12,10 @@ interface MessageListProps {
   workspaceRoot?: string;
   pendingPermissions?: Accessor<Map<string, Permission>>;
   onPermissionResponse?: (permissionId: string, response: "once" | "always" | "reject") => void;
+  pendingQuestions?: Accessor<Map<string, Question>>;
+  onQuestionRespond?: (requestId: string, answers: string[][]) => void;
+  onQuestionCancel?: (requestId: string) => void;
+  onQuestionQuit?: (requestId: string) => void;
   editingMessageId?: string | null;
   editingText?: string;
   onStartEdit?: (messageId: string, text: string) => void;
@@ -19,6 +23,23 @@ interface MessageListProps {
   onSubmitEdit?: (newText: string) => void;
   onEditTextChange?: (text: string) => void;
   sessionError?: string | null;
+  // MessageId retry protocol: when set, the thinking indicator shows a retry
+  // button and the auto-retry countdown.
+  retryState?: { messageID: string; sessionId: string; autoRetryAt: number; attempts: number; lastActivityAt: number } | null;
+  onRetryMessage?: () => void;
+  // Incoming image parts keyed by messageId (host-resolved webview URIs).
+  incomingImages?: Accessor<Map<string, ImageAttachmentLike[]>>;
+  onOpenImage?: (image: ImageAttachmentLike) => void;
+}
+
+export interface ImageAttachmentLike {
+  id: string;
+  name: string;
+  mime: string;
+  url: string;
+  size?: number;
+  origin: "outgoing" | "incoming";
+  messageID?: string;
 }
 
 export function MessageList(props: MessageListProps) {
@@ -252,7 +273,13 @@ export function MessageList(props: MessageListProps) {
               workspaceRoot={props.workspaceRoot} 
               pendingPermissions={props.pendingPermissions} 
               onPermissionResponse={props.onPermissionResponse} 
-              isStreaming={isStreaming()} 
+              pendingQuestions={props.pendingQuestions}
+              onQuestionRespond={props.onQuestionRespond}
+              onQuestionCancel={props.onQuestionCancel}
+              onQuestionQuit={props.onQuestionQuit}
+              isStreaming={isStreaming()}
+              images={props.incomingImages?.().get(message.id) ?? []}
+              onOpenImage={props.onOpenImage}
             />
           </div>
         }
@@ -274,7 +301,7 @@ export function MessageList(props: MessageListProps) {
           {(message) => renderMessage(message)}
         </For>
 
-        <ThinkingIndicator when={props.isThinking} />
+        <ThinkingIndicator when={props.isThinking} retryState={props.retryState ?? null} onRetry={props.onRetryMessage} />
 
         <For each={separatedMessages().queued}>
           {(message) => renderMessage(message)}

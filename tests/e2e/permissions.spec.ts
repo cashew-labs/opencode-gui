@@ -11,9 +11,11 @@ const restrictiveConfig = {
   }
 };
 
-// Permission tests are skipped by default because they depend on 
+// Permission tests are skipped by default because they depend on
 // AI behavior (whether the model decides to use a tool that needs permission).
-// Enable these tests manually when testing permission flows.
+// Enable these tests manually when testing permission flows. The same UX is
+// covered deterministically (scripted router completions) in
+// permissions-flow.spec.ts, which runs by default.
 test.describe.skip("Permissions", () => {
   test.beforeEach(async () => {
     // Clean up any test files from previous runs

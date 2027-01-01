@@ -1,14 +1,21 @@
 import * as vscode from "vscode";
+import * as path from "path";
 import { execFile } from "child_process";
 import { OpenCodeService } from "./OpenCodeService";
 import { getLogger } from "./extension";
+import { QuestionGateClient } from "./QuestionGateClient";
+import { ImageStore, toWebviewImageUri, type StoredImage } from "./ImageStore";
+import type { QuestionViewProvider } from "./QuestionViewProvider";
 import type {
   HostMessage,
   WebviewMessage,
   IncomingMessage,
 } from "./shared/messages";
 import { parseWebviewMessage } from "./shared/messages";
+import { respondToCopilotRequest } from "./copilot-bridge";
 import { parseFileReferenceTarget } from "./shared/fileReferences";
+import { getOpenCodeServerPassword, opencodeAuthHeader } from "./shared/opencodeServer";
+import { extractMessageIdFromBody } from "./shared/messageId";
 import {
   SseClient,
   SseConnectionState,
@@ -17,6 +24,13 @@ import {
 } from "./transport/SseClient";
 
 const LAST_AGENT_KEY = "opencode.lastUsedAgent";
+const SESSION_AGENTS_KEY = "opencode.sessionAgents";
+const DRAFTS_KEY = "opencode.chatDrafts";
+const LAST_SESSION_KEY_PREFIX = "opencode.lastSessionId.";
+
+function sessionKey(workspaceRoot: string | undefined): string {
+  return workspaceRoot ? `${LAST_SESSION_KEY_PREFIX}${workspaceRoot}` : LAST_SESSION_KEY_PREFIX + "_global";
+}
 
 interface DevServerConfig {
   origin: string;
@@ -26,27 +40,134 @@ interface DevServerConfig {
   wsOrigin: string;
 }
 
+/**
+ * One live chat webview surface: the sidebar view and the editor panel each
+ * contribute one. Both share the same HTML, message handling, and host-message
+ * broadcast; `ready` flips on the webview's ready handshake and `pending`
+ * buffers messages sent while the surface was not ready yet.
+ */
+interface ChatSurface {
+  webview: vscode.Webview;
+  ready: boolean;
+  pending: HostMessage[];
+}
+
+/** Shape of a stored image record as handed back to the webview. */
+type StoredImageRecord = StoredImage;
+
 export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
   public static readonly viewType = "opencode.chatView";
-  private _view?: vscode.WebviewView;
+  /** Live chat webview surfaces (sidebar view and/or editor panel). */
+  private _surfaces = new Set<ChatSurface>();
   private _sseClients = new Map<string, SseClient>();
   private _proxyFetchControllers = new Map<string, AbortController>();
-  private _webviewReady = false;
+  /** Reusable editor panel (openPanel), lite-panel style: re-open reveals. */
+  private _panel?: vscode.WebviewPanel;
+  private _panelGone = false;
+  /** Messages sent before any surface existed; flushed on the first ready. */
   private _pendingMessages: HostMessage[] = [];
+  private _questionGate = new QuestionGateClient();
+  private _imageStore: ImageStore;
 
   constructor(
     private readonly _extensionUri: vscode.Uri,
     private readonly _openCodeService: OpenCodeService,
     private readonly _globalState: vscode.Memento,
-  ) {}
+    storageRoot?: string
+  ) {
+    this._imageStore = new ImageStore(path.join(storageRoot ?? _globalStateUriRoot(_globalState), "images"));
+  }
+
+  /** Optional sink for forwarding chat questions to the Questions sidebar. */
+  private _questionSink?: QuestionViewProvider;
+  private _configListener?: vscode.Disposable;
+
+  /** Tell the webview whether the QuestionGate Questions section is enabled. */
+  private _pushQuestionsSectionConfig() {
+    const enabled = vscode.workspace
+      .getConfiguration("opencode")
+      .get<boolean>("questionsSection", false);
+    this.sendHostMessage({ type: "opencode-config", questionsSection: enabled });
+  }
+
+  /** Same config push targeted at one surface (its ready handshake). */
+  private _pushQuestionsSectionConfigTo(surface: ChatSurface) {
+    const enabled = vscode.workspace
+      .getConfiguration("opencode")
+      .get<boolean>("questionsSection", false);
+    this._sendMessageTo(surface, { type: "opencode-config", questionsSection: enabled });
+  }
+
+  public setQuestionSink(sink: QuestionViewProvider) {
+    this._questionSink = sink;
+  }
 
   public resolveWebviewView(
     webviewView: vscode.WebviewView,
-    context: vscode.WebviewViewResolveContext,
+    _context: vscode.WebviewViewResolveContext,
     _token: vscode.CancellationToken,
   ) {
     const logger = getLogger();
     logger.info("resolveWebviewView called");
+
+    const surface = this._wireSurface(webviewView.webview);
+
+    // Push the QuestionGate-section config on changes so the webview knows
+    // whether to render questions inline (section disabled) or defer to the
+    // pane. Every surface also gets the config during its ready handshake.
+    if (!this._configListener) {
+      this._configListener = vscode.workspace.onDidChangeConfiguration((e) => {
+        if (e.affectsConfiguration("opencode.questionsSection")) {
+          this._pushQuestionsSectionConfig();
+        }
+      });
+    }
+
+    webviewView.onDidDispose(() => {
+      this._surfaces.delete(surface);
+    });
+  }
+
+  /**
+   * Open (or reveal) the conversation panel beside the editor. The panel runs
+   * the same webview HTML and message plumbing as the sidebar view through the
+   * shared wiring controller, so both surfaces show the same live conversation.
+   * Re-opening reveals the existing panel instead of stacking tabs (the old
+   * lite-panel behavior). Returns the panel for callers that want to position
+   * it (e.g. opencode.splitDeltaWithConversation).
+   */
+  public openPanel(reveal = true, viewColumn?: vscode.ViewColumn): vscode.WebviewPanel | undefined {
+    if (this._panel && !this._panelGone) {
+      if (reveal) this._panel.reveal(undefined, true);
+      return this._panel;
+    }
+    this._panelGone = false;
+    const panel = vscode.window.createWebviewPanel(
+      "opencode.chatPanel",
+      "OpenCode",
+      viewColumn ?? vscode.window.activeTextEditor?.viewColumn ?? vscode.ViewColumn.Active,
+      { enableScripts: true, retainContextWhenHidden: true },
+    );
+    const surface = this._wireSurface(panel.webview);
+    panel.onDidDispose(() => {
+      this._surfaces.delete(surface);
+      if (this._panel === panel) {
+        this._panel = undefined;
+        this._panelGone = true;
+      }
+    });
+    this._panel = panel;
+    if (reveal) panel.reveal(undefined, true);
+    return panel;
+  }
+
+  /**
+   * Apply webview options, HTML, and message wiring to one surface (sidebar
+   * view or editor panel) and register it for host-message broadcast. Both
+   * surfaces share this controller, so neither duplicates the plumbing.
+   */
+  private _wireSurface(webview: vscode.Webview): ChatSurface {
+    const logger = getLogger();
     const devServerConfig = this._getDevServerConfig();
     if (devServerConfig) {
       logger.info("[ViewProvider] Using dev server for webview", {
@@ -57,10 +178,7 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
       });
     }
 
-    this._view = webviewView;
-    this._webviewReady = false;
-
-    webviewView.webview.options = {
+    webview.options = {
       enableScripts: true,
       localResourceRoots: [vscode.Uri.joinPath(this._extensionUri, "out")],
       portMapping: devServerConfig
@@ -68,78 +186,94 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
         : [],
     };
 
-    const html = this._getHtmlForWebview(webviewView.webview, devServerConfig);
+    const html = this._getHtmlForWebview(webview, devServerConfig);
     logger.info("Generated webview HTML length:", html.length);
-    webviewView.webview.html = html;
+    webview.html = html;
 
-    webviewView.webview.onDidReceiveMessage(async (data: unknown) => {
-      // Handle proxy messages directly (they don't go through parseWebviewMessage)
-      if (typeof data === "object" && data !== null) {
-        const msg = data as Record<string, unknown>;
+    const surface: ChatSurface = { webview, ready: false, pending: [] };
+    this._surfaces.add(surface);
 
-        // Handle log messages from webview
-        if (msg.type === "log") {
-          const logger = getLogger();
-          const level = msg.level as "debug" | "info" | "error";
-          const message = msg.message as string;
-          const logData = msg.data;
-          if (level === "error") {
-            logger.error(`[Webview] ${message}`, logData);
-          } else if (level === "info") {
-            logger.info(`[Webview] ${message}`, logData);
-          } else {
-            logger.debug(`[Webview] ${message}`, logData);
-          }
-          return;
-        }
+    webview.onDidReceiveMessage(async (data: unknown) => {
+      await this._handleRawMessage(data, surface);
+    });
 
-        if (msg.type === "proxyFetch") {
-          await this._handleProxyFetch(
-            msg as {
-              id: string;
-              url: string;
-              init?: {
-                method?: string;
-                headers?: Record<string, string>;
-                body?: string;
-              };
-            },
-          );
-          return;
+    return surface;
+  }
+
+  /** Shared inbound-message pipeline for every surface. */
+  private async _handleRawMessage(data: unknown, surface: ChatSurface) {
+    const logger = getLogger();
+    // Handle proxy messages directly (they don't go through parseWebviewMessage)
+    if (typeof data === "object" && data !== null) {
+      const msg = data as Record<string, unknown>;
+      logger.info("[ViewProvider] received message from webview", { type: msg.type });
+
+      // Handle log messages from webview
+      if (msg.type === "log") {
+        const level = msg.level as "debug" | "info" | "warn" | "error";
+        const message = msg.message as string;
+        const logData = msg.data;
+        if (level === "error") {
+          logger.error(`[Webview] ${message}`, logData);
+        } else if (level === "warn") {
+          logger.warn(`[Webview] ${message}`, logData);
+        } else if (level === "info") {
+          logger.info(`[Webview] ${message}`, logData);
+        } else {
+          logger.debug(`[Webview] ${message}`, logData);
         }
-        if (msg.type === "proxyFetchAbort") {
-          this._handleProxyFetchAbort(msg.id as string);
-          return;
-        }
-        if (msg.type === "sseSubscribe") {
-          this._handleSSESubscribe(msg as { id: string; url: string });
-          return;
-        }
-        if (msg.type === "sseClose") {
-          this._handleSSEClose(msg.id as string);
-          return;
-        }
+        return;
       }
 
-      const message = parseWebviewMessage(data);
-      if (!message) {
-        console.warn(
-          "[ViewProvider] Received invalid message from webview:",
-          data,
+      if (msg.type === "proxyFetch") {
+        await this._handleProxyFetch(
+          msg as {
+            id: string;
+            url: string;
+            init?: {
+              method?: string;
+              headers?: Record<string, string>;
+              body?: string;
+            };
+          },
         );
         return;
       }
-      await this._handleWebviewMessage(message);
-    });
+      if (msg.type === "proxyFetchAbort") {
+        this._handleProxyFetchAbort(msg.id as string);
+        return;
+      }
+      if (msg.type === "sseSubscribe") {
+        this._handleSSESubscribe(msg as { id: string; url: string });
+        return;
+      }
+      if (msg.type === "sseClose") {
+        this._handleSSEClose(msg.id as string);
+        return;
+      }
+    }
+
+    const message = parseWebviewMessage(data);
+    if (!message) {
+      console.warn(
+        "[ViewProvider] Received invalid message from webview:",
+        data,
+      );
+      return;
+    }
+    await this._handleWebviewMessage(message, surface);
   }
 
-  private async _handleWebviewMessage(message: WebviewMessage) {
+  private async _handleWebviewMessage(message: WebviewMessage, surface: ChatSurface) {
     switch (message.type) {
       case "ready":
-        await this._handleReady();
+        await this._handleReady(surface);
         break;
       case "agent-changed":
-        await this._handleAgentChanged(message.agent);
+        await this._handleAgentChanged(message.agent, message.sessionId);
+        break;
+      case "session-changed":
+        await this._handleSessionChanged(message.sessionId ?? null);
         break;
       case "open-file":
         await this._handleOpenFile(
@@ -151,7 +285,219 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
       case "search-files":
         await this._handleSearchFiles(message.query);
         break;
+      case "questions-state":
+        this._handleQuestionsState(message);
+        break;
+      case "mcp-question-resolve": {
+        const dir = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+        if (dir) {
+          try {
+            respondToCopilotRequest(dir, message.requestId, message.decision, message.answers);
+          } catch (e) {
+            getLogger().warn(
+              `[ViewProvider] mcp-question-resolve failed: ${e instanceof Error ? e.message : String(e)}`,
+            );
+          }
+        }
+        break;
+      }
+      case "draft-request": {
+        const record =
+          this._globalState.get<Record<string, { text: string; content?: unknown }>>(DRAFTS_KEY) ?? {};
+        const entry = record[message.key];
+        this.sendHostMessage({
+          type: "draft",
+          key: message.key,
+          text: entry?.text ?? "",
+          content: entry?.content,
+        });
+        break;
+      }
+      case "draft-save": {
+        const record =
+          this._globalState.get<Record<string, { text: string; content?: unknown }>>(DRAFTS_KEY) ?? {};
+        record[message.key] = { text: message.text, content: message.content };
+        await this._globalState.update(DRAFTS_KEY, record);
+        break;
+      }
+      case "draft-clear": {
+        const record =
+          this._globalState.get<Record<string, { text: string; content?: unknown }>>(DRAFTS_KEY) ?? {};
+        delete record[message.key];
+        await this._globalState.update(DRAFTS_KEY, record);
+        break;
+      }
+      case "message-track":
+        await this._handleMessageTrack(message);
+        break;
+      case "message-complete":
+        await this._handleMessageComplete(message);
+        break;
+      case "message-retry":
+        await this._handleMessageRetry(message);
+        break;
+      case "image-store":
+        await this._handleImageStore(message);
+        break;
+      case "image-resolve":
+        await this._handleImageResolve(message);
+        break;
+      case "image-open":
+        await this._handleImageOpen(message);
+        break;
     }
+  }
+
+  /**
+   * Mirror an outgoing image into the QuestionGate image store and, when it
+   * belongs to a messageId, keep it attached to that message so a retry can
+   * resolve the same bytes.
+   */
+  private async _handleImageStore(message: WebviewMessage) {
+    if (message.type !== "image-store") return;
+    const logger = getLogger();
+    try {
+      const stored = await this._imageStore.put({
+        ...message.image,
+        messageId: message.messageId ?? message.image.messageID
+      });
+      logger.info("[ViewProvider] image stored", {
+        id: stored.id,
+        name: stored.name,
+        mime: stored.mime,
+        size: stored.size,
+        messageId: stored.messageId
+      });
+      // Push the stored record back so the webview can render it from the
+      // store rather than holding the data URL in memory.
+      this._postImageResolved(message.messageId ?? message.image.messageID ?? "", [stored]);
+    } catch (error) {
+      logger.error("[ViewProvider] image store failed", {
+        error: error instanceof Error ? error.message : String(error)
+      });
+    }
+  }
+
+  /** Resolve stored images for a message into webview-loadable URIs. */
+  private async _handleImageResolve(message: WebviewMessage) {
+    if (message.type !== "image-resolve") return;
+    const images = this._imageStore
+      .list(message.messageID)
+      .filter((image) => message.imageIds.length === 0 || message.imageIds.includes(image.id));
+    this._postImageResolved(message.messageID, images);
+  }
+
+  /**
+   * Post an image-resolved message to every surface, computing the
+   * webview-loadable URI per surface (asWebviewUri is per-webview).
+   */
+  private _postImageResolved(messageID: string, stored: StoredImageRecord[]) {
+    for (const surface of this._surfaces) {
+      this._sendMessageTo(surface, {
+        type: "image-resolved",
+        messageID,
+        images: stored.map((image) => this._toWebviewImage(image, surface.webview))
+      });
+    }
+  }
+
+  /** Show a stored image at full size in the default viewer. */
+  private async _handleImageOpen(message: WebviewMessage) {
+    if (message.type !== "image-open") return;
+    const file =
+      message.image.messageID && this._imageStore.pathOf(message.image.messageID, message.image.id);
+    if (file) {
+      await vscode.commands.executeCommand("vscode.open", vscode.Uri.file(file));
+      return;
+    }
+    if (message.image.url.startsWith("data:")) {
+      // Not stored yet: write it through the store, then open.
+      const stored = await this._imageStore.put({ ...message.image });
+      await vscode.commands.executeCommand("vscode.open", vscode.Uri.file(stored.file));
+      return;
+    }
+    await vscode.env.openExternal(vscode.Uri.parse(message.image.url));
+  }
+
+  private _toWebviewImage(stored: StoredImageRecord, webview: vscode.Webview) {
+    const url = toWebviewImageUri(webview, stored.file, stored.mime);
+    return {
+      id: stored.id,
+      name: stored.name,
+      mime: stored.mime,
+      url,
+      size: stored.size,
+      origin: stored.origin,
+      messageID: stored.messageId
+    };
+  }
+
+  /**
+   * MessageId retry protocol: register the messageId with QuestionGate before
+   * the prompt is sent. The daemon dedups by messageId, so a retry after a
+   * timeout returns cached partial events instead of duplicating work. When
+   * the daemon is unavailable this fails soft and the extension runs in
+   * direct mode (router-level dedup only).
+   */
+  private async _handleMessageTrack(message: WebviewMessage) {
+    if (message.type !== "message-track") return;
+    const logger = getLogger();
+    const workspaceRoot = this._openCodeService.getWorkspaceRoot();
+    const tracked = await this._questionGate.track(message.messageId, {
+      workspace: workspaceRoot,
+      sessionID: message.sessionId ?? undefined
+    });
+    logger.info("[ViewProvider] messageId tracked with QuestionGate", {
+      messageId: message.messageId,
+      tracked,
+      daemonAvailable: this._questionGate.isAvailable()
+    });
+  }
+
+  private async _handleMessageComplete(message: WebviewMessage) {
+    if (message.type !== "message-complete") return;
+    await this._questionGate.complete(message.messageId, message.status, message.detail);
+  }
+
+  /**
+   * Manual retry: fetch the cached partial events for a messageId and push
+   * them to the webview so the user sees the activity that already happened.
+   */
+  private async _handleMessageRetry(message: WebviewMessage) {
+    if (message.type !== "message-retry") return;
+    const logger = getLogger();
+    const cached = await this._questionGate.cachedEvents(message.messageId);
+    if (!cached) {
+      this._sendMessage({
+        type: "splash-cache",
+        messageId: message.messageId,
+        ok: false,
+        error: this._questionGate.isAvailable()
+          ? "QuestionGate has no cached events for that messageId."
+          : "QuestionGate daemon is unavailable; retrying directly against Splash."
+      } as HostMessage);
+      return;
+    }
+    logger.info("[ViewProvider] retry cache hit", {
+      messageId: message.messageId,
+      status: cached.status,
+      events: cached.events.length
+    });
+    this._sendMessage({
+      type: "splash-cache",
+      messageId: message.messageId,
+      ok: true,
+      status: cached.status,
+      events: cached.events
+    } as HostMessage);
+  }
+
+  private _handleQuestionsState(message: WebviewMessage) {
+    if (message.type !== "questions-state") return;
+    if (!this._questionSink) return;
+    const map = new Map(message.questions.map((q) => [q.id, q]));
+    this._questionSink.setOpenCodeQuestions(map);
+    this._questionSink.setCurrentSession(message.currentSessionId ?? null);
   }
 
   private async _handleOpenFile(
@@ -240,23 +586,43 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
-  private async _handleReady() {
+  private async _handleReady(surface: ChatSurface) {
+    const logger = getLogger();
+    logger.info("[ViewProvider] _handleReady called", {
+      serviceReady: this._openCodeService.isReady(),
+      serviceUrl: this._openCodeService.getServerUrl(),
+      workspaceRoot: this._openCodeService.getWorkspaceRoot(),
+    });
+    surface.ready = true;
+    // If the service is not ready yet (e.g. the server is still starting or
+    // the first initialize() failed), retry initialization before giving up
+    // so a slow/crashed first start does not leave the chat tab dead.
+    if (!this._openCodeService.isReady()) {
+      logger.info("[ViewProvider] service not ready; attempting initialize() from _handleReady");
+      try {
+        await this._openCodeService.initialize(
+          this._openCodeService.getWorkspaceRoot() ??
+            vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
+        );
+      } catch (error) {
+        logger.error("[ViewProvider] lazy initialize failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
     try {
       const currentSessionId =
-        this._openCodeService.getCurrentSessionId() ?? undefined;
+        this._openCodeService.getCurrentSessionId() ??
+        this._globalState.get<string | undefined>(sessionKey(this._openCodeService.getWorkspaceRoot())) ??
+        undefined;
       const currentSessionTitle =
         this._openCodeService.getCurrentSessionTitle();
 
       let messages: IncomingMessage[] | undefined;
       if (currentSessionId) {
         try {
-          const sdkMessages =
-            await this._openCodeService.getMessages(currentSessionId);
-          // Transform SDK Message[] to IncomingMessage[]
-          messages = sdkMessages.map((msg) => ({
-            id: msg.id,
-            role: msg.role,
-          }));
+          // getMessages already returns the IncomingMessage wire format.
+          messages = await this._openCodeService.getMessages(currentSessionId);
         } catch (error) {
           console.error("Error loading session messages:", error);
           this._sendMessage({
@@ -266,7 +632,7 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
         }
       }
 
-      this._sendMessage({
+      const initMsg: Extract<HostMessage, { type: "init" }> = {
         type: "init",
         ready: this._openCodeService.isReady(),
         workspaceRoot: this._openCodeService.getWorkspaceRoot(),
@@ -275,31 +641,67 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
         currentSessionTitle,
         currentSessionMessages: messages,
         defaultAgent: this._globalState.get<string>(LAST_AGENT_KEY),
+        sessionAgents: this._globalState.get<Record<string, string>>(SESSION_AGENTS_KEY),
+        serverPassword: getOpenCodeServerPassword(),
+      };
+      logger.info("[ViewProvider] sending init message", {
+        ready: initMsg.ready,
+        serverUrl: initMsg.serverUrl,
+        workspaceRoot: initMsg.workspaceRoot,
+        currentSessionId,
+        hasMessages: !!messages,
+        messageCount: messages?.length ?? 0,
       });
-      this._webviewReady = true;
+      this._sendMessageTo(surface, initMsg);
+      this._pushQuestionsSectionConfigTo(surface);
       this._flushPendingMessages();
+      this._flushSurfacePending(surface);
     } catch (error) {
-      console.error("Error handling ready:", error);
+      logger.error("[ViewProvider] _handleReady error", { error: String(error) });
       this._sendMessage({
         type: "error",
         message: `Failed to initialize: ${(error as Error).message}`,
       });
-      this._sendMessage({
+      this._sendMessageTo(surface, {
         type: "init",
         ready: this._openCodeService.isReady(),
         workspaceRoot: this._openCodeService.getWorkspaceRoot(),
         serverUrl: this._openCodeService.getServerUrl(),
         currentSessionId: undefined,
+        serverPassword: getOpenCodeServerPassword(),
       });
-      this._webviewReady = true;
+      this._pushQuestionsSectionConfigTo(surface);
       this._flushPendingMessages();
+      this._flushSurfacePending(surface);
     }
   }
 
-  private async _handleAgentChanged(agent: string) {
-    await this._globalState.update(LAST_AGENT_KEY, agent);
+  private async _handleAgentChanged(agent: string, sessionId?: string) {
     const logger = getLogger();
+    if (sessionId) {
+      // Per-session override: persisted so the session keeps the mode the
+      // user picked across reloads instead of snapping back to the
+      // server-side agent (e.g. stuck in Plan mode).
+      const stored = this._globalState.get<Record<string, string>>(SESSION_AGENTS_KEY) ?? {};
+      stored[sessionId] = agent;
+      await this._globalState.update(SESSION_AGENTS_KEY, stored);
+      logger.info("[ViewProvider] Session agent override persisted:", { sessionId, agent });
+      return;
+    }
+    await this._globalState.update(LAST_AGENT_KEY, agent);
     logger.info("[ViewProvider] Agent selection persisted:", agent);
+  }
+
+  private async _handleSessionChanged(sessionId: string | null) {
+    const logger = getLogger();
+    const key = sessionKey(this._openCodeService.getWorkspaceRoot());
+    if (sessionId) {
+      await this._globalState.update(key, sessionId);
+      logger.info("[ViewProvider] Current session persisted:", sessionId, "for workspace:", this._openCodeService.getWorkspaceRoot());
+    } else {
+      await this._globalState.update(key, undefined);
+      logger.info("[ViewProvider] Current session cleared");
+    }
   }
 
   // SSE Proxy handlers using resilient SseClient
@@ -348,6 +750,8 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
     // Close existing connection with this id
     this._handleSSEClose(id);
 
+    let eventCount = 0;
+
     // Create logger adapter for SseClient
     const sseLogger: SseLogger = {
       info: (msg, ...args) => logger.info(msg, ...args),
@@ -355,8 +759,11 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
       error: (msg, ...args) => logger.error(msg, ...args),
     };
 
-    // Build headers including x-opencode-directory
+    // Build headers including x-opencode-directory and Basic auth for the
+    // shared server QuestionGate owns.
     const headers: Record<string, string> = {};
+    const auth = opencodeAuthHeader();
+    if (auth) headers["Authorization"] = auth;
     const workspaceRoot = this._openCodeService.getWorkspaceRoot();
     if (workspaceRoot) {
       // Encode directory as per SDK client (percent-encode non-ASCII)
@@ -365,6 +772,15 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
 
     const client = new SseClient(url, {
       onEvent: (event: SseEvent) => {
+        eventCount++;
+        if (eventCount <= 5 || eventCount % 50 === 0) {
+          logger.info("[ViewProvider] SSE event forwarded", {
+            id,
+            eventCount,
+            eventType: event.event,
+            dataLen: event.data.length,
+          });
+        }
         this._sendMessage({
           type: "sseEvent",
           id,
@@ -427,6 +843,7 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
     logger.info(
       "[ViewProvider] SSE subscription started with resilient client:",
       id,
+      { url },
     );
   }
 
@@ -503,10 +920,40 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
     const controller = new AbortController();
     this._proxyFetchControllers.set(id, controller);
 
+    const startedAt = Date.now();
+    logger.info("[ViewProvider] proxyFetch started", {
+      id,
+      method: init?.method ?? "GET",
+      url,
+      bodyLen: init?.body?.length ?? 0,
+    });
+
     try {
+      const requestHeaders: Record<string, string> = {
+        ...(init?.headers ?? {}),
+      };
+      // The webview serializes its Headers via forEach, which lowercases keys,
+      // so a webview-attached Authorization arrives as "authorization". The
+      // host then adds its own "Authorization". node/Electron fetch sends BOTH
+      // and the OpenCode server rejects a request carrying two Authorization
+      // headers (even with identical values) with 401. Strip any incoming
+      // authorization header (any case) so exactly one survives.
+      for (const key of Object.keys(requestHeaders)) {
+        if (key.toLowerCase() === "authorization") delete requestHeaders[key];
+      }
+      const auth = opencodeAuthHeader();
+      if (auth) requestHeaders["Authorization"] = auth;
+      // MessageId retry protocol: when the request body carries a message_id
+      // (the SDK prompt body includes the client-generated messageID), mirror
+      // it as x-request-id so the Splash router dedups retries of the same
+      // logical message at the HTTP level too.
+      const messageId = extractMessageIdFromBody(init?.body);
+      if (messageId && !requestHeaders["x-request-id"]) {
+        requestHeaders["x-request-id"] = messageId;
+      }
       const res = await fetch(url, {
         method: init?.method,
-        headers: init?.headers,
+        headers: requestHeaders,
         body: init?.body,
         signal: controller.signal,
       });
@@ -516,6 +963,15 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
       const headers: Record<string, string> = {};
       res.headers.forEach((value, key) => {
         headers[key] = value;
+      });
+
+      logger.info("[ViewProvider] proxyFetch completed", {
+        id,
+        method: init?.method ?? "GET",
+        url,
+        status: res.status,
+        durationMs: Date.now() - startedAt,
+        bodyLen: bodyText.length,
       });
 
       this._sendMessage({
@@ -550,26 +1006,68 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
     }
   }
 
+  /** Broadcast a message to every live surface, ready or not. */
   private _sendMessage(message: HostMessage) {
-    if (this._view) {
-      this._view.webview.postMessage(message);
+    const msgType = (message as Record<string, unknown>).type;
+    if (msgType === "init" || msgType === "error") {
+      getLogger().info("[ViewProvider] _sendMessage", { type: msgType, surfaces: this._surfaces.size });
+    }
+    if (this._surfaces.size === 0) {
+      getLogger().warn("[ViewProvider] _sendMessage dropped — no surfaces", { type: msgType });
+      return;
+    }
+    for (const surface of this._surfaces) this._sendMessageTo(surface, message);
+  }
+
+  /** Post a message to one surface. */
+  private _sendMessageTo(surface: ChatSurface, message: HostMessage) {
+    void surface.webview.postMessage(message);
+  }
+
+  /**
+   * External sink (extension.ts commands, Todoer jumps): deliver to every
+   * ready surface now; buffer per surface until its ready handshake lands;
+   * when no surface exists at all, buffer globally until the first one does.
+   */
+  public sendHostMessage(message: HostMessage) {
+    let delivered = false;
+    for (const surface of this._surfaces) {
+      if (surface.ready) {
+        this._sendMessageTo(surface, message);
+        delivered = true;
+      } else {
+        surface.pending.push(message);
+      }
+    }
+    if (!delivered && this._surfaces.size === 0) {
+      this._pendingMessages.push(message);
     }
   }
 
-  public sendHostMessage(message: HostMessage) {
-    if (this._view && this._webviewReady) {
-      this._view.webview.postMessage(message);
-      return;
-    }
-    this._pendingMessages.push(message);
+  /**
+   * Start a brand-new conversation in the chat view (command palette
+   * "OpenCode: New Conversation"). Buffers until the webview is ready.
+   */
+  public requestNewConversation() {
+    this.sendHostMessage({ type: "new-session" });
   }
 
   private _flushPendingMessages() {
-    if (!this._view || this._pendingMessages.length === 0) return;
+    if (this._pendingMessages.length === 0) return;
     const pending = this._pendingMessages;
     this._pendingMessages = [];
     for (const message of pending) {
       this._sendMessage(message);
+    }
+  }
+
+  /** Deliver the messages buffered while one surface was not ready yet. */
+  private _flushSurfacePending(surface: ChatSurface) {
+    if (surface.pending.length === 0) return;
+    const pending = surface.pending;
+    surface.pending = [];
+    for (const message of pending) {
+      this._sendMessageTo(surface, message);
     }
   }
 
@@ -627,8 +1125,11 @@ export class OpenCodeViewProvider implements vscode.WebviewViewProvider {
     const scriptUri = webview.asWebviewUri(
       vscode.Uri.joinPath(this._extensionUri, "out", "main.js"),
     );
+    // vite renames the webview stylesheet to out/main.css (see
+    // vite.config.ts rollupOptions); out/App.css does not exist, so linking
+    // it left the webview unstyled.
     const styleUri = webview.asWebviewUri(
-      vscode.Uri.joinPath(this._extensionUri, "out", "App.css"),
+      vscode.Uri.joinPath(this._extensionUri, "out", "main.css"),
     );
 
     const nonce = getNonce();
@@ -658,4 +1159,12 @@ function getNonce() {
     text += possible.charAt(Math.floor(Math.random() * possible.length));
   }
   return text;
+}
+
+/**
+ * Fallback storage root when the caller does not pass globalStorageUri:
+ * derive a stable directory from the extension URI so images still persist.
+ */
+function _globalStateUriRoot(_globalState: vscode.Memento): string {
+  return path.join(require("os").homedir(), ".opencode-vscode");
 }

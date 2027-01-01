@@ -8,22 +8,22 @@ import { FileChangesSummary } from "./components/FileChangesSummary";
 import { InputBar } from "./components/InputBar";
 import { MessageList } from "./components/MessageList";
 import { TopBar } from "./components/TopBar";
+import type { SessionGroup } from "./components/SessionSwitcher";
 import { TiptapEditorTest } from "./components/TiptapEditorTest";
-import { FileMentionDropdown, type FileItem } from "./components/FileMentionDropdown";
-import { MockSyncProvider } from "./state/MockSyncProvider";
+import { FileMentionDropdown, type MentionItem } from "./components/FileMentionDropdown";
+import { MockSyncProvider, type MockMessage } from "./state/MockSyncProvider";
 import type { QueuedMessage } from "./App";
 import type {
   Agent,
   ContextInfo,
   FileChangesInfo,
-  Message,
   Permission,
   Session,
 } from "./types";
 
 const fakeQueuedMessages: QueuedMessage[] = [
-  { id: "q1", text: "After that, can you add unit tests for the auth module?" },
-  { id: "q2", text: "Also update the README with the new API endpoints" },
+  { id: "q1", text: "After that, can you add unit tests for the auth module?", agent: null, attachments: [], images: [] },
+  { id: "q2", text: "Also update the README with the new API endpoints", agent: null, attachments: [], images: [] },
 ];
 
 // Fake data for UI development
@@ -81,7 +81,7 @@ const fakeSessions: Session[] = [
   },
 ];
 
-const fakeMessages: Message[] = [
+const fakeMessages: MockMessage[] = [
   {
     id: "msg-1",
     type: "user",
@@ -367,12 +367,9 @@ validators.ts:12:  return password === user.hashedPassword;`,
 
 function UIKit() {
   const [input, setInput] = createSignal("");
-  const [messages, setMessages] = createSignal<Message[]>(fakeMessages);
+  const [messages, setMessages] = createSignal<MockMessage[]>(fakeMessages);
   const [isThinking, setIsThinking] = createSignal(false);
   const [agents] = createSignal<Agent[]>(fakeAgents);
-  const [selectedAgent, setSelectedAgent] = createSignal<string | null>(
-    "general"
-  );
   const [sessions] = createSignal<Session[]>(fakeSessions);
   const [currentSessionId, setCurrentSessionId] = createSignal<string | null>(
     "session-1"
@@ -404,13 +401,10 @@ function UIKit() {
         "call-1",
         {
           id: "perm-1",
-          type: "bash",
+          permission: "bash",
           sessionID: "session-1",
-          messageID: "msg-2",
-          callID: "call-1",
-          title: "Run bash command: npm run test -- --grep auth",
-          metadata: {},
-          time: { created: Date.now() },
+          metadata: { command: "npm run test -- --grep auth" },
+          tool: { messageID: "msg-2", callID: "call-1" },
         },
       ],
     ])
@@ -547,12 +541,12 @@ function UIKit() {
   const [showDropdownTest, setShowDropdownTest] = createSignal(false);
   const [dropdownSelectedIndex, setDropdownSelectedIndex] = createSignal(0);
 
-  const fakeFiles: FileItem[] = [
-    { path: "src/index.ts", name: "index.ts" },
-    { path: "src/App.tsx", name: "App.tsx" },
-    { path: "package.json", name: "package.json" },
-    { path: "src/components/InputBar.tsx", name: "InputBar.tsx" },
-    { path: "README.md", name: "README.md" },
+  const fakeFiles: MentionItem[] = [
+    { value: "src/index.ts", name: "index.ts", detail: "src", kind: "file" },
+    { value: "src/App.tsx", name: "App.tsx", detail: "src", kind: "file" },
+    { value: "package.json", name: "package.json", kind: "file" },
+    { value: "src/components/InputBar.tsx", name: "InputBar.tsx", detail: "src/components", kind: "file" },
+    { value: "README.md", name: "README.md", kind: "file" },
   ];
 
   const controlButtons = [
@@ -639,7 +633,7 @@ function UIKit() {
             <FileMentionDropdown
               items={fakeFiles}
               selectedIndex={dropdownSelectedIndex()}
-              onSelect={(item) => alert(`Selected: ${item.path}`)}
+              onSelect={(item) => alert(`Selected: ${item.value}`)}
               position={{ top: 60, left: 20 }}
             />
           </div>
@@ -656,7 +650,7 @@ function UIKit() {
           </Show>
           
           <TopBar
-            sessions={sessions()}
+            sessions={sessions().map((session): SessionGroup => ({ session, children: [] }))}
             currentSessionId={currentSessionId()}
             currentSessionTitle={currentSessionTitle()}
             sessionStatus={() => null}
@@ -674,14 +668,19 @@ function UIKit() {
               onQueue={() => {}}
               disabled={false}
               isThinking={isThinking()}
-              selectedAgent={selectedAgent()}
-              agents={agents()}
-              onAgentChange={setSelectedAgent}
+              currentMode="agent"
+              customAgentName={null}
+              onModeChange={() => {}}
               queuedMessages={queuedMessages()}
               onRemoveFromQueue={(id) => setQueuedMessages((prev) => prev.filter((m) => m.id !== id))}
               onEditQueuedMessage={() => {}}
               attachments={[]}
               onRemoveAttachment={() => {}}
+              images={[]}
+              onRemoveImage={() => {}}
+              onAddImages={() => {}}
+              onPasteImages={() => {}}
+              onDropImages={() => {}}
             />
           )}
 
@@ -689,7 +688,7 @@ function UIKit() {
             messages={messages()}
             isThinking={isThinking()}
             workspaceRoot="/Users/developer/project"
-            pendingPermissions={pendingPermissions()}
+            pendingPermissions={pendingPermissions}
             onPermissionResponse={handlePermissionResponse}
           />
 
@@ -708,14 +707,19 @@ function UIKit() {
                 onQueue={() => {}}
                 disabled={false}
                 isThinking={isThinking()}
-                selectedAgent={selectedAgent()}
-                agents={agents()}
-                onAgentChange={setSelectedAgent}
+                currentMode="agent"
+                customAgentName={null}
+                onModeChange={() => {}}
                 queuedMessages={queuedMessages()}
                 onRemoveFromQueue={(id) => setQueuedMessages((prev) => prev.filter((m) => m.id !== id))}
                 onEditQueuedMessage={() => {}}
                 attachments={[]}
                 onRemoveAttachment={() => {}}
+                images={[]}
+                onRemoveImage={() => {}}
+                onAddImages={() => {}}
+                onPasteImages={() => {}}
+                onDropImages={() => {}}
               />
             </>
           )}
@@ -726,7 +730,9 @@ function UIKit() {
   );
 }
 
-const root = document.getElementById("root");
+// The build merges every entry into one main.js, so this playground renders
+// only into its own mount element and never over the chat's #root.
+const root = document.getElementById("uikit-root");
 if (root) {
   render(() => <UIKit />, root);
 }

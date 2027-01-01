@@ -1,7 +1,7 @@
 ---
 description: Main agent
 mode: primary
-model: anthropic/claude-opus-4-5-20251101
+model: splash/local/qwen-4-35b-a3b-splash
 tools:
   write: true
   edit: true

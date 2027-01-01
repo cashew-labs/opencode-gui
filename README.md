@@ -1,8 +1,12 @@
-# OpenCode VSCode Extension
+# OpenCode Splash
 
 [Install for VSCode](https://marketplace.visualstudio.com/items?itemName=TanishqKancharla.opencode-vscode&ssr=false#review-details)
 
 A VSCode sidebar extension for OpenCode - the AI coding agent. Simple chat interface to interact with OpenCode directly from your sidebar.
+
+## Release 0.4.4
+
+Install `opencode-vscode-0.4.4.vsix` from the Extensions view (`...` menu → `Install from VSIX...`) in VS Code or VS Code Insiders. Restart the editor after installation. The package contains the built extension and webview; no build step is required.
 
 ![OpenCode VSCode Extension Preview](media/preview.png)
 
@@ -165,6 +169,49 @@ opencode-gui/
 ✅ Workspace configuration support
 ✅ Full TypeScript type safety
 ✅ VSCode theme integration
+
+## Ecosystem: QuestionGate, Todoer, and Splash
+
+This extension is one part of a three-component local ecosystem (full design in
+[QuestionGate/DESIGN-opencode-questiongate-splash.md](../QuestionGate/DESIGN-opencode-questiongate-splash.md)):
+
+```
+OpenCode extension (this repo, chat webview)
+    ↕  SDK / SSE, messageId retry
+QuestionGate (global daemon :8004 + per-window extension)
+    ↕  poll / SSE / capabilities
+Splash router (:8000) → Splash engine (:8001, local Qwen4 35B)
+```
+
+The VS Code status bar shows the QuestionGate connection and daemon health
+separately. The macOS menu-bar controller in `scripts/splash_menu_bar.py` uses
+one icon with model (top), QuestionGate (lower left), and socket (lower right)
+health segments. Its menu shows the socket count, which
+deduplicates TCP connections involving ports 4196 and 8000–8004, excluding
+listeners and closed sockets. Counts above 50 warn, above 100 are very high,
+and above 500 blink to request investigation. An unavailable count appears
+gray and is reported as unavailable. Hover over the icon for status, listener
+CPU and memory, active and queued tasks, first-token latency, and telemetry age.
+Splash does not report per-request processing time; the tooltip reports mean
+HTTP request duration, including queue time. The menu-bar controller requires
+`rumps` and `lsof`.
+
+- **Three vertical tabs** in the activity bar container: **OpenCode** (chat/session
+  view for the current workspace namespace), **QuestionGate** (questions,
+  permissions, Splash connection tracker, event cache), **Todoer** (task
+  dashboard, workers, check-ins, cross-workspace intake).
+- **MessageId protocol:** every prompt carries a messageId (`x-request-id` header +
+  `message_id` body field). On timeout the client retries with the same messageId;
+  QuestionGate dedups and returns cached partial events (thinking/tool-call
+  milestones) so the UI shows live activity. "Continue" reuses the last messageId.
+- **Cross-workspace requests** (explicit `@workspace-B` targeting) are added as todo
+  items in the target workspace's Todoer store and picked up when that workspace is
+  active.
+- **Splash capabilities:** QuestionGate queries `GET /v1/capabilities` on the router
+  for supported input/output token counts and queue settings; the chat view shows
+  context usage against those live values.
+- **High availability:** if the QuestionGate daemon is down, the extension falls
+  back to direct Splash access (router-level dedup only).
 
 ## Future Enhancements
 

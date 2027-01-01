@@ -36,7 +36,7 @@ description: |
   - "Find examples of how other projects use drizzle-orm's migration system"
   - "What are the authentication options in the GitHub REST API?"
 mode: subagent
-model: google-vertex/gemini-3-flash-preview
+model: splash/local/qwen-4-35b-a3b-splash
 temperature: 0.1
 permission:
   "*": deny

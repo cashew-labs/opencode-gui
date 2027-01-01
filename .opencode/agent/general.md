@@ -25,7 +25,7 @@ description: |
   - Tell the sub-agent how to verify its work if possible (e.g., by mentioning the relevant test commands to run)
   - When the sub-agent is done, it will return a single message back to you. The result returned by the sub-agent is not visible to the user. To show the user the result, you should send a text message back to the user with a concise summary of the result
 mode: subagent
-model: anthropic/claude-sonnet-4-5-20250929
+model: splash/local/qwen-4-35b-a3b-splash
 temperature: 0.1
 tools:
   write: true

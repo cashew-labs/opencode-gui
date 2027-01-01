@@ -1,8 +1,8 @@
-import type { Plugin } from "@opencode-ai/plugin";
+import type { Hooks, PluginInput } from "@opencode-ai/plugin";
 import fs from "fs";
 import path from "path";
 
-export const AgentsContextPlugin: Plugin = async ({ directory }) => {
+const AgentsContextPlugin = async ({ directory }: PluginInput): Promise<Hooks> => {
 	// Track which AGENTS.md files have been injected in this session
 	const injectedAgentsFiles = new Set<string>();
 
@@ -115,3 +115,5 @@ export const AgentsContextPlugin: Plugin = async ({ directory }) => {
 		},
 	};
 };
+
+export default { id: "agents-context", setup: AgentsContextPlugin };

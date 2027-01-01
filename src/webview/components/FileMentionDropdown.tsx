@@ -1,15 +1,20 @@
 import { createSignal, For, onMount, Show } from "solid-js";
 import "./FileMentionDropdown.css";
 
-export interface FileItem {
-  path: string;
+/** One @-mention candidate: a file, skill, slash command, or sub-agent. */
+export interface MentionItem {
+  /** Value inserted into the prompt, e.g. a file path or `/new`. */
+  value: string;
   name: string;
+  /** Secondary label (directory, skill detail, command description). */
+  detail?: string;
+  kind: "file" | "skill" | "command" | "agent";
 }
 
 export interface FileMentionDropdownProps {
-  items: FileItem[];
+  items: MentionItem[];
   selectedIndex: number;
-  onSelect: (item: FileItem) => void;
+  onSelect: (item: MentionItem) => void;
   position: { top: number; left: number };
 }
 
@@ -91,14 +96,15 @@ export function FileMentionDropdown(props: FileMentionDropdownProps & { ref?: (r
     >
       <Show
         when={props.items.length > 0}
-        fallback={<div class="file-mention-dropdown__empty">No files found</div>}
+        fallback={<div class="file-mention-dropdown__empty">No matches</div>}
       >
         <For each={props.items}>
           {(item, index) => {
-            // Extract directory from path
-            const pathParts = item.path.split("/");
-            const directory = pathParts.slice(0, -1).join("/");
-            
+            // Files show their directory; other kinds show their detail line.
+            const pathParts = item.kind === "file" ? item.value.split("/") : [];
+            const directory = pathParts.length > 1 ? pathParts.slice(0, -1).join("/") : "";
+            const detail = item.kind === "file" ? directory : item.detail;
+
             return (
               <div
                 class={`file-mention-dropdown__item ${
@@ -108,8 +114,11 @@ export function FileMentionDropdown(props: FileMentionDropdownProps & { ref?: (r
                 onClick={() => props.onSelect(item)}
                 onMouseEnter={() => setLocalSelectedIndex(index())}
               >
+                <span class={`file-mention-dropdown__kind file-mention-dropdown__kind--${item.kind}`}>
+                  {item.kind === "file" ? "F" : item.kind === "skill" ? "S" : item.kind === "agent" ? "A" : "/"}
+                </span>
                 <span class="file-mention-dropdown__name">{item.name}</span>
-                {directory && <span class="file-mention-dropdown__path">{directory}</span>}
+                {detail && <span class="file-mention-dropdown__path">{detail}</span>}
               </div>
             );
           }}

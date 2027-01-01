@@ -6,6 +6,7 @@ import * as path from "path";
 interface OpenCodeConfig {
   serverUrl: string;
   workspaceRoot?: string;
+  serverPassword?: string;
   opencodeConfig?: Record<string, unknown>;
 }
 
@@ -94,8 +95,11 @@ async function waitForServerReady(url: string, timeout = 10000): Promise<void> {
   const start = Date.now();
   while (Date.now() - start < timeout) {
     try {
+      // `url` is expected to already include the /api prefix; the bare
+      // /session path serves the web UI and answers 200 even before the API
+      // is ready.
       const response = await fetch(`${url}/session`);
-      if (response.ok) {
+      if (response.ok || response.status === 401) {
         console.log(`[fixture] Server health check passed`);
         return;
       }
@@ -130,7 +134,9 @@ async function startOpenCodeServer(workspaceRoot: string): Promise<OpenCodeServe
       {
         cwd: workspaceRoot,
         stdio: ["ignore", "pipe", "pipe"],
-        env: { ...process.env },
+        // Pin the same password the extension host uses so the webview's
+        // authenticated requests are accepted by the test server.
+        env: { ...process.env, OPENCODE_PASSWORD: "localdev" },
       }
     );
 
@@ -245,9 +251,9 @@ export const test = base.extend<OpenCodeFixtures, OpenCodeWorkerFixtures>({
       console.log(`[fixture] Starting OpenCode server in ${workspaceRoot}`);
       const server = await startOpenCodeServer(workspaceRoot);
       console.log(`[fixture] OpenCode server started at ${server.url}`);
-      
-      // Wait for server to be fully ready
-      await waitForServerReady(server.url);
+
+      // Wait for server to be fully ready (the JSON API lives under /api).
+      await waitForServerReady(`${server.url}/api`);
 
       await use(server);
 
@@ -264,8 +270,14 @@ export const test = base.extend<OpenCodeFixtures, OpenCodeWorkerFixtures>({
       const workspaceRoot = process.env.OPENCODE_WORKSPACE_ROOT || defaultRoot;
       
       const defaultConfig: OpenCodeConfig = {
-        serverUrl: opencodeServer.url,
+        // The webview client builds URLs as `${serverUrl}/session/...`; the
+        // v2 server serves the JSON API under /api, so the fixture URL must
+        // carry the prefix (the extension host's init message does too).
+        serverUrl: `${opencodeServer.url}/api`,
         workspaceRoot,
+        // The fixture server pins this password, and the webview's direct
+        // fetches must authenticate with it or every call returns 401.
+        serverPassword: "localdev",
       };
 
       const finalConfig = { ...defaultConfig, ...config };

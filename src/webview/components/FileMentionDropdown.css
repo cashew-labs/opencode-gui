@@ -56,3 +56,29 @@
 }
 
 /* Path color stays subdued on hover */
+
+.file-mention-dropdown__kind {
+  flex-shrink: 0;
+  width: 14px;
+  height: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 3px;
+  font-size: 9px;
+  font-weight: 700;
+  background: color-mix(in srgb, var(--vscode-badge-background, #4d4d4d) 45%, transparent);
+  color: color-mix(in srgb, var(--vscode-badge-foreground, #ffffff) 75%, transparent);
+}
+
+.file-mention-dropdown__kind--command {
+  background: color-mix(in srgb, var(--vscode-charts-blue, #3794ff) 40%, transparent);
+}
+
+.file-mention-dropdown__kind--skill {
+  background: color-mix(in srgb, var(--vscode-charts-green, #89d185) 35%, transparent);
+}
+
+.file-mention-dropdown__kind--agent {
+  background: color-mix(in srgb, var(--vscode-charts-purple, #b180d7) 35%, transparent);
+}

@@ -77,6 +77,74 @@ class MockPermissionApi implements PermissionApi {
 }
 
 describe("Frontend Bootstrap", () => {
+  it("restores the text and parts returned by the SDK for a conversation", async () => {
+    const session = new MockSessionApi();
+    const ctx: BootstrapContext = {
+      client: {
+        app: new MockAppApi(),
+        session: {
+          list: (opts) => session.list(opts),
+          get: (opts) => session.get(opts),
+          messages: async () => ({
+            data: [
+              {
+                info: { id: "message-1", role: "user", time: { created: 1 } } as SDKMessage,
+                parts: [
+                  { id: "part-1", type: "text", text: "Actual conversation text" } as SDKPart,
+                ],
+              },
+            ],
+          }),
+        },
+        permission: new MockPermissionApi(),
+      },
+      sessionId: "session-1",
+      workspaceRoot: "/test",
+    };
+
+    const result = await fetchBootstrapData(ctx);
+    expect(result.messageList).toEqual([
+      expect.objectContaining({ id: "message-1", text: "Actual conversation text" }),
+    ]);
+    expect(result.partMap["message-1"]).toEqual([
+      expect.objectContaining({ id: "part-1", text: "Actual conversation text" }),
+    ]);
+  });
+
+  it("restores conversation text from a paginated server response", async () => {
+    const session = new MockSessionApi();
+    const ctx: BootstrapContext = {
+      client: {
+        app: new MockAppApi(),
+        session: {
+          list: (opts) => session.list(opts),
+          get: (opts) => session.get(opts),
+          messages: async () => ({
+            data: {
+              data: [{
+                info: {
+                  id: "message-2",
+                  role: "assistant",
+                  time: { created: 1 },
+                  tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+                } as SDKMessage,
+                parts: [{ id: "part-2", type: "text", text: "Paginated response" } as SDKPart],
+              }],
+            },
+          }),
+        },
+        permission: new MockPermissionApi(),
+      },
+      sessionId: "session-1",
+      workspaceRoot: "/test",
+    };
+
+    const result = await fetchBootstrapData(ctx);
+    expect(result.messageList).toEqual([
+      expect.objectContaining({ id: "message-2", text: "Paginated response" }),
+    ]);
+  });
+
   it("should fetch agents and sessions", async () => {
     const harness = new GatekeeperHarness()
       .add("appApi", () => new MockAppApi())
@@ -376,5 +444,89 @@ describe("Frontend Bootstrap", () => {
     expect(result.messageList[1].id).toBe("msg_000000000000AAA");
     expect(result.messageList[0].time).toEqual({ created: 20, completed: 30 });
     expect(result.messageList[1].time).toEqual({ created: 10 });
+  });
+});
+
+describe("v2 tool part error normalization", () => {
+  it("folds the object-shaped state.error into a string on bootstrap", async () => {
+    const ctx: BootstrapContext = {
+      client: {
+        app: new MockAppApi(),
+        session: {
+          list: (opts) => new MockSessionApi().list(opts),
+          get: (opts) => new MockSessionApi().get(opts),
+          messages: async () => ({
+            data: [
+              {
+                id: "msg_v2_1",
+                type: "assistant",
+                time: { created: 1 },
+                content: [
+                  {
+                    id: "prt_v2_1",
+                    type: "tool",
+                    name: "edit",
+                    state: {
+                      status: "error",
+                      input: { path: "/tmp/a.ts" },
+                      error: {
+                        type: "tool.execution",
+                        message: "No changes to apply: oldString and newString are identical.",
+                      },
+                    },
+                  },
+                ],
+              },
+            ],
+          }),
+        },
+        permission: new MockPermissionApi(),
+      },
+      sessionId: "session-1",
+      workspaceRoot: "/test",
+    };
+
+    const result = await fetchBootstrapData(ctx);
+    const parts = result.partMap["msg_v2_1"];
+    expect(parts).toHaveLength(1);
+    expect((parts[0].state as { error: unknown }).error).toBe(
+      "No changes to apply: oldString and newString are identical.",
+    );
+  });
+
+  it("leaves an already-string state.error untouched", async () => {
+    const ctx: BootstrapContext = {
+      client: {
+        app: new MockAppApi(),
+        session: {
+          list: (opts) => new MockSessionApi().list(opts),
+          get: (opts) => new MockSessionApi().get(opts),
+          messages: async () => ({
+            data: [
+              {
+                id: "msg_v2_2",
+                type: "assistant",
+                time: { created: 1 },
+                content: [
+                  {
+                    id: "prt_v2_2",
+                    type: "tool",
+                    name: "bash",
+                    state: { status: "error", error: "Command interrupted" },
+                  },
+                ],
+              },
+            ],
+          }),
+        },
+        permission: new MockPermissionApi(),
+      },
+      sessionId: "session-1",
+      workspaceRoot: "/test",
+    };
+
+    const result = await fetchBootstrapData(ctx);
+    const parts = result.partMap["msg_v2_2"];
+    expect((parts[0].state as { error: unknown }).error).toBe("Command interrupted");
   });
 });

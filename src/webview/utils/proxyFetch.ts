@@ -28,7 +28,7 @@ window.addEventListener("message", (event) => {
 
   // Build a synthetic Response object for the SDK
   const responseHeaders = new Headers(headers ?? {});
-  const response = new Response(bodyText, {
+  const response = new Response([204, 205, 304].includes(status) ? null : bodyText, {
     status,
     statusText,
     headers: responseHeaders,
@@ -105,6 +105,12 @@ export async function proxyFetch(
       for (const [k, v] of reqHeaders) headers[k] = v;
     } else if (reqHeaders) {
       Object.assign(headers, reqHeaders as Record<string, string>);
+    }
+    // The host proxy attaches its own Authorization header. Drop any
+    // webview-attached one (any case) so the request never carries two
+    // Authorization headers — the OpenCode server rejects duplicates with 401.
+    for (const key of Object.keys(headers)) {
+      if (key.toLowerCase() === "authorization") delete headers[key];
     }
 
     vscode.postMessage({

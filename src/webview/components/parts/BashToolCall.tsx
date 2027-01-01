@@ -2,7 +2,7 @@ import { Show, type Accessor } from "solid-js";
 import type { MessagePart, Permission, ToolState } from "../../types";
 import { ToolCallTemplate } from "./ToolCallTemplate";
 import { TerminalIcon } from "./ToolCallIcons";
-import { getToolInputs, usePermission, ErrorFooter } from "./ToolCallHelpers";
+import { getToolInputs, usePermission, ErrorFooter, ToolStatusChip } from "./ToolCallHelpers";
 
 interface BashToolCallProps {
   part: MessagePart;
@@ -27,13 +27,16 @@ export function BashToolCall(props: BashToolCallProps) {
 
   // Show the actual bash command (e.g., "ls -la"), not the AI-generated description
   const command = () => inputs().command as string | undefined;
+  const running = () => state().status === "running";
 
   const Header = () => {
     return (
       <span class="tool-header-text">
+        <ToolStatusChip status={state().status} time={state().time} />
         <span
-          class="tool-text tool-text--bash"
+          class="tool-text tool-text--bash tool-text--cmd"
           style={{ "font-family": "monospace" }}
+          title={command()}
         >
           {command() || "Running command"}
         </span>
@@ -42,17 +45,26 @@ export function BashToolCall(props: BashToolCallProps) {
   };
 
   const Output = () => (
-    <pre class="tool-output tool-output--bash">{state().output}</pre>
+    <div class="tool-output-block">
+      <Show when={command()}>
+        <div class="tool-output__cmd" title={command()}>
+          $ {command()}
+        </div>
+      </Show>
+      <pre class="tool-output tool-output--bash">
+        {state().output || (running() ? "…" : "(no output)")}
+      </pre>
+    </div>
   );
 
   return (
     <ToolCallTemplate
       icon={TerminalIcon}
       header={Header}
-      output={state().output ? Output : undefined}
+      output={state().output || running() ? Output : undefined}
       footer={state().error ? () => <ErrorFooter error={state().error} /> : undefined}
-      defaultOpen={true}
       isPending={props.part.state?.status === "pending"}
+      running={running()}
       needsPermission={!!permission()}
       permission={permission()}
       onPermissionResponse={(response) => {

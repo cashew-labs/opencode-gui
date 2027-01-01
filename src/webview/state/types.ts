@@ -4,6 +4,7 @@ import type {
   Session,
   Agent,
   Permission,
+  Question,
   ContextInfo,
   FileChangesInfo,
 } from "../types";
@@ -31,6 +32,8 @@ export interface SyncState {
   part: { [messageID: string]: MessagePart[] };
   /** Permissions keyed by sessionID */
   permission: { [sessionID: string]: Permission[] };
+  /** Questions keyed by sessionID */
+  question: { [sessionID: string]: Question[] };
   /** Session status keyed by sessionID */
   sessionStatus: { [sessionID: string]: SessionStatus };
   /** UI state */
@@ -48,6 +51,7 @@ export function createEmptyState(): SyncState {
     message: {},
     part: {},
     permission: {},
+    question: {},
     sessionStatus: {},
     contextInfo: null,
     fileChanges: null,

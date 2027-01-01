@@ -1,7 +1,6 @@
 import { createSignal, For, onCleanup, onMount, Show } from "solid-js";
-import type { Agent } from "../types";
 import type { QueuedMessage } from "../App";
-import { AgentSwitcher } from "./AgentSwitcher";
+import { ModeToggle, type ChatMode } from "./ModeToggle";
 import { TiptapEditor, type TiptapEditorMethods } from "./TiptapEditor";
 import { vscode } from "../utils/vscode";
 
@@ -13,22 +12,47 @@ interface InputBarProps {
   onQueue: () => void;
   disabled: boolean;
   isThinking: boolean;
-  selectedAgent: string | null;
-  agents: Agent[];
-  onAgentChange: (agentName: string) => void;
+  /** Current Plan/Agent mode of the session (shown as an explicit toggle). */
+  currentMode: ChatMode;
+  /** Display name of a custom agent the session runs under, if any. */
+  customAgentName?: string | null;
+  /** Whether each mode's target agent exists on the server (missing = disabled). */
+  planAvailable?: boolean;
+  agentAvailable?: boolean;
+  onModeChange: (mode: ChatMode) => void;
   queuedMessages: QueuedMessage[];
   onRemoveFromQueue: (id: string) => void;
   onEditQueuedMessage: (id: string) => void;
   attachments: InputAttachment[];
   onRemoveAttachment: (id: string) => void;
+  // Image attachments (outgoing): thumbnails with remove, plus add/paste/drop.
+  images: InputImage[];
+  onRemoveImage: (id: string) => void;
+  onAddImages: () => void;
+  onPasteImages: (event: ClipboardEvent) => void;
+  onDropImages: (event: DragEvent) => void;
   onFileMentionClick?: (filePath: string) => void;
   editorRef?: (methods: TiptapEditorMethods) => void;
+  /**
+   * Processing duration shown right above the textarea while a turn runs:
+   * "waiting on Splash" until the first assistant activity, then "working",
+   * with an elapsed clock so the user can see the turn is still alive.
+   */
+  processing?: { phase: "waiting" | "working"; elapsedMs: number } | null;
 }
 
 interface InputAttachment {
   id: string;
   label: string;
   title?: string;
+}
+
+export interface InputImage {
+  id: string;
+  label: string;
+  title?: string;
+  url: string;
+  mime: string;
 }
 
 export function InputBar(props: InputBarProps) {
@@ -81,13 +105,40 @@ export function InputBar(props: InputBarProps) {
     });
   });
 
-  const handleSubmit = (e: Event) => {
+  // Drag-and-drop images onto the input bar.
+  const [dragOver, setDragOver] = createSignal(false);
+
+  const handleDragOver = (event: DragEvent) => {
+    if (!event.dataTransfer?.types.includes("Files")) return;
+    event.preventDefault();
+    setDragOver(true);
+  };
+
+  const handleDragLeave = (event: DragEvent) => {
+    if (event.currentTarget === event.target) setDragOver(false);
+  };
+
+  const handleDrop = (event: DragEvent) => {
+    setDragOver(false);
+    props.onDropImages(event);
+  };
+
+  const handlePaste = (event: ClipboardEvent) => {
+    props.onPasteImages(event);
+  };
+
+  const handleSubmit = (e: Event, queue = false) => {
     e.preventDefault();
     if (props.isThinking && !props.value.trim()) {
       props.onCancel();
       return;
     }
     if (!props.value.trim() || props.disabled) {
+      return;
+    }
+    // ⇧⌘⏎ while thinking queues the message instead of steering.
+    if (queue && props.isThinking) {
+      props.onQueue();
       return;
     }
     props.onSubmit();
@@ -97,20 +148,47 @@ export function InputBar(props: InputBarProps) {
     const target = e.target as HTMLElement;
     if (
       !target.closest("button") &&
-      !target.closest(".agent-switcher-button") &&
+      !target.closest(".mode-toggle") &&
       !target.closest(".queued-message")
     ) {
       editorMethods?.focus();
     }
   };
 
-  const hasText = () => props.value.trim().length > 0;
+  const hasText = () => props.value.trim().length > 0 || props.images.length > 0;
   const showQueueButton = () => props.isThinking && hasText() && isShiftHeld();
   const showSubmitButton = () => !props.isThinking || hasText();
   const showStopButton = () => props.isThinking && !hasText();
 
+  const formatElapsed = (ms: number) => {
+    const total = Math.max(0, Math.floor(ms / 1000));
+    const minutes = Math.floor(total / 60);
+    const seconds = total % 60;
+    return `${minutes}:${seconds.toString().padStart(2, "0")}`;
+  };
+
   return (
     <div class="input-bar-wrapper">
+      <Show when={props.processing}>
+        {(processing) => (
+          <div
+            class="processing-indicator"
+            role="status"
+            aria-live="polite"
+            title="A turn is running in this conversation"
+          >
+            <span
+              class={`processing-indicator__dot processing-indicator__dot--${processing().phase}`}
+            />
+            <span class="processing-indicator__label">
+              {processing().phase === "waiting" ? "waiting for response" : "working"}
+            </span>
+            <span class="processing-indicator__time">
+              {formatElapsed(processing().elapsedMs)}
+            </span>
+          </div>
+        )}
+      </Show>
       <Show when={props.queuedMessages.length > 0}>
         <div class="queued-messages">
           <For each={props.queuedMessages}>
@@ -120,6 +198,11 @@ export function InputBar(props: InputBarProps) {
                 onClick={() => props.onEditQueuedMessage(message.id)}
               >
                 <span class="queued-message__text">{message.text}</span>
+                <Show when={message.images.length > 0}>
+                  <span class="queued-message__images" title={`${message.images.length} image(s)`}>
+                    🖼 {message.images.length}
+                  </span>
+                </Show>
                 <button
                   type="button"
                   class="queued-message__remove"
@@ -138,7 +221,35 @@ export function InputBar(props: InputBarProps) {
           </For>
         </div>
       </Show>
-      <form class="input-container" onSubmit={handleSubmit} onClick={handleContainerClick}>
+      <form
+        class={`input-container${dragOver() ? " input-container--dragover" : ""}`}
+        onSubmit={handleSubmit}
+        onClick={handleContainerClick}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+        onPaste={handlePaste}
+      >
+        <Show when={props.images.length > 0}>
+          <div class="input-images">
+            <For each={props.images}>
+              {(image) => (
+                <div class="input-image" title={image.title ?? image.label}>
+                  <img class="input-image__thumb" src={image.url} alt={image.label} />
+                  <span class="input-image__name">{image.label}</span>
+                  <button
+                    type="button"
+                    class="input-image__remove"
+                    onClick={() => props.onRemoveImage(image.id)}
+                    aria-label={`Remove ${image.label}`}
+                  >
+                    ×
+                  </button>
+                </div>
+              )}
+            </For>
+          </div>
+        </Show>
         <Show when={props.attachments.length > 0}>
           <div class="input-attachments">
             <For each={props.attachments}>
@@ -161,7 +272,9 @@ export function InputBar(props: InputBarProps) {
         <TiptapEditor
           value={props.value}
           onInput={props.onInput}
-          onSubmit={() => handleSubmit(new Event("submit"))}
+          onSubmit={(modifiers) =>
+            handleSubmit(new Event("submit"), modifiers?.shiftKey === true)
+          }
           disabled={props.disabled}
           searchFiles={searchFiles}
           onFileMentionClick={props.onFileMentionClick}
@@ -171,13 +284,28 @@ export function InputBar(props: InputBarProps) {
           }}
         />
         <div class="input-buttons">
-          <Show when={props.agents.length > 0 && !props.isThinking}>
-            <AgentSwitcher
-              agents={props.agents}
-              selectedAgent={props.selectedAgent}
-              onAgentChange={props.onAgentChange}
-            />
-          </Show>
+          <button
+            type="button"
+            class="shortcut-button shortcut-button--image"
+            onClick={() => props.onAddImages()}
+            disabled={props.disabled}
+            aria-label="Attach image"
+            title="Attach an image (or paste / drop one)"
+          >
+            <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4">
+              <rect x="1.5" y="2.5" width="13" height="11" rx="1.5" />
+              <circle cx="5.5" cy="6" r="1.3" />
+              <path d="M2.5 12l3.6-3.6 2.7 2.7 2.2-2.2 2.5 2.5" />
+            </svg>
+          </button>
+          <ModeToggle
+            mode={props.currentMode}
+            customAgentName={props.customAgentName}
+            planAvailable={props.planAvailable}
+            agentAvailable={props.agentAvailable}
+            disabled={props.disabled}
+            onChange={props.onModeChange}
+          />
           <Show when={showStopButton()}>
             <button
               type="button"

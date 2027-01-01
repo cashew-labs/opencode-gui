@@ -236,6 +236,48 @@ body {
   flex-shrink: 0;
 }
 
+/* Processing duration shown right above the composer while a turn runs:
+   "waiting on Splash" until assistant output starts, then "working", with a
+   live elapsed clock so the user can see the turn is still alive. */
+.processing-indicator {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-xs);
+  padding: 0 4px;
+  font-size: 11px;
+  color: var(--description-foreground);
+}
+
+.processing-indicator__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background-color: var(--description-foreground);
+}
+
+.processing-indicator__dot--waiting {
+  opacity: 0.45;
+}
+
+.processing-indicator__dot--working {
+  animation: processing-indicator-pulse 1.2s ease-in-out infinite;
+}
+
+.processing-indicator__time {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes processing-indicator-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
 .input-attachments {
   display: flex;
   flex-wrap: wrap;
@@ -797,6 +839,174 @@ body {
   font-size: var(--font-size-small);
 }
 
+/* Tool status chip (running / done / failed) shown in the card header so the
+   user can see a command executing, finished, or errored at a glance. */
+.tool-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border: 1px solid var(--border-color-muted);
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 1.4;
+  color: var(--description-foreground);
+}
+
+.tool-status__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: processing-indicator-pulse 1.2s ease-in-out infinite;
+}
+
+.tool-status--running {
+  color: var(--foreground);
+  border-color: var(--border-color);
+}
+
+.tool-status--completed {
+  color: var(--description-foreground);
+}
+
+.tool-status--error {
+  color: var(--error-foreground);
+  border-color: var(--error-foreground);
+}
+
+.tool-status__time {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.8;
+}
+
+/* Command line in a tool header: single line, ellipsized, full text on hover. */
+.tool-text--cmd {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tool-header-text {
+  min-width: 0;
+  align-items: center;
+}
+
+/* Output block: the command line sits above its output so the result always
+   carries the command that produced it. */
+.tool-output-block {
+  display: flex;
+  flex-direction: column;
+}
+
+.tool-output__cmd {
+  padding: 2px var(--spacing-md);
+  border-bottom: 1px solid var(--border-color-muted);
+  font-family: var(--font-family);
+  font-size: var(--font-size-small);
+  color: var(--description-foreground);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Batch bar for multiple pending confirmations (Allow all). */
+.permission-batch-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-sm);
+  margin: 0 var(--spacing-md);
+  padding: var(--spacing-xs) var(--spacing-sm);
+  border: 1px solid light-dark(rgba(255, 165, 0, 0.35), rgba(255, 165, 0, 0.3));
+  border-radius: 4px;
+  background-color: var(--input-background-muted);
+  font-size: var(--font-size-small);
+}
+
+.permission-batch-bar__text {
+  color: var(--description-foreground);
+}
+
+.permission-batch-bar button {
+  margin-left: auto;
+  padding: 2px 10px;
+  border: 1px solid var(--border-color-muted);
+  border-radius: 4px;
+  background: var(--button-secondary-background);
+  color: var(--button-secondary-foreground);
+  cursor: pointer;
+}
+
+/* Explain block + feedback field on the permission prompt. */
+.tool-permission-explain {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--spacing-xs) var(--spacing-md);
+  border-top: 1px solid var(--border-color-muted);
+  font-size: var(--font-size-small);
+  color: var(--description-foreground);
+}
+
+.tool-permission-feedback {
+  width: 100%;
+  padding: 4px var(--spacing-md);
+  border: none;
+  border-top: 1px solid var(--border-color-muted);
+  background: transparent;
+  color: var(--foreground);
+  font-size: var(--font-size-small);
+}
+
+.tool-permission-feedback::placeholder {
+  color: var(--input-placeholder-foreground);
+}
+
+.tool-permission-feedback:focus {
+  outline: none;
+  border-top-color: var(--focus-border-color);
+}
+
+/* Changed-files bar with Keep / Undo. */
+.changes-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-sm);
+  margin: 0 var(--spacing-md);
+  padding: var(--spacing-xs) var(--spacing-sm);
+  border: 1px solid var(--border-color-muted);
+  border-radius: 4px;
+  background-color: var(--input-background-muted);
+  font-size: var(--font-size-small);
+}
+
+.changes-bar__text {
+  color: var(--description-foreground);
+}
+
+.changes-bar__add {
+  color: var(--description-foreground);
+}
+
+.changes-bar__del {
+  color: var(--error-foreground);
+}
+
+.changes-bar__spacer {
+  margin-left: auto;
+}
+
+.changes-bar button {
+  padding: 2px 10px;
+  border: 1px solid var(--border-color-muted);
+  border-radius: 4px;
+  background: var(--button-secondary-background);
+  color: var(--button-secondary-foreground);
+  cursor: pointer;
+}
+
 .tool-footer {
   padding: var(--spacing-xs) var(--spacing-md);
   font-size: var(--font-size-base);
@@ -888,6 +1098,31 @@ body {
 
 .error-banner__dismiss:hover {
   background-color: rgba(255, 255, 255, 0.1);
+}
+
+/* New-conversation failure banner: text Retry/Dismiss buttons instead of
+   the 20x20 icon dismiss. */
+.error-banner__retry {
+  flex-shrink: 0;
+  padding: 2px 10px;
+  border: 1px solid var(--error-foreground);
+  background: transparent;
+  color: var(--error-foreground);
+  font-size: var(--font-size-small);
+  border-radius: 2px;
+  cursor: pointer;
+}
+
+.error-banner__retry:hover {
+  background-color: rgba(255, 255, 255, 0.1);
+}
+
+.new-conversation-error .error-banner__dismiss {
+  width: auto;
+  height: auto;
+  padding: 2px 10px;
+  font-size: var(--font-size-small);
+  border: 1px solid var(--error-foreground);
 }
 
 /* Tool Permission Prompt */
@@ -1036,11 +1271,23 @@ body {
   margin-top: var(--spacing-xs);
   background-color: var(--input-background-muted);
   border-left: 2px solid var(--border-color);
-  color: var(--description-foreground);
+  /* Thoughts render darker than the answer text. */
+  color: color-mix(in srgb, var(--foreground) 92%, transparent);
   font-size: var(--font-size-small);
   line-height: 1.5;
   white-space: pre-wrap;
   word-wrap: break-word;
+  /* Long thoughts scroll inside the block instead of stretching the page. */
+  max-height: 40vh;
+  overflow-y: auto;
+}
+
+/* Indent the assistant's thinking and answer for a clearer hierarchy. */
+.message--assistant .reasoning-block {
+  margin-left: 16px;
+}
+.message--assistant .message-text {
+  margin-left: 32px;
 }
 
 /* Step Indicator */
@@ -1078,9 +1325,21 @@ body.vscode-high-contrast {
   /* High contrast specific styles */
 }
 
-/* Agent Switcher */
-.agent-switcher-button {
-  padding: var(--padding-button-compact);
+/* Plan / Agent mode toggle */
+.mode-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border-color-muted);
+  border-radius: 5px;
+  background-color: transparent;
+  box-sizing: border-box;
+  white-space: nowrap;
+}
+
+.mode-toggle__segment {
+  padding: 2px 8px;
   border: none;
   border-radius: 3px;
   background-color: transparent;
@@ -1088,19 +1347,40 @@ body.vscode-high-contrast {
   font-family: var(--font-family);
   font-size: var(--font-size-small);
   cursor: pointer;
-  opacity: 0.6;
+  opacity: 0.65;
   white-space: nowrap;
   box-sizing: border-box;
 }
 
-.agent-switcher-button:hover {
+.mode-toggle__segment:hover:not(:disabled) {
   opacity: 1;
   background-color: var(--hover-background);
 }
 
-.agent-switcher-button:focus-visible {
+.mode-toggle__segment:focus-visible {
   outline: 2px solid var(--focus-border);
   outline-offset: 1px;
+}
+
+.mode-toggle__segment--active {
+  opacity: 1;
+  color: var(--vscode-button-foreground, #ffffff);
+  background-color: color-mix(in srgb, var(--vscode-button-background, #0e639c) 65%, transparent);
+}
+
+.mode-toggle__segment:disabled {
+  cursor: default;
+  opacity: 0.4;
+}
+
+.mode-toggle__custom {
+  padding: 2px 6px;
+  margin-right: 2px;
+  border-radius: 3px;
+  background-color: var(--hover-background);
+  color: var(--description-foreground);
+  font-size: var(--font-size-small);
+  white-space: nowrap;
 }
 
 /* Top Bar Styles */
@@ -1253,6 +1533,95 @@ body.vscode-high-contrast {
   opacity: 0.7;
   margin-left: var(--spacing-md);
   flex-shrink: 0;
+}
+
+/* Child/worker sessions are indented under their parent row. */
+.session-item--child {
+  padding-left: calc(var(--spacing-md) + 24px);
+  opacity: 0.85;
+}
+
+.session-item--child .session-item-name {
+  font-weight: 400;
+}
+
+.session-item-workspace {
+  flex-shrink: 0;
+  font-size: var(--font-size-small);
+  font-weight: 600;
+  opacity: 0.75;
+  color: color-mix(in oklab, var(--focus-border) 70%, var(--foreground));
+}
+
+.session-item-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+/* Idle-reason chips in the session dropdown. */
+.session-reason {
+  flex-shrink: 0;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  padding: 2px 5px;
+  border-radius: 8px;
+  border: 1px solid var(--border-color-muted);
+  color: var(--description-foreground);
+  text-transform: lowercase;
+}
+
+.session-reason--busy {
+  color: var(--focus-border);
+  border-color: color-mix(in oklab, var(--focus-border) 45%, transparent);
+}
+
+.session-reason--waiting {
+  color: var(--dropdown-warning-foreground, #b58900);
+  border-color: color-mix(in oklab, currentColor 45%, transparent);
+}
+
+.session-reason--retry {
+  color: var(--dropdown-warning-foreground, #b58900);
+  border-color: color-mix(in oklab, currentColor 45%, transparent);
+}
+
+.session-reason--error {
+  color: var(--error-foreground, #dc322f);
+  border-color: color-mix(in oklab, currentColor 45%, transparent);
+}
+
+.session-reason--idle {
+  opacity: 0.6;
+}
+
+/* Filter input at the top of the session dropdown. */
+.session-filter {
+  position: sticky;
+  top: 0;
+  padding: var(--spacing-sm);
+  background: var(--input-background);
+  border-bottom: 1px solid var(--border-color-muted);
+  z-index: 1;
+}
+
+.session-filter input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 4px 8px;
+  font-family: var(--font-family);
+  font-size: var(--font-size-small);
+  color: var(--input-foreground);
+  background: var(--input-background-muted);
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  outline: none;
+}
+
+.session-filter input:focus {
+  border-color: var(--focus-border);
 }
 
 .session-status-indicator {
@@ -1669,4 +2038,301 @@ body.vscode-high-contrast {
 .editable-message__cancel:hover {
   color: var(--foreground);
   background-color: var(--hover-background);
+}
+
+/* MessageId retry indicator (ThinkingIndicator) */
+.loading-indicator {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-sm, 8px);
+}
+
+.retry-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--spacing-sm, 8px);
+  font-family: inherit;
+  font-size: var(--font-size-sm, 12px);
+  color: var(--description-foreground);
+}
+
+.retry-indicator-text {
+  white-space: nowrap;
+}
+
+.retry-button {
+  font: inherit;
+  font-size: var(--font-size-sm, 12px);
+  color: var(--foreground);
+  background-color: var(--hover-background);
+  border: 1px solid var(--border, #444);
+  border-radius: 4px;
+  padding: 1px 8px;
+  cursor: pointer;
+}
+
+.retry-button:hover {
+  background-color: var(--list-hover-background, #333);
+}
+
+/* --- Image attachments (outgoing thumbnails, incoming renders) --- */
+
+.input-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--spacing-xs);
+  margin-bottom: var(--spacing-xs);
+}
+
+.input-image {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 4px;
+  border: 1px solid color-mix(in srgb, var(--vscode-badge-background, #4d4d4d) 40%, transparent);
+  border-radius: 4px;
+  background-color: var(--input-background-muted);
+  max-width: 220px;
+}
+
+.input-image__thumb {
+  width: 32px;
+  height: 32px;
+  object-fit: cover;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+
+.input-image__name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--font-size-small);
+  color: var(--foreground);
+}
+
+.input-image__remove {
+  border: none;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 0 2px;
+  line-height: 1;
+  opacity: 0.7;
+}
+
+.input-image__remove:hover {
+  opacity: 1;
+}
+
+.input-container--dragover {
+  outline: 2px dashed color-mix(in srgb, var(--vscode-focusBorder, #007fd4) 70%, transparent);
+  outline-offset: -2px;
+}
+
+.shortcut-button--image svg {
+  width: 14px;
+  height: 14px;
+  display: block;
+}
+
+.queued-message__images {
+  font-size: 11px;
+  opacity: 0.75;
+  margin-left: 4px;
+}
+
+/* Incoming image renders inside message bubbles */
+.message-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--spacing-xs);
+  padding-top: 4px;
+}
+
+.message-image {
+  position: relative;
+  border: 1px solid color-mix(in srgb, var(--vscode-panel-border, #444) 60%, transparent);
+  border-radius: 6px;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--vscode-editor-background, #1e1e1e) 80%, transparent);
+  cursor: zoom-in;
+  padding: 0;
+}
+
+.message-image__thumb {
+  display: block;
+  max-width: 320px;
+  max-height: 320px;
+  object-fit: contain;
+}
+
+.message-image__caption {
+  display: block;
+  padding: 2px 6px;
+  font-size: 11px;
+  color: var(--description-foreground);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 320px;
+}
+
+.message-image:hover .message-image__thumb {
+  opacity: 0.9;
+}
+
+/* Generated images (the generate_image tool / image-output completions) get
+   a slightly brighter frame so they read as assistant output. */
+.message-image--generated {
+  border-color: color-mix(in srgb, var(--vscode-button-background, #0e639c) 45%, transparent);
+}
+
+/* Non-image generated files (PDF, ZIP, text, …) render as a file chip with a
+   type badge instead of a thumbnail. */
+.message-image__file {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 72px;
+  height: 56px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--vscode-button-foreground, #fff);
+  background: color-mix(in srgb, var(--vscode-button-background, #0e639c) 55%, transparent);
+}
+
+/* Child-session banner: shown when the current session is a child/worker so
+   the user sees what it is working on and can jump to the parent. */
+.child-session-banner {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-sm);
+  padding: var(--spacing-sm) var(--spacing-md);
+  margin: 0 0 var(--spacing-sm) 0;
+  background: color-mix(in oklab, var(--focus-border) 8%, var(--input-background));
+  border: 1px solid color-mix(in oklab, var(--focus-border) 30%, var(--border-color));
+  border-radius: 4px;
+  font-size: var(--font-size-small);
+  min-width: 0;
+}
+
+.child-session-banner__parent {
+  flex-shrink: 0;
+  background: transparent;
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  color: var(--focus-border);
+  font-family: var(--font-family);
+  font-size: var(--font-size-small);
+  font-weight: 600;
+  padding: 2px 8px;
+  cursor: pointer;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.child-session-banner__parent:hover {
+  background: var(--hover-background);
+}
+
+.child-session-banner__title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+  color: var(--foreground);
+}
+
+.child-session-banner__meta {
+  flex-shrink: 0;
+  opacity: 0.7;
+  font-size: var(--font-size-small);
+}
+
+/* Question prompt — Copilot-style bordered card with options + custom field */
+.question-prompt {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  border: 1px solid var(--panel-border);
+  border-radius: 6px;
+  background: var(--input-background-muted);
+  padding: 12px;
+  margin: 8px 0;
+}
+.question-prompt__item { display: flex; flex-direction: column; gap: 8px; }
+.question-prompt__header {
+  font-size: var(--font-size-small);
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  color: var(--description-foreground);
+}
+.question-prompt__text { font-size: var(--font-size-base); color: var(--foreground); }
+.question-prompt__options { display: flex; flex-wrap: wrap; gap: 6px; }
+.question-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: var(--button-secondary-background);
+  color: var(--button-secondary-foreground);
+  border: 1px solid var(--panel-border);
+  border-radius: 4px;
+  padding: 4px 10px;
+  cursor: pointer;
+  font-size: var(--font-size-base);
+  text-align: left;
+}
+.question-option:hover { background: var(--button-secondary-hover-background); }
+.question-option--selected { border-color: var(--focus-border); background: var(--button-secondary-hover-background); }
+.question-option__check { font-weight: 700; }
+.question-option__label { font-weight: 500; }
+.question-option__desc { color: var(--description-foreground); font-size: var(--font-size-small); }
+.question-prompt__custom {
+  background: var(--input-background);
+  color: var(--input-foreground);
+  border: 1px solid var(--input-border);
+  border-radius: 4px;
+  padding: 6px 8px;
+  font-family: var(--font-family);
+  font-size: var(--font-size-base);
+}
+.question-prompt__custom::placeholder { color: var(--input-placeholder-foreground); }
+textarea.question-prompt__custom {
+  width: 100%;
+  resize: vertical;
+  min-height: 34px;
+  line-height: 1.4;
+}
+.question-prompt__actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.question-prompt__pager { display: flex; align-items: center; gap: 6px; }
+.question-prompt__count { font-size: var(--font-size-small); color: var(--description-foreground); }
+.question-prompt__btn {
+  background: var(--button-secondary-background);
+  color: var(--button-secondary-foreground);
+  border: 1px solid var(--panel-border);
+  border-radius: 4px;
+  padding: 4px 12px;
+  cursor: pointer;
+  font-size: var(--font-size-base);
+}
+.question-prompt__btn:hover { background: var(--button-secondary-hover-background); }
+.question-prompt__btn:disabled { opacity: 0.5; cursor: default; }
+.question-prompt__btn--primary { background: var(--primary); color: var(--foreground); border-color: var(--primary); }
+.question-prompt__btn--primary:hover { background: var(--focus-border); }
+.question-prompt__btn--danger { background: var(--input-validation-error-background); color: var(--error-foreground); border-color: var(--input-validation-error-border); }
+
+/* Inline question cards when the QuestionGate section is disabled. */
+.inline-questions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 16px;
 }

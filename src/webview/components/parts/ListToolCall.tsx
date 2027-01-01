@@ -43,6 +43,7 @@ export function ListToolCall(props: ListToolCallProps) {
       output={state().output ? Output : undefined}
       footer={state().error ? () => <ErrorFooter error={state().error} /> : undefined}
       isPending={props.part.state?.status === "pending"}
+      running={state().status === "running"}
       needsPermission={!!permission()}
       permission={permission()}
       onPermissionResponse={(response) => {

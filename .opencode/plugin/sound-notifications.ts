@@ -1,6 +1,6 @@
-import type { Plugin } from "@opencode-ai/plugin";
+import type { Hooks, PluginInput } from "@opencode-ai/plugin";
 
-export const SoundNotifications: Plugin = async ({ $ }) => {
+const SoundNotifications = async ({ $ }: PluginInput): Promise<Hooks> => {
 	return {
 		event: async ({ event }) => {
 			if (event.type === "permission.updated") {
@@ -17,3 +17,5 @@ export const SoundNotifications: Plugin = async ({ $ }) => {
 		},
 	};
 };
+
+export default { id: "sound-notifications", setup: SoundNotifications };

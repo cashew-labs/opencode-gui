@@ -42,3 +42,5 @@ pnpm-lock.yaml
 uikit.html
 uikit.tsx
 uikit.css
+opencode-vscode-*.zip
+*.vsix

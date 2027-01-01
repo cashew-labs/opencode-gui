@@ -1,6 +1,7 @@
 
 import { For, Show, createMemo, type Accessor } from "solid-js";
-import type { Message, Permission, MessagePart } from "../types";
+import type { Message, Permission, Question, MessagePart } from "../types";
+import type { ImageAttachmentLike } from "./MessageList";
 import { MessagePartRenderer } from "./MessagePartRenderer";
 import { isRenderablePart } from "./MessagePartRenderer";
 import { Streamdown } from "../lib/streamdown";
@@ -14,7 +15,14 @@ interface MessageItemProps {
   workspaceRoot?: string;
   pendingPermissions?: Accessor<Map<string, Permission>>;
   onPermissionResponse?: (permissionId: string, response: "once" | "always" | "reject") => void;
+  pendingQuestions?: Accessor<Map<string, Question>>;
+  onQuestionRespond?: (requestId: string, answers: string[][]) => void;
+  onQuestionCancel?: (requestId: string) => void;
+  onQuestionQuit?: (requestId: string) => void;
   isStreaming?: boolean;
+  // Incoming images for this message (host-resolved webview URIs).
+  images?: ImageAttachmentLike[];
+  onOpenImage?: (image: ImageAttachmentLike) => void;
 }
 
 export function MessageItem(props: MessageItemProps) {
@@ -96,6 +104,26 @@ export function MessageItem(props: MessageItemProps) {
       <div class={`message message--${props.message.type}`} role="article" aria-label={`${props.message.type} message`}>
         <div class="message-content">
           <Show when={isUser()}>
+            <Show when={(props.images?.length ?? 0) > 0}>
+              <div class="message-images">
+                <For each={props.images ?? []}>
+                  {(image) => (
+                    <button
+                      type="button"
+                      class="message-image"
+                      title={`${image.name} — ${image.mime}${image.size ? `, ${(image.size / 1024).toFixed(0)} KB` : ""}`}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        props.onOpenImage?.(image);
+                      }}
+                    >
+                      <img class="message-image__thumb" src={image.url} alt={image.name} loading="lazy" />
+                      <span class="message-image__caption">{image.name}</span>
+                    </button>
+                  )}
+                </For>
+              </div>
+            </Show>
             <Show when={userAttachments().length > 0}>
               <div class="message-attachments">
                 <For each={userAttachments()}>
@@ -144,8 +172,11 @@ export function MessageItem(props: MessageItemProps) {
               }
             >
               <For each={renderableParts()}>
-                {(part) => <MessagePartRenderer part={part} workspaceRoot={props.workspaceRoot} pendingPermissions={props.pendingPermissions} onPermissionResponse={props.onPermissionResponse} isStreaming={props.isStreaming} />}
+                {(part) => <MessagePartRenderer part={part} workspaceRoot={props.workspaceRoot} pendingPermissions={props.pendingPermissions} onPermissionResponse={props.onPermissionResponse} pendingQuestions={props.pendingQuestions} onQuestionRespond={props.onQuestionRespond} onQuestionCancel={props.onQuestionCancel} onQuestionQuit={props.onQuestionQuit} isStreaming={props.isStreaming} />}
               </For>
+            </Show>
+            <Show when={props.message.error}>
+              <div class="session-error" role="alert">{props.message.error}</div>
             </Show>
           </Show>
         </div>

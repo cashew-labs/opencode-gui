@@ -5,11 +5,12 @@ import type {
   Part,
   Session as SDKSession,
   PermissionRequest as SDKPermission,
+  QuestionRequest as SDKQuestion,
   AssistantMessage,
 } from "@opencode-ai/sdk/v2/client";
-import type { Message, MessagePart, Session, Permission } from "../types";
+import type { Message, MessagePart, Session, Permission, Question } from "../types";
 import type { SyncState } from "./types";
-import { binarySearch, findById, extractTextFromParts } from "./utils";
+import { binarySearch, findById, extractTextFromParts, normalizeToolError, normalizeToolContent } from "./utils";
 import { logger } from "../utils/logger";
 
 export interface EventHandlerContext {
@@ -18,20 +19,35 @@ export interface EventHandlerContext {
   currentSessionId: () => string | null;
   messageToSession: Map<string, string>;
   sessionIdleCallbacks: Set<(sessionId: string) => void>;
+  /**
+   * Turn-end reconcile hook: refetch the session's messages and replace the
+   * live-streamed parts with the server's finalized state (sync.tsx wires
+   * this). Optional so tests and other hosts can omit it.
+   */
+  reconcileSession?: (sessionId: string) => void;
 }
 
 /** Convert SDK Part to our internal MessagePart type */
 function toPart(sdkPart: Part): MessagePart {
-  return sdkPart as MessagePart;
+  const state = (sdkPart as { state?: unknown }).state;
+  if (state === undefined) return sdkPart as MessagePart;
+  const normalized = normalizeToolContent(normalizeToolError(state));
+  if (normalized === state) return sdkPart as MessagePart;
+  return { ...(sdkPart as object), state: normalized } as MessagePart;
 }
 
 /** Convert SDK Session to our internal Session type */
 function toSession(sdkSession: SDKSession): Session {
+  // The v2 server nests the working directory under `location.directory`;
+  // older shapes put it at the top level. Accept both (same as bootstrap.ts).
+  const directory =
+    (sdkSession as { location?: { directory?: string } }).location?.directory ??
+    sdkSession.directory;
   return {
     id: sdkSession.id,
     title: sdkSession.title,
     projectID: sdkSession.projectID,
-    directory: sdkSession.directory,
+    directory,
     parentID: sdkSession.parentID,
     time: sdkSession.time,
     summary: sdkSession.summary
@@ -58,6 +74,22 @@ function toPermission(sdkPerm: SDKPermission): Permission {
   };
 }
 
+/** Convert SDK Question to our internal Question type */
+function toQuestion(sdkQuestion: SDKQuestion): Question {
+  return {
+    id: sdkQuestion.id,
+    sessionID: sdkQuestion.sessionID,
+    questions: sdkQuestion.questions.map((q) => ({
+      question: q.question,
+      header: q.header,
+      options: q.options.map((o) => ({ label: o.label, description: o.description })),
+      multiple: q.multiple,
+      custom: q.custom,
+    })),
+    tool: sdkQuestion.tool,
+  };
+}
+
 /** Apply a delta (append) to a possibly nested field path (e.g. "text" or "state.output") */
 function applyFieldDelta(obj: Record<string, unknown>, field: string, delta: string): void {
   const segments = field.split(".");
@@ -79,16 +111,79 @@ function resolveMessageText(parts: MessagePart[] | undefined, fallbackText: stri
   return extracted.length > 0 ? extracted : (fallbackText ?? "");
 }
 
+/**
+ * v2 server execution lifecycle: succeeded/failed/interrupted all mean
+ * the run finished, so clear thinking for the session (session.idle is
+ * the primary signal; these are belt-and-braces for missed events).
+ * These types are not in the SDK's Event union, so match on the raw type.
+ * They read `data`, not `properties`, so they also run for raw v2 envelopes
+ * that carry no properties.
+ */
+function applyExecutionLifecycle(event: Event, ctx: EventHandlerContext): void {
+  const { setStore, currentSessionId, sessionIdleCallbacks } = ctx;
+  const rawType = (event as { type?: string }).type;
+  if (
+    rawType !== "session.execution.succeeded" &&
+    rawType !== "session.execution.failed" &&
+    rawType !== "session.execution.interrupted"
+  ) {
+    return;
+  }
+  const data = (event as { data?: { sessionID?: string; error?: { message?: string; data?: { message?: string } } } }).data;
+  const sessionID = data?.sessionID ?? currentSessionId();
+  if (!sessionID) return;
+  logger.info("Session execution finished", {
+    type: rawType,
+    sessionID,
+    error: rawType === "session.execution.failed"
+      ? (data?.error?.message ?? data?.error?.data?.message ?? "unknown")
+      : undefined,
+  });
+  for (const callback of sessionIdleCallbacks) {
+    callback(sessionID);
+  }
+  setStore("thinking", sessionID, false);
+  // Belt-and-braces with session.idle: the execution lifecycle also means
+  // the run finished, so pull the finalized parts in.
+  ctx.reconcileSession?.(sessionID);
+}
+
 export function applyEvent(event: Event, ctx: EventHandlerContext): void {
   const { store, setStore, currentSessionId, messageToSession, sessionIdleCallbacks } = ctx;
   
   logger.debug("Applying event", { type: event.type });
+
+  // v2 server envelopes arrive as { id, created, type, data } with no
+  // `properties`; every case in the switch below reads `properties`, so for
+  // those only the execution-lifecycle types (which read `data`) apply.
+  // Without this guard a colliding raw type (e.g. "message.updated") throws
+  // "Cannot read properties of undefined (reading 'info')" and rejects the
+  // whole event flush.
+  const properties = (event as { properties?: unknown }).properties;
+  if (properties === undefined || properties === null) {
+    applyExecutionLifecycle(event, ctx);
+    return;
+  }
 
   switch (event.type) {
     case "message.updated": {
       const { info } = event.properties;
       const sessionId = info.sessionID ?? currentSessionId();
       if (!sessionId) break;
+
+      // The v2 inbox.enqueued normalization carries the user text on the
+      // event; use it so the user message renders immediately.
+      const normalizedText = (event.properties as { text?: unknown }).text;
+      const presetText =
+        typeof normalizedText === "string" ? normalizedText : undefined;
+
+      logger.info("message.updated", {
+        messageID: info.id,
+        role: info.role,
+        sessionID: sessionId,
+        completed: (info as { time?: { completed?: number } }).time?.completed,
+        hasPresetText: presetText !== undefined,
+      });
 
       setStore("sessionError", produce((draft) => {
         delete draft[sessionId];
@@ -104,12 +199,34 @@ export function applyEvent(event: Event, ctx: EventHandlerContext): void {
       const partsForText = store.part[info.id];
       const nextText = resolveMessageText(partsForText, prev?.text);
 
+      // The v2 server attaches the failure reason to the assistant message
+      // info (error.data.message); carry it onto the stored message so the
+      // failed turn renders its reason instead of vanishing silently.
+      const infoError = (info as { error?: { message?: string; data?: { message?: string } } }).error;
+      const errorMessage =
+        (typeof infoError?.message === "string" && infoError.message) ||
+        (typeof infoError?.data?.message === "string" && infoError.data?.message) ||
+        undefined;
+
       const msg: Message = {
         id: info.id,
         type: info.role,
-        text: nextText,
+        text: presetText !== undefined ? presetText : nextText,
+        ...(errorMessage ? { error: errorMessage } : {}),
         time: info.time,
       };
+
+      // Carry the preset text into the part store too so the message renders
+      // even before any part events arrive.
+      if (presetText !== undefined && presetText.length > 0) {
+        const existingParts = store.part[info.id] ?? [];
+        const hasTextPart = existingParts.some((p) => p.type === "text");
+        if (!hasTextPart) {
+          setStore("part", info.id, [
+            { id: `${info.id}:text`, type: "text", text: presetText } as MessagePart,
+          ]);
+        }
+      }
 
       messageToSession.set(info.id, sessionId);
 
@@ -196,7 +313,10 @@ export function applyEvent(event: Event, ctx: EventHandlerContext): void {
       const dPartID = delta.partID;
       const dField = delta.field;
       const dDelta = delta.delta;
-      if (!dMessageID || !dPartID || !dField || dDelta === undefined) break;
+      if (!dMessageID || !dPartID || !dField || dDelta === undefined) {
+        logger.warn("message.part.delta missing fields", { delta });
+        break;
+      }
 
       const dSessionId = delta.sessionID
         ?? messageToSession.get(dMessageID)
@@ -280,13 +400,19 @@ export function applyEvent(event: Event, ctx: EventHandlerContext): void {
     case "message.part.updated": {
       const { part: sdkPart } = event.properties as { part?: any };
       if (!sdkPart) {
-        console.warn("[EventHandler] No part in message.part.updated event", event);
+        logger.warn("message.part.updated without part", { event });
         break;
       }
       const part = toPart(sdkPart);
       const sessionId = sdkPart.sessionID
         ?? messageToSession.get(sdkPart.messageID)
         ?? currentSessionId();
+      logger.debug("message.part.updated", {
+        messageID: sdkPart.messageID,
+        partID: part.id,
+        partType: (part as { type?: string }).type,
+        sessionId,
+      });
       
       batch(() => {
         if (sessionId) {
@@ -430,11 +556,15 @@ export function applyEvent(event: Event, ctx: EventHandlerContext): void {
       const { sessionID } = event.properties;
       
       if (sessionID) {
+        logger.info("Session idle event received", { sessionID });
         // Fire callbacks first to clear inFlightMessage
         for (const callback of sessionIdleCallbacks) {
           callback(sessionID);
         }
         setStore("thinking", sessionID, false);
+        // Finalized state (tool outputs, diffs) lands in the history; pull
+        // it in so the cards are complete and expandable after the turn.
+        ctx.reconcileSession?.(sessionID);
       }
       break;
     }
@@ -450,7 +580,7 @@ export function applyEvent(event: Event, ctx: EventHandlerContext): void {
         errorMessage,
         errorData: error?.data,
       });
-      
+
       if (sessionID) {
         // Fire callbacks to clear inFlightMessage so queue can drain after errors
         for (const callback of sessionIdleCallbacks) {
@@ -528,21 +658,91 @@ export function applyEvent(event: Event, ctx: EventHandlerContext): void {
       break;
     }
 
-    case "session.status": {
-      const { sessionID, status } = event.properties;
-      if (sessionID) {
-        setStore("sessionStatus", sessionID, status);
+    case "question.asked": {
+      const question = toQuestion(event.properties);
+      const sessionId = question.sessionID;
+
+      logger.debug("Question event received", {
+        questionId: question.id,
+        sessionId,
+        questionCount: question.questions.length,
+      });
+
+      if (!sessionId) break;
+
+      const questions = store.question[sessionId];
+      if (!questions) {
+        setStore("question", sessionId, [question]);
+        break;
+      }
+
+      const result = binarySearch(questions, question.id, (q) => q.id);
+      if (result.found) {
+        setStore("question", sessionId, result.index, reconcile(question));
+      } else {
+        setStore("question", sessionId, produce((draft) => {
+          draft.splice(result.index, 0, question);
+        }));
       }
       break;
     }
 
-    case "server.instance.disposed":
-      // Handled by sync.tsx separately
+    case "question.replied": {
+      const { sessionID, requestID } = event.properties;
+      const sessionId = sessionID ?? currentSessionId();
+      if (!sessionId) break;
+
+      const questions = store.question[sessionId];
+      if (!questions) break;
+
+      const result = binarySearch(questions, requestID, (q) => q.id);
+      if (result.found) {
+        setStore("question", sessionId, produce((draft) => {
+          draft.splice(result.index, 1);
+        }));
+      }
+      break;
+    }
+
+    case "question.rejected": {
+      const { sessionID, requestID } = event.properties;
+      const sessionId = sessionID ?? currentSessionId();
+      if (!sessionId) break;
+
+      const questions = store.question[sessionId];
+      if (!questions) break;
+
+      const result = binarySearch(questions, requestID, (q) => q.id);
+      if (result.found) {
+        setStore("question", sessionId, produce((draft) => {
+          draft.splice(result.index, 1);
+        }));
+      }
+      break;
+    }
+
+    case "session.status": {
+      const { sessionID, status } = event.properties;
+      if (sessionID) {
+        setStore("sessionStatus", sessionID, status);
+        // The v2 server reports busy/idle through session.status as well;
+        // clear the thinking flag when the session goes idle so a missed
+        // session.idle event cannot leave the spinner stuck.
+        if ((status as { type?: string }).type === "idle") {
+          setStore("thinking", sessionID, false);
+        }
+      }
+      break;
+    }
+
+    // v2 execution lifecycle types are not in the SDK's Event union; they
+    // are matched on the raw type inside applyExecutionLifecycle.
+    default:
+      applyExecutionLifecycle(event, ctx);
       break;
 
-    // Ignore events we don't handle
-    default:
-      // TypeScript will warn if we add new event types without handling them
+    case "server.instance.disposed":
+      // Handled by sync.tsx separately
       break;
   }
 }
