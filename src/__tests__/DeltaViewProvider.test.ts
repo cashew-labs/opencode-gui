@@ -116,12 +116,15 @@ function setup(options: { scenario?: GitScenario; workspaceFolders?: string[] } 
     },
     onDidDispose: vi.fn(),
   };
+  let panelOnMessage: ((data: unknown) => Promise<void>) | undefined;
   const panel = {
     webview: {
       options: {},
       html: "",
       postMessage: vi.fn(),
-      onDidReceiveMessage: vi.fn(),
+      onDidReceiveMessage: vi.fn((fn: (data: unknown) => Promise<void>) => {
+        panelOnMessage = fn;
+      }),
     },
     onDidDispose: vi.fn(),
     reveal: vi.fn(),
@@ -147,7 +150,16 @@ function setup(options: { scenario?: GitScenario; workspaceFolders?: string[] } 
     git: (cwd: string, args: string[]) => Promise<string>,
   ) => import("../DeltaViewProvider").DeltaViewProvider;
   const provider = new Provider({} as never, { openTodo }, makeGit(scenario));
-  return { provider, view, panel, vscode, scenario, openTodo, getMessage: () => onMessage };
+  return {
+    provider,
+    view,
+    panel,
+    vscode,
+    scenario,
+    openTodo,
+    getMessage: () => onMessage,
+    getPanelMessage: () => panelOnMessage,
+  };
 }
 
 type DataMessage = {
@@ -184,6 +196,163 @@ function lastData(view: ReturnType<typeof setup>["view"]): DataMessage {
     if (message.type === "delta-data") return message;
   }
   throw new Error("no delta-data posted");
+}
+
+// ---------------------------------------------------------------------------
+// Minimal DOM stub so the webview script can run inside a VM: enough of
+// document/window/element behaviour for the render + selection logic.
+// ---------------------------------------------------------------------------
+
+class FakeEl {
+  children: FakeEl[] = [];
+  parent: FakeEl | null = null;
+  text = "";
+  className = "";
+  id = "";
+  title = "";
+  type = "";
+  checked = false;
+  dataset: Record<string, string> = {};
+  listeners = new Map<string, Array<(event: { stopPropagation(): void }) => void>>();
+  classList = {
+    add: (c: string) => {
+      if (!FakeEl.classes(this).includes(c)) this.className = [...FakeEl.classes(this), c].join(" ");
+    },
+    toggle: (c: string, on: boolean) => {
+      const set = new Set(FakeEl.classes(this));
+      if (on) set.add(c);
+      else set.delete(c);
+      this.className = [...set].join(" ");
+    },
+    contains: (c: string) => FakeEl.classes(this).includes(c),
+  };
+
+  static classes(el: FakeEl): string[] {
+    return el.className.split(" ").filter(Boolean);
+  }
+
+  constructor(public tagName: string) {}
+
+  get textContent(): string {
+    return this.text + this.children.map((c) => c.textContent).join("");
+  }
+  set textContent(value: string) {
+    this.text = value;
+    this.children = [];
+  }
+  set innerHTML(value: string) {
+    if (value === "") {
+      this.children = [];
+      this.text = "";
+    }
+  }
+
+  appendChild(child: FakeEl): FakeEl {
+    child.parent = this;
+    this.children.push(child);
+    return child;
+  }
+  addEventListener(type: string, fn: (event: { stopPropagation(): void }) => void) {
+    const list = this.listeners.get(type) ?? [];
+    list.push(fn);
+    this.listeners.set(type, list);
+  }
+  querySelectorAll(selector: string): FakeEl[] {
+    const out: FakeEl[] = [];
+    const walk = (el: FakeEl) => {
+      for (const child of el.children) {
+        if (selector === "button" && child.tagName === "button") out.push(child);
+        walk(child);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  click() {
+    for (const fn of this.listeners.get("click") ?? []) fn({ stopPropagation() {} });
+  }
+}
+
+function findAll(root: FakeEl, predicate: (el: FakeEl) => boolean): FakeEl[] {
+  const out: FakeEl[] = [];
+  const walk = (el: FakeEl) => {
+    for (const child of el.children) {
+      if (predicate(child)) out.push(child);
+      walk(child);
+    }
+  };
+  walk(root);
+  return out;
+}
+
+interface WebviewDom {
+  byId: Map<string, FakeEl>;
+  posted: Array<Record<string, unknown>>;
+  dispatch: (msg: Record<string, unknown>) => void;
+}
+
+/** Extract the webview <script> from the provider HTML and run it on the stub DOM. */
+function runWebviewScript(html: string): WebviewDom {
+  const match = html.match(/<script>([\s\S]*)<\/script>/);
+  if (!match) throw new Error("no webview script found in HTML");
+  const byId = new Map<string, FakeEl>();
+  const register = (id: string) => {
+    const el = new FakeEl("div");
+    el.id = id;
+    byId.set(id, el);
+    return el;
+  };
+  for (const id of [
+    "dv-commits",
+    "dv-files",
+    "dv-files-head",
+    "dv-delta",
+    "dv-delta-head",
+    "dv-status",
+    "dv-grouper",
+    "dv-multiroot",
+    "dv-hide-commits",
+    "dv-hide-files",
+    "dv-refresh",
+    "dv-commits-pane",
+    "dv-files-pane",
+    "dv-delta-pane",
+  ]) {
+    register(id);
+  }
+  const modeEl = register("dv-mode");
+  const localBtn = new FakeEl("button");
+  localBtn.dataset.mode = "local";
+  const fetchBtn = new FakeEl("button");
+  fetchBtn.dataset.mode = "afterFetch";
+  modeEl.appendChild(localBtn);
+  modeEl.appendChild(fetchBtn);
+  byId.get("dv-grouper")!.checked = true;
+
+  const document = {
+    getElementById: (id: string) => byId.get(id) ?? null,
+    createElement: (tag: string) => new FakeEl(tag),
+    createTextNode: (text: string) => {
+      const el = new FakeEl("#text");
+      el.text = text;
+      return el;
+    },
+  };
+  const posted: Array<Record<string, unknown>> = [];
+  let messageHandler: ((event: { data: unknown }) => void) | undefined;
+  const window = {
+    addEventListener: (type: string, fn: (event: { data: unknown }) => void) => {
+      if (type === "message") messageHandler = fn;
+    },
+  };
+  runInNewContext(match[1], {
+    document,
+    window,
+    acquireVsCodeApi: () => ({ postMessage: (msg: Record<string, unknown>) => posted.push(msg) }),
+    console,
+  });
+  if (!messageHandler) throw new Error("webview script never registered a message handler");
+  return { byId, posted, dispatch: (msg) => messageHandler!({ data: msg }) };
 }
 
 describe("DeltaViewProvider", () => {
@@ -390,6 +559,145 @@ describe("DeltaViewProvider", () => {
       { enableScripts: true, retainContextWhenHidden: true },
     );
     expect(panel.reveal).toHaveBeenCalled();
+    provider.dispose();
+  });
+
+  it("openPanel pins the panel to an explicit column when given one", () => {
+    const { provider, panel, vscode } = setup();
+    const opened = provider.openPanel(true, 5 as never);
+    expect(opened).toBe(panel as never);
+    expect(vscode.window.createWebviewPanel).toHaveBeenCalledWith(
+      "opencode.deltaPanel",
+      "OpenCode Delta",
+      5,
+      { enableScripts: true, retainContextWhenHidden: true },
+    );
+    provider.dispose();
+  });
+
+  it("openPanel reuses the open panel instead of stacking tabs", () => {
+    const { provider, panel, vscode } = setup();
+    const first = provider.openPanel(true);
+    const second = provider.openPanel(true);
+    expect(second).toBe(first);
+    expect(vscode.window.createWebviewPanel).toHaveBeenCalledTimes(1);
+    expect(panel.reveal).toHaveBeenCalledTimes(2);
+    provider.dispose();
+  });
+
+  it("the panel completes the ready handshake and receives the data payload", async () => {
+    const { provider, panel, getPanelMessage } = setup();
+    provider.openPanel(false);
+    await flush();
+    await getPanelMessage()!({ type: "ready" });
+    const calls = panel.webview.postMessage.mock.calls;
+    const last = calls[calls.length - 1][0] as { type: string };
+    expect(last.type).toBe("delta-data");
+    provider.dispose();
+  });
+
+  it("renders the master-detail layout: commits + files left, diff right", () => {
+    const { provider, view } = setup();
+    provider.resolveWebviewView(view as never, {} as never, {} as never);
+    const html = view.webview.html as string;
+    const iToolbar = html.indexOf('class="dv-toolbar"');
+    const iMain = html.indexOf('class="dv-main"');
+    const iLeft = html.indexOf('class="dv-left"');
+    const iCommitsPane = html.indexOf('id="dv-commits-pane"');
+    const iFilesPane = html.indexOf('id="dv-files-pane"');
+    const iRight = html.indexOf('class="dv-right"');
+    const iDeltaPane = html.indexOf('id="dv-delta-pane"');
+    // Header controls sit above the two-column body.
+    expect(iToolbar).toBeGreaterThan(-1);
+    expect(iMain).toBeGreaterThan(iToolbar);
+    // Left column: commit list with the selected commit's files under it.
+    expect(iLeft).toBeGreaterThan(iMain);
+    expect(iCommitsPane).toBeGreaterThan(iLeft);
+    expect(iFilesPane).toBeGreaterThan(iCommitsPane);
+    // Right column: the diff pane, beside (not under) the left column.
+    expect(iRight).toBeGreaterThan(iFilesPane);
+    expect(iDeltaPane).toBeGreaterThan(iRight);
+    // The diff column keeps a min-width and long lines scroll inside the
+    // diff block only.
+    expect(html).toMatch(/\.dv-right\s*\{[^}]*min-width:\s*330px/);
+    expect(html).toMatch(/\.dv-diff\s*\{[^}]*overflow-x:\s*auto/);
+    provider.dispose();
+  });
+
+  it("selection drives the right-hand diff pane", async () => {
+    const { provider, view, getMessage } = setup();
+    provider.resolveWebviewView(view as never, {} as never, {} as never);
+    await getMessage()!({ type: "ready" });
+    await flush();
+    const payload = lastData(view);
+
+    const dom = runWebviewScript(view.webview.html as string);
+    expect(dom.posted.some((msg) => msg.type === "ready")).toBe(true);
+
+    // The host payload renders the commit list into the left column.
+    dom.dispatch(payload as unknown as Record<string, unknown>);
+    const commitsEl = dom.byId.get("dv-commits")!;
+    const rows = findAll(commitsEl, (el) => FakeEl.classes(el).includes("dv-commit"));
+    expect(rows).toHaveLength(2);
+
+    // Clicking a commit selects it and auto-requests its first file's diff.
+    rows[0].click();
+    const selectedRows = findAll(commitsEl, (el) =>
+      FakeEl.classes(el).includes("dv-commit--selected"),
+    );
+    expect(selectedRows).toHaveLength(1);
+    expect(selectedRows[0].textContent).toContain("add thing");
+    const selectFile = dom.posted.find((msg) => msg.type === "select-file");
+    expect(selectFile).toMatchObject({ folder: WS, sha: "aaaaaaa1", path: "src/new.ts" });
+
+    // The impacted-files list shows the selected commit's files with status.
+    const fileRows = findAll(dom.byId.get("dv-files")!, (el) =>
+      FakeEl.classes(el).includes("dv-file"),
+    );
+    expect(fileRows).toHaveLength(2);
+    expect(fileRows[0].textContent).toContain("src/new.ts");
+    expect(fileRows[0].textContent).toContain("A");
+
+    // The host's diff lands in the right-hand delta pane with +/- coloring.
+    dom.dispatch({
+      type: "delta-file",
+      folder: WS,
+      sha: "aaaaaaa1",
+      path: "src/new.ts",
+      diff: "diff --git a/src/new.ts b/src/new.ts\n@@ -0,0 +1,2 @@\n+line one\n-line old\n context\n",
+    });
+    const deltaEl = dom.byId.get("dv-delta")!;
+    const pre = findAll(deltaEl, (el) => FakeEl.classes(el).includes("dv-diff"));
+    expect(pre).toHaveLength(1);
+    const lineClasses = pre[0].children.map((line) => line.className);
+    expect(lineClasses).toContain("dv-diff-line--add");
+    expect(lineClasses).toContain("dv-diff-line--del");
+    expect(lineClasses).toContain("dv-diff-line--hunk");
+    expect(pre[0].textContent).toContain("line one");
+    provider.dispose();
+  });
+
+  it("hide toggles hide the left column's sections without touching the diff pane", () => {
+    const { provider, view, getMessage } = setup();
+    provider.resolveWebviewView(view as never, {} as never, {} as never);
+    const dom = runWebviewScript(view.webview.html as string);
+    dom.dispatch({
+      type: "delta-data",
+      mode: "local",
+      grouper: true,
+      now: Date.now(),
+      folders: [],
+    });
+    const hideCommits = dom.byId.get("dv-hide-commits")!;
+    hideCommits.checked = true;
+    hideCommits.listeners.get("change")![0]({ stopPropagation() {} });
+    expect(dom.byId.get("dv-commits-pane")!.className).toContain("dv-pane--hidden");
+    expect(dom.byId.get("dv-delta-pane")!.className).not.toContain("dv-pane--hidden");
+    const hideFiles = dom.byId.get("dv-hide-files")!;
+    hideFiles.checked = true;
+    hideFiles.listeners.get("change")![0]({ stopPropagation() {} });
+    expect(dom.byId.get("dv-files-pane")!.className).toContain("dv-pane--hidden");
+    expect(dom.byId.get("dv-delta-pane")!.className).not.toContain("dv-pane--hidden");
     provider.dispose();
   });
 });

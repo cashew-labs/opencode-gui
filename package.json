@@ -69,6 +69,32 @@
             "questions",
             "questiongate"
           ]
+        },
+        "opencode.todoerColumns": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "worker",
+              "retries",
+              "diffStats",
+              "timing",
+              "design",
+              "source"
+            ]
+          },
+          "default": [
+            "worker",
+            "retries",
+            "diffStats",
+            "timing",
+            "design",
+            "source"
+          ],
+          "description": "Detail columns shown in the Todoer sidebar dashboard. Seeded values: worker (worker state), retries (retry count + check-in staleness), diffStats (summed +/- of commits referencing the item), timing (created/updated + queue-to-completion delta), design (initial design snapshot vs live details), source (parent todo reference or linked work item). The view also lets you toggle these columns at runtime.",
+          "tags": [
+            "todoer"
+          ]
         }
       }
     },
@@ -77,11 +103,6 @@
         {
           "id": "opencode",
           "title": "OpenCode Splash",
-          "icon": "media/icon.png"
-        },
-        {
-          "id": "opencodeLite",
-          "title": "OpenCode-lite",
           "icon": "media/icon.png"
         }
       ]
@@ -109,65 +130,58 @@
           "id": "opencode.deltaView",
           "name": "OpenCode Delta"
         }
-      ],
-      "opencodeLite": [
-        {
-          "type": "webview",
-          "id": "opencode.liteView",
-          "name": "OpenCode-lite"
-        }
       ]
     },
     "commands": [
       {
         "command": "opencode.addSelectionToPrompt",
         "title": "Add Selection to Prompt",
-        "category": "OpenCode"
-      },
-      {
-        "command": "opencode.openLiteWindow",
-        "title": "OpenCode-Lite: Open viewer window",
-        "category": "OpenCode"
+        "category": "OpenCode Splash"
       },
       {
         "command": "opencode.openDeltaWindow",
         "title": "OpenCode Delta: Open viewer window",
-        "category": "OpenCode"
+        "category": "OpenCode Splash"
+      },
+      {
+        "command": "opencode.splitDeltaWithConversation",
+        "title": "OpenCode Splash: Split Delta beside Conversation",
+        "category": "OpenCode Splash"
       },
       {
         "command": "opencode.openTodoerWindow",
         "title": "Open Todoer Window",
-        "category": "OpenCode"
+        "category": "OpenCode Splash"
       },
       {
         "command": "opencode.openTodoerChat",
         "title": "Open Todoer Chat",
-        "category": "OpenCode"
+        "category": "OpenCode Splash"
       },
       {
         "command": "opencode.addTodo",
         "title": "Add Todo Item",
-        "category": "OpenCode"
+        "category": "OpenCode Splash"
       },
       {
         "command": "opencode.searchWorkItems",
         "title": "Search Work Items",
-        "category": "OpenCode"
+        "category": "OpenCode Splash"
       },
       {
         "command": "opencode.registerPlugin",
         "title": "Register OpenCode Plugin",
-        "category": "OpenCode"
+        "category": "OpenCode Splash"
       },
       {
         "command": "opencode.deregisterPlugin",
         "title": "Remove OpenCode Plugin Registration",
-        "category": "OpenCode"
+        "category": "OpenCode Splash"
       },
       {
         "command": "opencode.newConversation",
         "title": "New Conversation",
-        "category": "OpenCode",
+        "category": "OpenCode Splash",
         "icon": "$(add)"
       }
     ],
@@ -183,13 +197,6 @@
         {
           "command": "opencode.newConversation",
           "group": "navigation@1"
-        }
-      ],
-      "view/title": [
-        {
-          "command": "opencode.openLiteWindow",
-          "when": "view == opencode.liteView",
-          "group": "navigation"
         }
       ]
     }
@@ -214,7 +221,6 @@
     "test:e2e": "playwright test",
     "test:e2e:ui": "playwright test --ui",
     "debug:extension": "tsx scripts/debug-extension.ts",
-    "verify:local-generation": "tsx scripts/verify-local-generation.ts",
     "demo:standalone": "./scripts/demo-standalone.sh",
     "package": "vsce package",
     "publish": "vsce publish --skip-duplicate --no-dependencies && source .env && ovsx publish -p \"$OPEN_VSX_KEY\" --no-dependencies",

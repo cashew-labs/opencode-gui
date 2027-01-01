@@ -194,8 +194,11 @@ export class DeltaViewProvider implements vscode.WebviewViewProvider, vscode.Dis
   /**
    * Open (or reveal) the Delta viewer panel beside the editor. The panel
    * shares the provider's data, mode, and toggles with the sidebar view.
+   * `viewColumn` pins the panel to a specific column (the split command uses
+   * it to place Delta next to the conversation panel); without it the panel
+   * follows the active editor column or opens beside it.
    */
-  openPanel(reveal: boolean): vscode.WebviewPanel | undefined {
+  openPanel(reveal: boolean, viewColumn?: vscode.ViewColumn): vscode.WebviewPanel | undefined {
     if (this.panel && !this.panelGone) {
       if (reveal) this.panel.reveal(undefined, true);
       return this.panel;
@@ -204,7 +207,7 @@ export class DeltaViewProvider implements vscode.WebviewViewProvider, vscode.Dis
     const panel = vscode.window.createWebviewPanel(
       "opencode.deltaPanel",
       "OpenCode Delta",
-      vscode.window.activeTextEditor?.viewColumn ?? vscode.ViewColumn.Beside,
+      viewColumn ?? vscode.window.activeTextEditor?.viewColumn ?? vscode.ViewColumn.Beside,
       { enableScripts: true, retainContextWhenHidden: true },
     );
     panel.webview.options = {
@@ -527,8 +530,11 @@ export class DeltaViewProvider implements vscode.WebviewViewProvider, vscode.Dis
     color: var(--vscode-foreground);
     background: var(--vscode-sideBar-background);
   }
-  .dv-container { display: flex; flex-direction: column; gap: 8px; padding: 8px; }
-  .dv-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .dv-container {
+    display: flex; flex-direction: column; gap: 8px; padding: 8px;
+    height: 100vh; box-sizing: border-box;
+  }
+  .dv-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex-shrink: 0; }
   .dv-seg { display: inline-flex; border: 1px solid var(--vscode-panel-border); border-radius: 3px; overflow: hidden; }
   .dv-seg__btn {
     background: var(--vscode-button-secondaryBackground);
@@ -547,11 +553,32 @@ export class DeltaViewProvider implements vscode.WebviewViewProvider, vscode.Dis
     font-size: var(--vscode-font-size); flex-shrink: 0;
   }
   .dv-btn:hover { background: var(--vscode-button-secondaryHoverBackground); }
-  .dv-status { display: flex; flex-direction: column; gap: 2px; font-size: 11px; color: var(--vscode-descriptionForeground); }
+  .dv-status { display: flex; flex-direction: column; gap: 2px; font-size: 11px; color: var(--vscode-descriptionForeground); flex-shrink: 0; }
   .dv-err { color: var(--vscode-errorForeground); }
   .dv-warn { color: var(--vscode-editorWarning-foreground, #b58900); }
   .dv-pane { border: 1px solid var(--vscode-panel-border); border-radius: 4px; background: var(--vscode-editor-background); }
   .dv-pane--hidden { display: none; }
+  /* Master-detail body: commit + file list left, diff right, each scrolling
+     independently. The diff column keeps a min-width so it stays readable at
+     panel widths; long diff lines scroll inside the diff block only. */
+  .dv-main { display: flex; flex: 1; min-height: 0; gap: 8px; }
+  .dv-left {
+    display: flex; flex-direction: column; gap: 8px;
+    flex: 2 1 0; min-width: 250px; min-height: 0; overflow-y: auto;
+  }
+  .dv-right {
+    display: flex; flex-direction: column;
+    flex: 3 1 0; min-width: 330px; min-height: 0; overflow: hidden;
+  }
+  .dv-right .dv-pane { flex: 1; display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+  .dv-right .dv-pane-head { flex-shrink: 0; }
+  #dv-delta { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; }
+  /* Narrow surfaces (the sidebar): stack the columns instead of squashing. */
+  @media (max-width: 700px) {
+    .dv-main { flex-direction: column; overflow-y: auto; }
+    .dv-left { overflow-y: visible; min-width: 0; flex: 0 0 auto; }
+    .dv-right { min-width: 0; min-height: 320px; flex: 1 0 auto; }
+  }
   .dv-pane-head {
     padding: 5px 8px; font-weight: 700; text-transform: uppercase; font-size: 11px;
     letter-spacing: 0.5px; border-bottom: 1px solid var(--vscode-panel-border);
@@ -616,18 +643,24 @@ export class DeltaViewProvider implements vscode.WebviewViewProvider, vscode.Dis
     <button class="dv-btn" id="dv-refresh" title="Re-run git">&#x21bb;</button>
   </div>
   <div class="dv-status" id="dv-status"></div>
-  <section class="dv-pane" id="dv-commits-pane">
-    <div class="dv-pane-head">Commits</div>
-    <div id="dv-commits"></div>
-  </section>
-  <section class="dv-pane" id="dv-files-pane">
-    <div class="dv-pane-head" id="dv-files-head">Files</div>
-    <div id="dv-files"></div>
-  </section>
-  <section class="dv-pane" id="dv-delta-pane">
-    <div class="dv-pane-head" id="dv-delta-head">Delta</div>
-    <div id="dv-delta"></div>
-  </section>
+  <div class="dv-main">
+    <div class="dv-left">
+      <section class="dv-pane" id="dv-commits-pane">
+        <div class="dv-pane-head">Commits</div>
+        <div id="dv-commits"></div>
+      </section>
+      <section class="dv-pane" id="dv-files-pane">
+        <div class="dv-pane-head" id="dv-files-head">Files</div>
+        <div id="dv-files"></div>
+      </section>
+    </div>
+    <div class="dv-right">
+      <section class="dv-pane" id="dv-delta-pane">
+        <div class="dv-pane-head" id="dv-delta-head">Delta</div>
+        <div id="dv-delta"></div>
+      </section>
+    </div>
+  </div>
 </div>
 <script>
   const vscode = acquireVsCodeApi();

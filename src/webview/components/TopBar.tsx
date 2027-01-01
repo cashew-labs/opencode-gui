@@ -11,6 +11,7 @@ interface TopBarProps {
   permissionsBySession?: () => Map<string, Permission[]>;
   questionsBySession?: () => Map<string, Question[]>;
   sessionErrors?: () => Map<string, string>;
+  onRefreshStatuses?: () => void;
   onSessionSelect: (sessionId: string) => void;
   onNewSession: () => void;
   onRefreshSessions: () => Promise<void>;
@@ -27,6 +28,7 @@ export function TopBar(props: TopBarProps) {
         permissionsBySession={props.permissionsBySession}
         questionsBySession={props.questionsBySession}
         sessionErrors={props.sessionErrors}
+        onRefreshStatuses={props.onRefreshStatuses}
         onSessionSelect={props.onSessionSelect}
         onRefreshSessions={props.onRefreshSessions}
       />

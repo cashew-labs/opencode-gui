@@ -22,3 +22,10 @@ Keep item logs under the sibling `logs/` directory, recording status changes and
 conversation/session references. Ask the user before changing a todo's scope or
 discarding a reference. This agent runs in its own conversation so it can respond
 while the user's primary conversation continues.
+
+Standing process rule (agreed 2026-12-31, applies before work starts on every item):
+(1) reevaluate whether the work is still needed;
+(2) if yes, reevaluate the approach and redesign if warranted;
+(3) ask anything unclear — clarification, definition, anything that helps complete it;
+(4) questions may spawn new todos or change this one's design — write answers back to
+the item's live design (details), keeping the original text as the initial design.

@@ -216,6 +216,7 @@ function App() {
     abortSession,
     sendPrompt,
     switchSessionAgent,
+    getSessionStatuses,
     respondToPermission,
     respondToQuestion,
     rejectQuestion,
@@ -447,6 +448,20 @@ function App() {
   });
   const thinking = createMemo(() => isThinking() || sessionBusy());
   const sessionError = sync.sessionError;
+
+  // Running agent/subagent counts for the status header: busy primary
+  // sessions vs busy child (subagent/worker) sessions, straight from the
+  // per-session status map the dropdown refresh also feeds.
+  const runningCounts = createMemo(() => {
+    let agents = 0;
+    let subagents = 0;
+    for (const s of sync.sessions()) {
+      if (sync.sessionStatus(s.id)?.type !== "busy") continue;
+      if (s.parentID) subagents++;
+      else agents++;
+    }
+    return { agents, subagents };
+  });
 
   // Processing-duration indicator plumbing. turnStartedAt brackets the
   // in-flight turn (set when an in-flight message appears, cleared when it
@@ -868,6 +883,7 @@ function App() {
 
   const handleEditorMethodsReady = (methods: TiptapEditorMethods) => {
     editorMethods = methods;
+    setEditorReady(true);
     if (pendingEditorFocus()) {
       editorMethods.focus();
       setPendingEditorFocus(false);
@@ -933,23 +949,28 @@ function App() {
     }
   });
 
-  // Restore editor content when session changes; clear it when the new
-  // session has no saved draft so the composer never shows stale text from
-  // the previous conversation.
+  // Restore editor content when the session changes or the editor becomes
+  // ready; clear it when the new session has no saved draft so the composer
+  // never shows stale text. Guarded by restoredForKey: the draft map updates
+  // on every keystroke, and re-running setContent per keystroke is what made
+  // the cursor jump to the end while typing mid-sentence.
+  const [editorReady, setEditorReady] = createSignal(false);
+  let restoredForKey: string | null = null;
   createEffect(() => {
     const key = sessionKey();
+    if (!editorReady() || !editorMethods) return;
+    if (restoredForKey === key) return;
+    restoredForKey = key;
     const savedContent = draftContents().get(key);
-    
-    if (editorMethods) {
-      try {
-        if (savedContent) {
-          editorMethods.setContent(savedContent);
-        } else {
-          editorMethods.clear();
-        }
-      } catch (err) {
-        logger.error("Failed to restore editor content", { error: err });
+
+    try {
+      if (savedContent) {
+        editorMethods.setContent(savedContent);
+      } else {
+        editorMethods.clear();
       }
+    } catch (err) {
+      logger.error("Failed to restore editor content", { error: err });
     }
   });
   
@@ -1626,6 +1647,15 @@ function App() {
     }
   };
 
+  // Pull the server-wide session status map into the store so the session
+  // dropdown's working indicators cover sessions that were already busy when
+  // the webview connected (the SSE stream only carries witnessed
+  // transitions).
+  const refreshSessionStatuses = async () => {
+    const map = await getSessionStatuses();
+    if (map) sync.applySessionStatuses(map);
+  };
+
   const handleStartEdit = (messageId: string, text: string) => {
     setEditingMessageId(messageId);
     setEditingText(text);
@@ -1832,6 +1862,13 @@ function App() {
         "border-bottom": "1px solid #30363d",
       }}>
         {sync.isReady() ? "READY" : "NOT READY"} | server: {sync.workspaceRoot() ? "connected" : "no workspace"} | error: {hostError() ?? "none"}
+        <Show when={runningCounts().agents + runningCounts().subagents > 0}>
+          {" | running: "}
+          {runningCounts().agents} agent{runningCounts().agents === 1 ? "" : "s"}
+          {runningCounts().subagents > 0
+            ? ` · ${runningCounts().subagents} subagent${runningCounts().subagents === 1 ? "" : "s"}`
+            : ""}
+        </Show>
       </div>
       <Show when={hostError()}>
         <div class="error-banner">
@@ -1872,6 +1909,7 @@ function App() {
         permissionsBySession={sync.permissionsBySession}
         questionsBySession={sync.questionsBySession}
         sessionErrors={sync.sessionErrorsBySession}
+        onRefreshStatuses={refreshSessionStatuses}
         onSessionSelect={handleSessionSelect}
         onNewSession={handleNewSession}
         onRefreshSessions={refreshSessions}

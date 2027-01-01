@@ -2,9 +2,7 @@ import { render } from 'solid-js/web';
 import App from './App';
 import { OpenCodeProvider } from './hooks/useOpenCode';
 import { SyncProvider } from './state/sync';
-import SimpleChat from './SimpleChat';
 import { vscode, hasVscodeApi } from './utils/vscode';
-import { startStandaloneBridge, readStandaloneConfig } from './simpleBridge';
 import './App.css';
 
 // Report any unhandled errors to the extension host so we can diagnose
@@ -37,10 +35,7 @@ window.addEventListener('unhandledrejection', (event) => {
 
 try {
   const root = document.getElementById('root');
-  if (root?.dataset.chat === 'lite') {
-    if (!hasVscodeApi) startStandaloneBridge(readStandaloneConfig());
-    render(() => <SimpleChat />, root);
-  } else if (root) {
+  if (root) {
     render(
       () => (
         <OpenCodeProvider>

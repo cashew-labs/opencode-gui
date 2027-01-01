@@ -19,7 +19,7 @@ import { createStore, produce } from "solid-js/store";
 import { useOpenCode, type Event, type SSEStatus } from "../hooks/useOpenCode";
 import { hasVscodeApi, vscode } from "../utils/vscode";
 import type { Message, MessagePart, Permission, Question } from "../types";
-import { type SyncState, type SyncStatus, createEmptyState } from "./types";
+import { type SyncState, type SyncStatus, type SessionStatus, createEmptyState } from "./types";
 import { applyEvent, type EventHandlerContext } from "./eventHandlers";
 import { fetchBootstrapData, commitBootstrapData, convertRawMessages, selectVisibleAgents } from "./bootstrap";
 import { logger } from "../utils/logger";
@@ -600,6 +600,18 @@ function createSync() {
   const getParts = (messageId: string) => store.part[messageId] ?? [];
   const sessionStatus = (sessionId: string) => store.sessionStatus[sessionId] ?? null;
 
+  // Merge a server-wide status map (GET /session/status) into the store. The
+  // SSE stream only carries transitions the webview witnesses; sessions that
+  // were already busy when it connected (or whose event was missed) would
+  // otherwise never show their working indicator in the session dropdown.
+  function applySessionStatuses(map: Record<string, SessionStatus>) {
+    setStore("sessionStatus", produce((draft) => {
+      for (const [sessionId, status] of Object.entries(map)) {
+        draft[sessionId] = status;
+      }
+    }));
+  }
+
   // Per-session maps for the session dropdown's idle-reason chips. Plain
   // functions (not createMemo) so consumers track the store proxy directly.
   const permissionsBySession = () => {
@@ -635,6 +647,7 @@ function createSync() {
     isThinking,
     sessionError,
     sessionStatus,
+    applySessionStatuses,
     permissionsBySession,
     questionsBySession,
     sessionErrorsBySession,

@@ -1,4 +1,4 @@
-import { createSignal, createMemo, Show, For, onCleanup } from "solid-js";
+import { createSignal, createMemo, createEffect, Show, For, onCleanup } from "solid-js";
 import type { Session, Permission, Question } from "../types";
 import type { SessionStatus } from "../state/types";
 
@@ -28,6 +28,13 @@ interface SessionSwitcherProps {
   questionsBySession?: () => Map<string, Question[]>;
   /** Session error messages keyed by sessionID. */
   sessionErrors?: () => Map<string, string>;
+  /**
+   * Pull a fresh server-wide session status map. Called when the dropdown
+   * opens and every few seconds while it stays open, so busy sessions show
+   * their working indicator even when the busy transition happened before
+   * the webview connected.
+   */
+  onRefreshStatuses?: () => void;
   onSessionSelect: (sessionId: string) => void;
   onRefreshSessions: () => Promise<void>;
 }
@@ -106,6 +113,15 @@ export function SessionSwitcher(props: SessionSwitcherProps) {
   }, 150);
 
   onCleanup(() => clearInterval(spinnerInterval));
+
+  // Keep the dropdown's working indicators live: refresh server statuses on
+  // open and every 5s while open.
+  createEffect(() => {
+    if (!isOpen()) return;
+    props.onRefreshStatuses?.();
+    const timer = setInterval(() => props.onRefreshStatuses?.(), 5000);
+    onCleanup(() => clearInterval(timer));
+  });
 
   const filteredGroups = createMemo(() => {
     const needle = filter().trim().toLowerCase();

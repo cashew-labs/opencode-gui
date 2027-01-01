@@ -14,6 +14,7 @@ import {
 } from "@opencode-ai/sdk/v2/client";
 
 import { hasVscodeApi, vscode } from "../utils/vscode";
+import type { SessionStatus } from "../state/types";
 import { proxyFetch } from "../utils/proxyFetch";
 import { proxyEventSource } from "../utils/proxyEventSource";
 import { logger } from "../utils/logger";
@@ -575,6 +576,21 @@ export function createOpenCode() {
     getAgents: () => {
       const dir = workspaceRoot();
       return client()?.app.agents(dir ? { directory: dir } : undefined);
+    },
+    // Server-wide session status map (busy/idle/retry). The session dropdown
+    // pulls this on open so sessions that were already busy when the webview
+    // connected still show their working indicator.
+    getSessionStatuses: async (): Promise<Record<string, SessionStatus> | null> => {
+      const dir = workspaceRoot();
+      try {
+        const res = await client()?.session.status(dir ? { directory: dir } : undefined);
+        const data = res?.data as unknown;
+        return data && typeof data === "object" && !Array.isArray(data)
+          ? (data as Record<string, SessionStatus>)
+          : null;
+      } catch {
+        return null;
+      }
     },
     getMessages: (id: string) => client()?.session.messages({ sessionID: id }),
     getConfig: () => {

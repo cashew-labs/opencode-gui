@@ -4,9 +4,8 @@ import * as fs from "fs";
 import * as crypto from "crypto";
 import { OpenCodeService } from "./OpenCodeService";
 import { OpenCodeViewProvider } from "./OpenCodeViewProvider";
-import { SimpleChatViewProvider } from "./SimpleChatViewProvider";
 import { QuestionViewProvider } from "./QuestionViewProvider";
-import { TodoerViewProvider } from "./TodoerViewProvider";
+import { TodoerViewProvider, fetchSessionMetrics } from "./TodoerViewProvider";
 import { DeltaViewProvider } from "./DeltaViewProvider";
 import { QuestionGateHealthStatus } from "./questionGateHealth";
 import { readCopilotRequests } from "./copilot-bridge";
@@ -88,24 +87,6 @@ export async function activate(context: vscode.ExtensionContext) {
     )
   );
 
-  // OpenCode-lite: the streamlined activity. Same SolidJS chat UI as the
-  // chat tab, but the service runs with the lite timeout profile so
-  // QuestionGate track/complete/event calls fail fast and partial responses
-  // surface sooner.
-  const liteProvider = new SimpleChatViewProvider(
-    context.extensionUri,
-    context.globalState,
-    SimpleChatViewProvider.liteViewType,
-    context.globalStorageUri.fsPath,
-  );
-  context.subscriptions.push(
-    vscode.window.registerWebviewViewProvider(
-      SimpleChatViewProvider.liteViewType,
-      liteProvider
-    ),
-    vscode.commands.registerCommand("opencode.openLiteWindow", () => liteProvider.openPanel(true)),
-  );
-
   // Questions sidebar view — dropdown of pending questions across
   // conversations with state icons, last-update times, and a
   // current-conversation filter.
@@ -130,6 +111,17 @@ export async function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(DeltaViewProvider.viewType, deltaViewProvider),
     vscode.commands.registerCommand("opencode.openDeltaWindow", () => deltaViewProvider.openPanel(true)),
+    // Pin Delta beside the conversation: open (or reveal) the chat panel in
+    // the active editor column, then pin the Delta panel in the next column.
+    vscode.commands.registerCommand("opencode.splitDeltaWithConversation", () => {
+      const chatPanel = provider.openPanel(true);
+      const column = chatPanel?.viewColumn;
+      const beside =
+        typeof column === "number" && column >= 1 && column <= 8
+          ? ((column + 1) as vscode.ViewColumn)
+          : vscode.ViewColumn.Beside;
+      deltaViewProvider.openPanel(true, beside);
+    }),
     deltaViewProvider,
   );
 
@@ -141,6 +133,8 @@ export async function activate(context: vscode.ExtensionContext) {
     getTrackedState: (directory) => todoer.getState(directory),
     getTodoRefIndex: (folder) => deltaViewProvider.getTodoRefIndex(folder),
     openDelta: ({ folder, sha }) => deltaViewProvider.selectCommit(folder, sha),
+    getSessionMetrics: (sessionID) =>
+      fetchSessionMetrics(openCodeService.getClient(), sessionID),
   });
   todoerViewProviderRef = todoerViewProvider;
   context.subscriptions.push(
